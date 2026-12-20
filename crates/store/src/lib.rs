@@ -29,6 +29,16 @@ pub struct Store {
     settings_lock: Mutex<()>,
 }
 
+/// Encrypts something for this Windows user, as text.
+pub fn seal(plain: &[u8]) -> Result<String> {
+    dpapi::protect(plain)
+}
+
+/// Reads what `seal` made.
+pub fn unseal(sealed: &str) -> Result<Vec<u8>> {
+    dpapi::unprotect(sealed)
+}
+
 impl Store {
     /// Creates the folders if missing. Never deletes a file it cannot read.
     pub fn open(root: PathBuf) -> Result<Self> {

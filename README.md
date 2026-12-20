@@ -37,6 +37,10 @@ The programs aren't code-signed, so Windows may warn about an unknown publisher 
 - **With the Neat Download Manager extension:** it works as it is, with nothing to set up. Neat Download Manager itself can't run at the same time, because both use the same port.
 - **With Sluice's own extension:** open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the `extension` folder from the release. One of the two extensions is enough.
 
+## Plugins
+
+Plugins → Add plugin installs a plugin in Gopeed's format from a GitHub repository or a folder. It shows the sites the plugin may reach before installing, and asks when the plugin wants another one. See [docs/PLUGINS.md](docs/PLUGINS.md) for what is supported and how to write one.
+
 ## Link rules and MCP
 
 Open Plugins → Discover in the lower left. Choose View permissions on the Sluice card, review the URLs and approve installation. Paste `https://github.com/WaziXuan/sluice/blob/master/README.md` into New download and apply the suggested raw file link. The original URL is still probed as usual. Only single new downloads receive suggestions.

@@ -148,6 +148,10 @@ pub fn unexpected_reply(reply: &Reply) -> Error {
         Reply::AwaitingLink { .. } => "awaiting_link",
         Reply::Bridge { .. } => "bridge",
         Reply::Update { .. } => "update",
+        Reply::Plugins { .. } => "plugins",
+        Reply::Plugin { .. } => "plugin",
+        Reply::Resolved { .. } => "resolved",
+        Reply::NeedsSites { .. } => "needs_sites",
         Reply::Error { .. } => "error",
     };
     Error::new(

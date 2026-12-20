@@ -36,7 +36,9 @@ def main():
         label = f"{p['name']} {p['version']}"
         crates.append((label, p["license"] or "see its license file", p["repository"] or ""))
         folder = Path(p["manifest_path"]).parent
-        files = [f for f in sorted(folder.iterdir()) if f.is_file() and NAMES.match(f.name)]
+        # A C library inside a crate has its license next to its own sources.
+        places = [folder, *(d for d in sorted(folder.iterdir()) if d.is_dir() and d.name == "quickjs")]
+        files = [f for d in places for f in sorted(d.iterdir()) if f.is_file() and NAMES.match(f.name)]
         for file in files:
             text = file.read_text(encoding="utf-8", errors="replace").strip()
             lines = (line.rstrip() for line in text.splitlines())

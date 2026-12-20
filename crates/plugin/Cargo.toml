@@ -1,0 +1,29 @@
+[package]
+name = "sluice-plugin"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sluice-core.workspace = true
+sluice-http.workspace = true
+sluice-store.workspace = true
+base64 = "0.22"
+futures-util.workspace = true
+reqwest.workspace = true
+# The JavaScript engine (QuickJS). It only ever runs in a process of its own.
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+sluice-testserver.workspace = true
+tempfile.workspace = true
+
+# Test helper and developer tool: runs one plugin folder on one link.
+[[bin]]
+name = "try-plugin"
+path = "src/bin/try_plugin.rs"

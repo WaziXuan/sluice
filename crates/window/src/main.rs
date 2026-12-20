@@ -14,6 +14,7 @@ mod motion;
 mod play;
 mod plugins;
 mod png;
+mod scripts;
 mod settings;
 mod shot;
 mod small;

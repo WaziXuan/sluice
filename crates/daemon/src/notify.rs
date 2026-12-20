@@ -21,6 +21,15 @@ pub fn suppress_for_state(state: i32) -> bool {
     )
 }
 
+/// `foreground_state`, unless a test says what the desktop is doing: whoever runs the
+/// tests may have a game open.
+pub fn desktop_state() -> Option<i32> {
+    match std::env::var("SLUICE_DESKTOP_STATE") {
+        Ok(state) => state.parse().ok(),
+        Err(_) => foreground_state(),
+    }
+}
+
 /// Whether a "download finished" notification should be shown.
 /// `state` is `None` when Windows could not tell; then we show it.
 pub fn should_notify(no_tray: bool, notify_done: bool, state: Option<i32>) -> bool {

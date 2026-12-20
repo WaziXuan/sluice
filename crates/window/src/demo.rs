@@ -3,10 +3,10 @@
 
 use std::path::PathBuf;
 
-use sluice_core::protocol::{UpdateOffer, UpdateStatus};
+use sluice_core::protocol::{Command, Reply, UpdateOffer, UpdateStatus};
 use sluice_core::{
-    Error, ErrorKind, PieceView, ProbeInfo, Settings, TaskId, TaskKind, TaskState, TaskView,
-    Variant,
+    Error, ErrorKind, PieceView, PluginSetting, PluginView, ProbeInfo, RequestSpec, Resolved,
+    ResolvedFile, Settings, TaskId, TaskKind, TaskState, TaskView, Variant,
 };
 
 pub fn demo_settings(dir: &str) -> Settings {
@@ -41,6 +41,70 @@ pub fn demo_update(offer: bool) -> UpdateStatus {
         checked: Some(1_797_750_000),
         can_install: true,
         ..Default::default()
+    }
+}
+
+/// What the service would answer about plugins.
+pub fn demo_answer(command: &Command) -> Reply {
+    let sites = ["share.example.test", "api.example.test"].map(String::from);
+    let setting = |name: &str, title: &str, kind: &str, secret| PluginSetting {
+        name: name.into(),
+        title: title.into(),
+        description: String::new(),
+        kind: kind.into(),
+        value: if kind == "boolean" {
+            true.into()
+        } else {
+            serde_json::Value::Null
+        },
+        secret,
+        filled: secret,
+        options: vec![],
+    };
+    let plugin = PluginView {
+        id: "example@share-links".into(),
+        title: "Share Links".into(),
+        author: "example".into(),
+        description: "Finds the files behind links of share.example.test".into(),
+        version: "1.2.0".into(),
+        source: "https://github.com/example/share-links".into(),
+        digest: "demo".into(),
+        enabled: true,
+        links: vec!["*://share.example.test/s/*".into()],
+        sites: sites.to_vec(),
+        own_sites: sites[..1].to_vec(),
+        installed: None,
+        missing: vec!["onStart".into()],
+        settings: vec![
+            setting("cookie", "Cookie", "string", true),
+            setting("folders", "Keep folders", "boolean", false),
+        ],
+    };
+    let file = |n: u64| ResolvedFile {
+        name: format!("lecture-{n:02}.mp4"),
+        path: if n > 4 { "extra".into() } else { String::new() },
+        size: Some(n * 37_000_000),
+        request: RequestSpec::new(format!("https://share.example.test/f/{n}")),
+    };
+    match command {
+        Command::Resolve { url } if url.contains("/ask") => Reply::NeedsSites {
+            id: plugin.id,
+            plugin: plugin.title,
+            sites: sites[1..].to_vec(),
+        },
+        Command::Resolve { url } => Reply::Resolved {
+            found: url.contains("/s/").then(|| Resolved {
+                plugin: plugin.title,
+                name: "lectures".into(),
+                files: (1..=8).map(file).collect(),
+            }),
+        },
+        Command::Plugins => Reply::Plugins {
+            plugins: vec![plugin],
+        },
+        _ => Reply::Plugin {
+            plugin: Box::new(plugin),
+        },
     }
 }
 

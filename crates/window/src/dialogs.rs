@@ -20,7 +20,9 @@ fn title(ui: &mut Ui, text_: &str) {
 
 /// The buttons at the bottom right, the main one first.
 pub fn buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    ui.with_layout(Layout::right_to_left(Align::Center), add);
+    // A height of its own: a dialog that gets shorter would otherwise keep the old one.
+    let size = vec2(ui.available_width(), CONTROL_H);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), add);
 }
 
 /// Size, kind and whether it can be resumed, in one line.
@@ -76,7 +78,8 @@ impl App {
         let (mut go, mut close) = (None, false);
         let links = model::links_in(&p.links);
         let one = links.as_ref().is_none_or(|l| l.len() == 1);
-        let ready = links.is_some() && online;
+        let nothing = p.plugin.found.is_some() && !p.plugin.picked.contains(&true);
+        let ready = links.is_some() && online && !(one && nothing);
         let link_id = Id::new("new-link");
         let mut applied = false;
 
@@ -119,6 +122,9 @@ impl App {
             ui.add_space(8.0);
             if one {
                 applied = self.plugins.suggest(ui, p, lang, enter);
+                p.plugin.ui(ui, lang);
+            }
+            if one && p.plugin.found.as_ref().is_none_or(|f| f.files.len() == 1) {
                 form_row(ui, lang.file_name(), |ui| {
                     let edit = line_edit(&mut p.file_name, "new-name", lang.auto_name());
                     if field(ui, edit).changed() {
@@ -184,6 +190,9 @@ impl App {
             buttons(ui, |ui| {
                 let label = match &links {
                     Some(l) if l.len() > 1 => lang.download_many(l.len()),
+                    _ if p.plugin.picked.len() > 1 => {
+                        lang.download_many(p.plugin.picked.iter().filter(|on| **on).count())
+                    }
                     _ => lang.act_download().to_string(),
                 };
                 ui.add_enabled_ui(ready, |ui| {

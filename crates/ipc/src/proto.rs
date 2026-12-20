@@ -16,6 +16,8 @@ pub(crate) const EVENT_QUEUE: usize = 256;
 pub(crate) const CLIENT_GRACE: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
 const PROBE_TIMEOUT_MS: u64 = 60_000;
+/// A plugin may take a minute itself, and may have to wait for its turn.
+const PLUGIN_TIMEOUT_MS: u64 = 90_000;
 
 /// Test hook: scales server timeouts down so timeout paths can be exercised
 /// without minute-long waits. Zero means "use the real values".
@@ -26,18 +28,22 @@ pub(crate) static TIMEOUT_SCALE_MS: std::sync::atomic::AtomicU64 =
 /// How long a request may take before the server answers `ErrorKind::Timeout`.
 /// `Probe` gets twice the normal budget.
 pub(crate) fn request_timeout(command: &Command) -> Duration {
-    let probe = matches!(command, Command::Probe { .. });
     #[cfg(test)]
     {
+        let probe = matches!(command, Command::Probe { .. });
         let scale = TIMEOUT_SCALE_MS.load(std::sync::atomic::Ordering::SeqCst);
         if scale > 0 {
             return Duration::from_millis(if probe { scale * 2 } else { scale });
         }
     }
-    Duration::from_millis(if probe {
-        PROBE_TIMEOUT_MS
-    } else {
-        REQUEST_TIMEOUT_MS
+    full_timeout(command)
+}
+
+fn full_timeout(command: &Command) -> Duration {
+    Duration::from_millis(match command {
+        Command::Probe { .. } => PROBE_TIMEOUT_MS,
+        Command::Resolve { .. } | Command::InspectPlugin { .. } => PLUGIN_TIMEOUT_MS,
+        _ => REQUEST_TIMEOUT_MS,
     })
 }
 
@@ -90,13 +96,10 @@ mod tests {
 
     #[test]
     fn timeouts_match_the_brief() {
-        assert_eq!(request_timeout(&Command::List), Duration::from_secs(30));
+        assert_eq!(full_timeout(&Command::List), Duration::from_secs(30));
+        assert_eq!(full_timeout(&Command::Subscribe), Duration::from_secs(30));
         assert_eq!(
-            request_timeout(&Command::Subscribe),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            request_timeout(&Command::Probe {
+            full_timeout(&Command::Probe {
                 request: sluice_core::RequestSpec::new("https://example.test/x")
             }),
             Duration::from_secs(60)

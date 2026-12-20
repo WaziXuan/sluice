@@ -163,6 +163,9 @@ Made by `scripts/notices.py`.
 | reqwest 0.12.28 | MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest |
 | rfd 0.18.0 | MIT | https://github.com/PolyMeilex/rfd |
 | ring 0.17.14 | Apache-2.0 AND ISC | https://github.com/briansmith/ring |
+| rquickjs 0.15.0 | MIT | https://github.com/DelSkayn/rquickjs.git |
+| rquickjs-core 0.15.0 | MIT | https://github.com/DelSkayn/rquickjs.git |
+| rquickjs-sys 0.15.0 | MIT | https://github.com/DelSkayn/rquickjs.git |
 | rustc-hash 1.1.0 | Apache-2.0/MIT | https://github.com/rust-lang-nursery/rustc-hash |
 | rustc-hash 2.1.5 | Apache-2.0 OR MIT | https://github.com/rust-lang/rustc-hash |
 | rustls 0.23.49 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
@@ -267,7 +270,7 @@ Made by `scripts/notices.py`.
 | zerovec-derive 0.11.7 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zmij 1.0.23 | MIT | https://github.com/dtolnay/zmij |
 
-Without a license file of their own: accesskit 0.24.1, alloc-stdlib 0.3.0, clipboard-win 5.5.0, ecolor 0.35.0, eframe 0.35.0, egui 0.35.0, egui-wgpu 0.35.0, egui-winit 0.35.0, emath 0.35.0, epaint 0.35.0, epaint_default_fonts 0.35.0, gpu-descriptor 0.3.2, gpu-descriptor-types 0.2.0, hexf-parse 0.2.1, profiling 1.0.18, spirv 0.4.0+sdk-1.4.341.0.
+Without a license file of their own: accesskit 0.24.1, alloc-stdlib 0.3.0, clipboard-win 5.5.0, ecolor 0.35.0, eframe 0.35.0, egui 0.35.0, egui-wgpu 0.35.0, egui-winit 0.35.0, emath 0.35.0, epaint 0.35.0, epaint_default_fonts 0.35.0, gpu-descriptor 0.3.2, gpu-descriptor-types 0.2.0, hexf-parse 0.2.1, profiling 1.0.18, rquickjs-core 0.15.0, spirv 0.4.0+sdk-1.4.341.0.
 
 ## ahash 0.8.17, arrayvec 0.7.9, async-compression 0.4.54, atomic-waker 1.1.2, base64 0.22.1, base64 0.23.1, bitflags 2.13.2, cfg-if 1.0.5, compression-codecs 0.4.49, compression-core 0.4.34, core_detect 1.0.0, displaydoc 0.2.7, either 1.19.0, equivalent 1.0.3, euclid 0.22.14, fastrand 2.5.0, flate2 1.1.11, form_urlencoded 1.2.3, glow 0.17.0, hashbrown 0.15.5, hashbrown 0.16.1, hashbrown 0.17.2, httparse 1.10.1, hyper-rustls 0.27.11, idna 1.1.0, idna_adapter 1.2.2, indexmap 2.15.0, itertools 0.14.0, khronos-egl 6.0.0, lock_api 0.4.14, log 0.4.35, mime 0.3.18, num-traits 0.2.19, once_cell 1.21.4, parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2, png 0.18.1, pollster 0.4.0, renderdoc-sys 1.1.0, rustc-hash 1.1.0, rustls 0.23.49, scopeguard 1.2.0, smallvec 1.16.7, smol_str 0.2.2, socket2 0.6.7, stable_deref_trait 1.2.1, tempfile 3.27.0, tungstenite 0.28.0, unicode-segmentation 1.14.0, unicode-width 0.2.3, url 2.5.9, uuid 1.29.3
 
@@ -8720,6 +8723,62 @@ SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
 OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+~~~~~~
+
+## rquickjs 0.15.0
+
+~~~~~~text
+MIT License
+
+Copyright (c) 2020 Mees Delzenne
+Copyright (c) 2025 Rquickjs Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+~~~~~~
+
+## rquickjs-sys 0.15.0
+
+~~~~~~text
+The MIT License (MIT)
+
+Copyright (c) 2017-2026 Fabrice Bellard
+Copyright (c) 2017-2024 Charlie Gordon
+Copyright (c) 2023-2026 Ben Noordhuis
+Copyright (c) 2023-2026 Saúl Ibarra Corretgé
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ~~~~~~
 
 ## rustls-pki-types 1.16.0

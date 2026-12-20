@@ -17,6 +17,9 @@ use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 use tokio_tungstenite::{WebSocketStream, client_async};
 
 const ORIGIN: &str = "chrome-extension://cpcifbdmkopohnnofedkjghjiclmhdah";
+/// What Windows calls a desktop that takes notifications, and one with a game on it.
+const FREE_DESKTOP: &str = "5";
+const GAME: &str = "3";
 const LIMIT: Duration = Duration::from_secs(20);
 
 struct Running {
@@ -44,6 +47,10 @@ fn free_port() -> u16 {
 impl Running {
     /// Starts a copy of the service with the stand-in window program next to it.
     async fn start(port: u16, change: impl FnOnce(&mut Settings)) -> Self {
+        Self::start_on(FREE_DESKTOP, port, change).await
+    }
+
+    async fn start_on(desktop: &str, port: u16, change: impl FnOnce(&mut Settings)) -> Self {
         let home = tempfile::tempdir().expect("home");
         let bin = tempfile::tempdir().expect("bin");
         let exe = bin.path().join("sluice.exe");
@@ -58,6 +65,7 @@ impl Running {
             .arg("--no-tray")
             .env("SLUICE_HOME", home.path())
             .env("SLUICE_PIPE", &pipe)
+            .env("SLUICE_DESKTOP_STATE", desktop)
             .env("SLUICE_NDM_PORT", port.to_string())
             .env("SLUICE_FAKE_WINDOW_LOG", home.path().join("window.log"))
             .stdin(Stdio::null())
@@ -354,30 +362,40 @@ async fn a_download_from_the_browser_opens_the_progress_window() {
     assert_eq!(text.matches("--progress").count(), 1, "{text}");
 }
 
-#[tokio::test]
-async fn the_finished_window_opens_when_asked_for() {
+/// Finishes one download with the finished window on, and waits until `seen` is in the
+/// windows opened or the service's log. Returns the windows.
+async fn finish_one(desktop: &str, seen: &str) -> String {
     let server = TestServer::start().await;
     server.set("/a.bin", Route::default());
-    let running = Running::start(free_port(), |settings| settings.done_window = true).await;
-    let reply = running
-        .client
-        .request(IpcCommand::Add {
-            task: sluice_core::NewTask::new(sluice_core::RequestSpec::new(server.url("/a.bin"))),
-        })
-        .await
-        .expect("add");
-    let Reply::Task { task } = reply else {
-        panic!("unexpected: {reply:?}");
-    };
+    let change = |settings: &mut Settings| settings.done_window = true;
+    let running = Running::start_on(desktop, free_port(), change).await;
+    let task = sluice_core::NewTask::new(sluice_core::RequestSpec::new(server.url("/a.bin")));
+    let reply = running.client.request(IpcCommand::Add { task }).await;
+    assert!(matches!(reply, Ok(Reply::Task { .. })), "{reply:?}");
     running.wait_done(1).await;
-    let log = running.home.path().join("window.log");
     let deadline = Instant::now() + LIMIT;
     loop {
-        let text = fs::read_to_string(&log).unwrap_or_default();
-        if text.contains(&format!("--done {}", task.id)) {
-            break;
+        let windows = fs::read_to_string(running.home.path().join("window.log"));
+        let windows = windows.unwrap_or_default();
+        let logs = fs::read_dir(running.home.path().join("logs"));
+        let log: String = (logs.into_iter().flatten().flatten())
+            .filter_map(|f| fs::read_to_string(f.path()).ok())
+            .collect();
+        if windows.contains(seen) || log.contains(seen) {
+            return windows;
         }
-        assert!(Instant::now() < deadline, "no window: {text:?}");
+        assert!(Instant::now() < deadline, "no {seen}: {windows:?}\n{log}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn the_finished_window_opens_when_asked_for() {
+    finish_one(FREE_DESKTOP, "--done 1").await;
+}
+
+#[tokio::test]
+async fn the_finished_window_stays_away_from_a_game() {
+    let windows = finish_one(GAME, "finished window suppressed").await;
+    assert!(!windows.contains("--done"), "{windows}");
 }

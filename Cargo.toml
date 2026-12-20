@@ -14,6 +14,7 @@ sluice-http = { path = "crates/http" }
 sluice-hls = { path = "crates/hls" }
 sluice-store = { path = "crates/store" }
 sluice-manager = { path = "crates/manager" }
+sluice-plugin = { path = "crates/plugin" }
 sluice-ipc = { path = "crates/ipc" }
 sluice-testserver = { path = "crates/testserver" }
 bytes = "1"

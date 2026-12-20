@@ -442,3 +442,70 @@ mod tests {
         );
     }
 }
+
+/// A plugin as the window shows it. Sign-ins in its settings are left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginView {
+    /// `author@name`.
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub description: String,
+    pub version: String,
+    /// Folder or GitHub address it came from.
+    pub source: String,
+    /// Names exactly what was read; installing refuses anything else.
+    pub digest: String,
+    pub enabled: bool,
+    /// Address patterns of the links it handles.
+    pub links: Vec<String>,
+    /// Sites it may reach; `*` = all.
+    pub sites: Vec<String>,
+    /// Sites it needs at least; they cannot be taken away one by one.
+    pub own_sites: Vec<String>,
+    /// Version installed now, when this one was only looked at.
+    pub installed: Option<String>,
+    /// Parts of Gopeed it uses that Sluice does not have.
+    pub missing: Vec<String>,
+    pub settings: Vec<PluginSetting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSetting {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    /// `string`, `number` or `boolean`.
+    pub kind: String,
+    /// `Null` for a sign-in.
+    pub value: serde_json::Value,
+    pub secret: bool,
+    /// It has a value, also when that is not shown.
+    pub filled: bool,
+    pub options: Vec<PluginOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginOption {
+    pub label: String,
+    pub value: serde_json::Value,
+}
+
+/// What a plugin made of a link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolved {
+    /// The plugin's title.
+    pub plugin: String,
+    /// Folder for several files.
+    pub name: String,
+    pub files: Vec<ResolvedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedFile {
+    pub name: String,
+    /// Folders below `Resolved::name`, with `/` between them.
+    pub path: String,
+    pub size: Option<u64>,
+    pub request: RequestSpec,
+}

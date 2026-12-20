@@ -1,5 +1,5 @@
 //! Local, opt-in prefix mappings. No executable code or plugin network access.
-use crate::{app::NewPanel, i18n::Lang, settings::group, theme::*, widgets::*};
+use crate::{app::NewPanel, i18n::Lang, scripts::panel, theme::*, widgets::*};
 use eframe::egui::{ScrollArea, TextEdit, Ui};
 use serde_json::{Value, json};
 use std::{
@@ -197,6 +197,7 @@ pub struct Plugins {
     broken: bool,
     save_failed: bool,
     skipped: usize,
+    pub scripts: crate::scripts::Scripts,
 }
 
 impl Plugins {
@@ -237,6 +238,7 @@ impl Plugins {
             editing: false,
             bundled: false,
             save_failed: false,
+            scripts: Default::default(),
         }
     }
     fn save(&mut self, next: Vec<Rule>) -> bool {
@@ -289,14 +291,40 @@ impl Plugins {
             self.tab = Tab::Installed;
         }
     }
+    /// True when this completes an installation.
+    pub fn on_reply(&mut self, reply: sluice_core::protocol::Reply) -> bool {
+        let installed = self.scripts.on_reply(reply);
+        if installed {
+            self.query.clear();
+            self.tab = Tab::Installed;
+        }
+        installed
+    }
     pub fn ui(&mut self, ui: &mut Ui, lang: Lang) {
+        if self.scripts.adding() {
+            page_header(ui, lang.t("添加插件", "Add a plugin"), "", |ui| {
+                if button(ui, lang.t("返回", "Back")).clicked() {
+                    self.scripts.stop_adding();
+                }
+            });
+            ScrollArea::vertical()
+                .id_salt("plugin-add")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.scripts.add_ui(ui, lang);
+                });
+            return;
+        }
         page_header(ui, lang.t("插件", "Plugins"), "", |ui| {
             if self.editing {
                 if button(ui, lang.t("返回", "Back")).clicked() {
                     self.editing = false;
                 }
             } else if self.tab != Tab::Mcp {
-                if ico_button(ui, I_ADD, lang.t("导入 JSON", "Import JSON")).clicked() {
+                if ico_button(ui, I_ADD, lang.t("添加插件", "Add plugin")).clicked() {
+                    self.scripts.start_adding("");
+                }
+                if button(ui, lang.t("导入规则", "Import rule")).clicked() {
                     self.bundled = false;
                     self.editing = true;
                     self.draft.clear();
@@ -319,7 +347,11 @@ impl Plugins {
                     (Tab::Discover, lang.t("发现", "Discover").to_owned()),
                     (
                         Tab::Installed,
-                        format!("{}  {}", lang.t("已安装", "Installed"), self.rules.len()),
+                        format!(
+                            "{}  {}",
+                            lang.t("已安装", "Installed"),
+                            self.rules.len() + self.scripts.list.len()
+                        ),
                     ),
                     (Tab::Mcp, "MCP".to_owned()),
                 ] {
@@ -477,14 +509,14 @@ impl Plugins {
                 return;
             }
             let q = self.query.trim().to_lowercase();
-            let mut found = false;
+            let mut found = self.scripts.list_ui(ui, lang, &q);
             let mut action = None;
             for (i, r) in self.rules.iter().enumerate() {
                 if !r.matches_query(&q) {
                     continue;
                 }
                 found = true;
-                group(ui, |ui| {
+                panel(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     r.scope(ui, lang);
                     ui.horizontal_wrapped(|ui| {
@@ -510,7 +542,7 @@ impl Plugins {
             }
             return;
         }
-        group(ui, |ui| {
+        panel(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             if self.bundled {
                 ui.label(sbt(lang.t("安装前确认", "Review permissions"), 16., text()));
@@ -636,7 +668,7 @@ fn mcp_config(path: &Path) -> String {
 }
 
 pub fn mcp_ui(ui: &mut Ui, lang: Lang) {
-    group(ui, |ui| {
+    panel(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.label(sbt(
             lang.t("连接 AI 客户端", "Connect an AI client"),
@@ -665,7 +697,7 @@ pub fn mcp_ui(ui: &mut Ui, lang: Lang) {
             );
         }
     });
-    group(ui, |ui| {
+    panel(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.label(sbt(
             lang.t("7 个下载工具", "7 download tools"),

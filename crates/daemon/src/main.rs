@@ -36,6 +36,9 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "{}", update::VERSION);
         return;
     }
+    if raw.first().is_some_and(|a| a == sluice_plugin::CHILD_FLAG) {
+        sluice_plugin::run_child();
+    }
     let panic_test = raw.iter().any(|a| a == "--panicked");
     raw.retain(|a| a != "--panicked");
     let args = Args::parse(raw);

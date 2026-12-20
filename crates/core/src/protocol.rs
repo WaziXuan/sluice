@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CaptureMode, Error, NewTask, ProbeInfo, RequestSpec, Settings, TaskId, TaskKind, TaskView,
+    CaptureMode, Error, NewTask, PluginView, ProbeInfo, RequestSpec, Resolved, Settings, TaskId,
+    TaskKind, TaskView,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -103,6 +104,39 @@ pub struct UpdateStatus {
     pub can_install: bool,
 }
 
+/// What to change about an installed plugin.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum PluginChange {
+    Enabled {
+        on: bool,
+    },
+    /// Approves sites it asked for.
+    Allow {
+        sites: Vec<String>,
+    },
+    /// Takes back a site approved later.
+    Forbid {
+        site: String,
+    },
+    Setting {
+        name: String,
+        value: serde_json::Value,
+    },
+}
+
+impl std::fmt::Debug for PluginChange {
+    /// Without the value of a setting: it can be a sign-in.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Enabled { on } => write!(f, "Enabled({on})"),
+            Self::Allow { sites } => write!(f, "Allow({sites:?})"),
+            Self::Forbid { site } => write!(f, "Forbid({site:?})"),
+            Self::Setting { name, .. } => write!(f, "Setting({name:?})"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
@@ -182,6 +216,27 @@ pub enum Command {
     },
     /// Installs the version on offer now. Downloads stop and go on afterwards.
     InstallUpdate,
+    Plugins,
+    /// Reads a plugin from a folder or from GitHub, without installing it.
+    InspectPlugin {
+        source: String,
+    },
+    /// Installs what was last read. This is the approval of its `sites`.
+    InstallPlugin {
+        id: String,
+        digest: String,
+    },
+    ChangePlugin {
+        id: String,
+        change: PluginChange,
+    },
+    RemovePlugin {
+        id: String,
+    },
+    /// Lets the plugin for this link, if there is one, find the files behind it.
+    Resolve {
+        url: String,
+    },
     ShowWindow,
     /// Pauses everything safely and ends the background process.
     Quit,
@@ -221,6 +276,22 @@ pub enum Reply {
     },
     Update {
         status: UpdateStatus,
+    },
+    Plugins {
+        plugins: Vec<PluginView>,
+    },
+    Plugin {
+        plugin: Box<PluginView>,
+    },
+    /// `None`: no plugin handles this link, or it left the link as it is.
+    Resolved {
+        found: Option<Resolved>,
+    },
+    /// The plugin could not finish without these sites, which are not approved.
+    NeedsSites {
+        id: String,
+        plugin: String,
+        sites: Vec<String>,
     },
     Error {
         error: Error,
@@ -275,5 +346,10 @@ mod tests {
         let mut r = RequestSpec::new("https://a.test/f?token=hunter2");
         r.headers.push(("Cookie".into(), "sid=hunter2".into()));
         assert!(!format!("{r:?}").contains("hunter2"));
+        let change = PluginChange::Setting {
+            name: "cookie".into(),
+            value: "hunter2".into(),
+        };
+        assert!(!format!("{change:?}").contains("hunter2"));
     }
 }

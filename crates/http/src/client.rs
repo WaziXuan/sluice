@@ -42,16 +42,30 @@ const ENGINE_HEADERS: &[&str] = &[
 
 pub(crate) fn build_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Client> {
     let builder = reqwest::Client::builder()
+        // Offsets are only valid against the undecoded representation.
+        .gzip(false)
+        .brotli(false)
+        .redirect(redirect_policy());
+    finish(builder, proxy, fallback)
+}
+
+pub(crate) fn build_page_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder().redirect(Policy::none());
+    finish(builder, proxy, fallback)
+}
+
+fn finish(
+    builder: reqwest::ClientBuilder,
+    proxy: &ProxySetting,
+    fallback: bool,
+) -> Result<reqwest::Client> {
+    let builder = builder
         // HTTP/2 would multiplex every range onto one connection, defeating the point.
         .http1_only()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
-        // Offsets are only valid against the undecoded representation.
-        .gzip(false)
-        .brotli(false)
         .tcp_nodelay(true)
-        .user_agent(USER_AGENT)
-        .redirect(redirect_policy());
+        .user_agent(USER_AGENT);
     let builder = match proxy {
         ProxySetting::None => builder.no_proxy(),
         // reqwest reads the Windows system proxy (and environment) on its own.

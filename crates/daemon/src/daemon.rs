@@ -13,6 +13,7 @@ use sluice_core::{
 };
 use sluice_ipc::{Client, Handler};
 use sluice_manager::Manager;
+use sluice_plugin::{Registry, Tried};
 use sluice_store::Store;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -199,7 +200,13 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         }
     }
 
+    let program = std::env::current_exe().unwrap_or_default();
+    let (plugins, broken) = Registry::open(home.join("plugins"), program);
+    if broken > 0 {
+        log.warn(&format!("{broken} plugin(s) cannot be read"));
+    }
     let handler: Arc<dyn Handler> = Arc::new(ServiceHandler {
+        plugins,
         manager: manager.clone(),
         windows: windows.clone(),
         quit: quit.clone(),
@@ -527,7 +534,7 @@ fn notify_finished(file_name: &str, log: &Arc<Log>, notify_done: bool) {
     let body = format!("{file_name} 已保存");
     let log = Arc::clone(log);
     tokio::spawn(async move {
-        let state = tokio::task::spawn_blocking(notify::foreground_state)
+        let state = tokio::task::spawn_blocking(notify::desktop_state)
             .await
             .ok()
             .flatten();
@@ -543,7 +550,7 @@ fn notify_finished(file_name: &str, log: &Arc<Log>, notify_done: bool) {
 fn open_done(windows: WindowLauncher, id: TaskId, log: &Arc<Log>) {
     let log = Arc::clone(log);
     tokio::spawn(async move {
-        let state = tokio::task::spawn_blocking(notify::foreground_state)
+        let state = tokio::task::spawn_blocking(notify::desktop_state)
             .await
             .ok()
             .flatten();
@@ -632,12 +639,57 @@ async fn set_capture(
 /// The IPC handler: `Subscribe`, `ShowWindow` and `Quit` live here; everything
 /// else goes to the manager.
 struct ServiceHandler {
+    plugins: Registry,
     progress: Progress,
     manager: Manager,
     windows: WindowLauncher,
     quit: QuitSignal,
     bridge: Bridge,
     updater: Updater,
+}
+
+impl ServiceHandler {
+    async fn plugin(&self, command: Command) -> Result<Reply> {
+        let view = |plugin| Reply::Plugin {
+            plugin: Box::new(plugin),
+        };
+        Ok(match command {
+            Command::InspectPlugin { source } => view(
+                self.plugins
+                    .inspect(&self.page_client().await?, &source)
+                    .await?,
+            ),
+            Command::InstallPlugin { id, digest } => view(self.plugins.install(&id, &digest)?),
+            Command::ChangePlugin { id, change } => view(self.plugins.change(&id, change)?),
+            Command::RemovePlugin { id } => {
+                self.plugins.remove(&id)?;
+                Reply::Ok
+            }
+            Command::Resolve { url } => {
+                match self
+                    .plugins
+                    .resolve(&self.page_client().await?, &url)
+                    .await?
+                {
+                    Tried::Found(found) => Reply::Resolved { found },
+                    Tried::NeedsSites { id, plugin, sites } => {
+                        Reply::NeedsSites { id, plugin, sites }
+                    }
+                }
+            }
+            _ => Reply::Plugins {
+                plugins: self.plugins.list(),
+            },
+        })
+    }
+
+    /// Follows the proxy settings as they are now.
+    async fn page_client(&self) -> Result<reqwest::Client> {
+        let Reply::Settings { settings } = self.manager.handle(Command::GetSettings).await else {
+            return Err(Error::new(ErrorKind::Internal, "无法读取设置"));
+        };
+        sluice_http::build_page_client(&settings.proxy, settings.proxy_fallback)
+    }
 }
 
 impl Handler for ServiceHandler {
@@ -675,6 +727,15 @@ impl Handler for ServiceHandler {
                 let reply = self.manager.handle(capture).await;
                 self.progress.follow(&reply);
                 reply
+            }),
+            command @ (Command::Plugins
+            | Command::InspectPlugin { .. }
+            | Command::InstallPlugin { .. }
+            | Command::ChangePlugin { .. }
+            | Command::RemovePlugin { .. }
+            | Command::Resolve { .. }) => Box::pin(async move {
+                let reply = self.plugin(command).await;
+                reply.unwrap_or_else(|error| Reply::Error { error })
             }),
             other => self.manager.handle(other),
         }

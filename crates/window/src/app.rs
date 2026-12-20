@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::{self, Key, Modifiers, TextureHandle};
-use sluice_core::protocol::{BridgeStatus, Command, Reply, UpdateStatus};
+use sluice_core::protocol::{BridgeStatus, Command, PluginChange, Reply, UpdateStatus};
 use sluice_core::{
     ErrorKind, NewTask, ProbeInfo, ProxySetting, RequestSpec, Settings, TaskId, TaskState, TaskView,
 };
@@ -64,6 +64,12 @@ pub enum Intent {
     Tune,
     /// The small window's question about its task.
     Load,
+    /// Something on the plugin page; its answer goes there.
+    Plugin,
+    /// What a plugin makes of the link in the new-download dialog.
+    Resolve,
+    /// Sites a plugin asked for were approved; its link is tried again.
+    Allow,
     /// Something the small window does before it closes.
     Small,
 }
@@ -133,6 +139,7 @@ pub struct NewPanel {
     /// What was last asked about, sign-in included.
     pub probed: String,
     pub probe_at: Option<f64>,
+    pub plugin: crate::scripts::Found,
     pub file_name: String,
     pub name_edited: bool,
     /// `None` = the folder from the settings.
@@ -616,6 +623,9 @@ impl App {
                 self.offline_reason = None;
                 self.bridge_at = 0.0;
                 self.ask_for_updates();
+                if self.small.is_none() {
+                    self.request(Command::Plugins, Intent::Plugin);
+                }
             }
             Incoming::Disconnected { reason } => {
                 self.connected = false;
@@ -626,6 +636,7 @@ impl App {
                     p.probe_seq = None;
                     p.probed.clear();
                 }
+                self.plugins.scripts.on_error(None);
                 if let Some(r) = &mut self.relink {
                     (r.busy, r.waiting) = (false, false);
                 }
@@ -740,6 +751,7 @@ impl App {
             return;
         };
         match result {
+            result if matches!(intent, Intent::Resolve) => self.on_resolved(seq, result),
             Err(e) if self.probing(seq) => {
                 // A site that turns us away may only want a sign-in, so offer the fields.
                 let refused = e.kind == ErrorKind::LinkExpired;
@@ -782,6 +794,18 @@ impl App {
                 crate::win::open_page(&page);
             }
             (Intent::Bridge, Reply::Bridge { status }) => self.bridge = Some(status),
+            (Intent::Plugin, reply) => {
+                if self.plugins.on_reply(reply) {
+                    self.toast(self.lang.t("插件已安装", "Plugin installed"), Tone::Green);
+                }
+            }
+            (Intent::Allow, reply) => {
+                self.plugins.on_reply(reply);
+                if let Some(p) = &mut self.new_panel {
+                    p.probed.clear();
+                    p.probe_at = Some(self.now);
+                }
+            }
             (_, Reply::Update { status }) => self.on_update(status),
             (_, Reply::Task { task }) => {
                 let (id, added) = (task.id, intent == Intent::Add);
@@ -813,6 +837,9 @@ impl App {
                 }
                 return;
             }
+            Intent::Plugin if self.plugins.scripts.adding() => {
+                return self.plugins.scripts.on_error(Some(reason));
+            }
             Intent::Relink | Intent::AwaitLink if self.relink.is_some() => {
                 let r = self.relink.as_mut().unwrap();
                 (r.busy, r.waiting) = (false, false);
@@ -831,7 +858,8 @@ impl App {
             Intent::Add => self.lang.err_add(),
             Intent::Settings => self.lang.err_save(),
             Intent::Tune => self.lang.err_tune(),
-            Intent::Bridge | Intent::Update => return,
+            Intent::Bridge | Intent::Update | Intent::Resolve => return,
+            Intent::Plugin | Intent::Allow => "",
             Intent::Other => "",
         };
         let text = if what.is_empty() {
@@ -1016,16 +1044,93 @@ impl App {
         }
         p.probed = request.url.clone();
         (p.probe, p.probe_error, p.variant) = (None, None, None);
+        let skip = std::mem::take(&mut p.plugin).skip;
+        p.plugin.skip = skip.filter(|link| *link == p.links);
         if !p.name_edited {
             p.file_name.clear();
         }
-        let seq = self.request(Command::Probe { request }, Intent::Other);
+        let ask_plugin = p.plugin.skip.is_none() && self.plugins.scripts.any_enabled();
+        let seq = if ask_plugin {
+            let url = p.links.trim().to_string();
+            self.request(Command::Resolve { url }, Intent::Resolve)
+        } else {
+            self.request(Command::Probe { request }, Intent::Other)
+        };
         self.new_panel.as_mut().unwrap().probe_seq = Some(seq);
-        if self.demo {
+        if self.demo && ask_plugin {
+            let url = self.new_panel.as_ref().map(|p| p.links.clone());
+            let url = url.unwrap_or_default();
+            let answer = crate::demo::demo_answer(&Command::Resolve { url });
+            self.on_resolved(seq, Ok(answer));
+        } else if self.demo {
             self.on_probe(
                 seq,
                 Ok(crate::demo::demo_probe("lecture-08-networking.mp4")),
             );
+        }
+    }
+
+    fn on_resolved(&mut self, seq: u64, result: Result<Reply, ReplyError>) {
+        if !self.probing(seq) {
+            return;
+        }
+        let lang = self.lang;
+        let Some(p) = &mut self.new_panel else {
+            return;
+        };
+        p.probe_seq = None;
+        match result {
+            Ok(Reply::Resolved { found: Some(found) }) => {
+                if let [one] = found.files.as_slice()
+                    && !p.name_edited
+                {
+                    p.file_name = one.name.clone();
+                }
+                p.plugin.picked = vec![true; found.files.len()];
+                p.plugin.found = Some(found);
+                return;
+            }
+            Ok(Reply::NeedsSites { id, plugin, sites }) => {
+                p.plugin.needs = Some((id, plugin, sites));
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => p.plugin.error = Some(e.ui_text(lang)),
+        }
+        // No plugin, or one that gave up: the link itself.
+        let request = p.request(p.links.trim());
+        let seq = self.request(Command::Probe { request }, Intent::Other);
+        if let Some(p) = &mut self.new_panel {
+            p.probe_seq = Some(seq);
+        }
+    }
+
+    /// Sends what the plugin page and the plugin part of the dialog ask for.
+    fn tick_plugins(&mut self) {
+        self.plugins.scripts.poll();
+        for command in std::mem::take(&mut self.plugins.scripts.ask) {
+            if self.demo {
+                self.plugins.on_reply(crate::demo::demo_answer(&command));
+            } else {
+                self.request(command, Intent::Plugin);
+            }
+        }
+        let Some(p) = &mut self.new_panel else {
+            return;
+        };
+        match std::mem::take(&mut p.plugin.answer) {
+            Some(true) => {
+                if let Some((id, _, sites)) = p.plugin.needs.take() {
+                    let change = PluginChange::Allow { sites };
+                    self.request(Command::ChangePlugin { id, change }, Intent::Allow);
+                }
+            }
+            Some(false) => {
+                p.plugin.skip = Some(p.links.clone());
+                p.probed.clear();
+                p.probe_at = Some(self.now);
+            }
+            None => {}
         }
     }
 
@@ -1039,6 +1144,22 @@ impl App {
         };
         let one = links.len() == 1;
         let name = p.file_name.trim();
+        if one && let Some(found) = &p.plugin.found {
+            let chosen = p.plugin.tasks(found, p.dir.as_deref(), &self.default_dir());
+            let alone = found.files.len() == 1;
+            let tasks = chosen.into_iter().map(|mut task| {
+                if alone && !name.is_empty() {
+                    task.file_name = Some(name.to_string());
+                }
+                task.connections =
+                    (p.connections != self.settings.connections).then_some(p.connections);
+                task.speed_limit = (p.speed_limit > 0).then_some(p.speed_limit);
+                task.paused = paused;
+                task
+            });
+            let tasks: Vec<NewTask> = tasks.collect();
+            return self.add_tasks(tasks, paused);
+        }
         let tasks: Vec<NewTask> = links
             .iter()
             .map(|link| {
@@ -1053,8 +1174,15 @@ impl App {
                 task
             })
             .collect();
+        self.add_tasks(tasks, paused);
+    }
+
+    fn add_tasks(&mut self, tasks: Vec<NewTask>, paused: bool) {
+        if tasks.is_empty() {
+            return;
+        }
         self.new_panel = None;
-        let note = match (one, paused) {
+        let note = match (tasks.len() == 1, paused) {
             (false, _) => self.lang.added_many(tasks.len()),
             (true, true) => self.lang.added_later().into(),
             (true, false) => self.lang.added().into(),
@@ -1340,6 +1468,7 @@ impl eframe::App for App {
         }
         if self.mode == Mode::Main {
             self.handle_keys(ctx);
+            self.tick_plugins();
             self.tick_probe(ctx);
             self.tick_settings(ctx);
             self.tick_update(ctx);

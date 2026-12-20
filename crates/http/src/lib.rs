@@ -32,6 +32,12 @@ pub fn build_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Cli
     client::build_client(proxy, fallback)
 }
 
+/// The client that fetches pages for plugins, with the same proxy rules. It follows no
+/// redirect by itself: every hop has to be checked first.
+pub fn build_page_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Client> {
+    client::build_page_client(proxy, fallback)
+}
+
 pub struct HttpEngine {
     client: reqwest::Client,
 }

@@ -196,6 +196,12 @@ impl Actor {
             | Command::UpdateStatus
             | Command::CheckUpdate { .. }
             | Command::InstallUpdate
+            | Command::Plugins
+            | Command::InspectPlugin { .. }
+            | Command::InstallPlugin { .. }
+            | Command::ChangePlugin { .. }
+            | Command::RemovePlugin { .. }
+            | Command::Resolve { .. }
             | Command::ShowWindow
             | Command::Quit => {
                 let _ = reply.send(Err(Error::new(
