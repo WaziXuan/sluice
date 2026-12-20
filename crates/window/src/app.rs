@@ -325,6 +325,7 @@ pub struct App {
     pub view: View,
     /// The open section of the settings page.
     pub section: usize,
+    pub plugins: crate::plugins::Plugins,
     pub filter: Filter,
     pub search: String,
     pub sort: Sort,
@@ -403,6 +404,7 @@ impl App {
             pending: HashMap::new(),
             view: View::List,
             section: 0,
+            plugins: crate::plugins::Plugins::new(demo || opt.mode != Mode::Main),
             filter: Filter::All,
             search: String::new(),
             sort: Sort::default(),

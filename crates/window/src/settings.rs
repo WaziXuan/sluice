@@ -35,7 +35,9 @@ impl App {
             self.form.skip.clone(),
         );
         if ui.available_width() < 700.0 {
-            self.section_tabs(ui);
+            ScrollArea::horizontal()
+                .id_salt("sections")
+                .show(ui, |ui| self.section_tabs(ui));
             self.section(ui);
         } else {
             let whole = ui.available_rect_before_wrap();
@@ -59,7 +61,7 @@ impl App {
         }
     }
 
-    fn sections(&self) -> [(char, &'static str); 6] {
+    fn sections(&self) -> [(char, &'static str); 8] {
         let lang = self.lang;
         [
             (I_SET_DOWNLOADS, lang.sec_downloads()),
@@ -68,6 +70,8 @@ impl App {
             (I_SET_FINISH, lang.sec_done()),
             (I_SET_LOOK, lang.sec_look()),
             (I_REFRESH, lang.sec_update()),
+            (I_LINK, lang.t("插件", "Plugins")),
+            (I_COPY, "MCP"),
         ]
     }
 
@@ -155,7 +159,9 @@ impl App {
                     2 => self.set_network(ui),
                     3 => self.set_finish(ui),
                     4 => self.set_look(ui),
-                    _ => self.set_update(ui),
+                    5 => self.set_update(ui),
+                    6 => self.plugins.ui(ui, self.lang),
+                    _ => crate::plugins::mcp_ui(ui, self.lang),
                 }
             });
     }

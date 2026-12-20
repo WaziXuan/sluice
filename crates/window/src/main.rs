@@ -12,6 +12,7 @@ mod i18n;
 mod model;
 mod motion;
 mod play;
+mod plugins;
 mod png;
 mod settings;
 mod shot;

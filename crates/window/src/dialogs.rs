@@ -78,6 +78,7 @@ impl App {
         let one = links.as_ref().is_none_or(|l| l.len() == 1);
         let ready = links.is_some() && online;
         let link_id = Id::new("new-link");
+        let mut applied = false;
 
         let resp = dialog("new-download", ctx, 520.0, |ui| {
             title(ui, lang.act_new());
@@ -117,6 +118,7 @@ impl App {
             });
             ui.add_space(8.0);
             if one {
+                applied = self.plugins.suggest(ui, p, lang, enter);
                 form_row(ui, lang.file_name(), |ui| {
                     let edit = line_edit(&mut p.file_name, "new-name", lang.auto_name());
                     if field(ui, edit).changed() {
@@ -197,7 +199,7 @@ impl App {
                 }
             });
         });
-        if enter && ready {
+        if enter && ready && !applied {
             go = go.or(Some(false));
         }
         if let Some(paused) = go {
