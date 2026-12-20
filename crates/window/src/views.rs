@@ -43,6 +43,10 @@ impl Columns {
     }
 }
 
+fn categories_open(choice: Option<bool>, height: f32) -> bool {
+    choice.unwrap_or(height >= 700.)
+}
+
 impl App {
     pub fn main_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -82,6 +86,7 @@ impl App {
                     .show(ui, |ui| match self.view {
                         View::List => self.list_ui(ui),
                         View::Settings => self.settings_ui(ui),
+                        View::Plugins => self.plugins.ui(ui, self.lang),
                     });
             });
         self.new_dialog(&ctx);
@@ -104,6 +109,7 @@ impl App {
         let states = Filter::STATES.map(|f| (f, count(f)));
         let kinds = Category::ALL.map(|c| (Filter::Kind(c), count(Filter::Kind(c))));
         let (mut go, mut settings, mut update) = (None, false, false);
+        let mut plugins = false;
         let offer = self.update.as_ref().is_some_and(|u| u.offer.is_some());
         let frame = Frame::new().fill(sidebar()).inner_margin(Margin {
             left: 12,
@@ -149,17 +155,37 @@ impl App {
                     }
                 }
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(sbt(lang.kinds(), 11.0, text3()));
-                });
-                ui.add_space(2.0);
-                for (f, n) in kinds {
-                    let Filter::Kind(category) = f else { continue };
-                    let (icon, ..) = category_icon(category);
-                    if item(ui, icon, f.label(lang), n, Tone::Gray, on(f), "") {
-                        go = Some(f);
-                    }
+
+                let open = categories_open(self.categories, ctx.content_rect().height());
+                let active =
+                    matches!(self.filter, Filter::Kind(_)) && self.view == View::List && !open;
+                let label = if active {
+                    self.filter.label(lang)
+                } else {
+                    lang.kinds()
+                };
+                let icon = if open { I_CHEVRON_DOWN } else { I_FOLDER };
+                if item(
+                    ui,
+                    icon,
+                    label,
+                    0,
+                    Tone::Gray,
+                    active,
+                    lang.t("展开或收起文件分类", "Expand or collapse file types"),
+                ) {
+                    self.categories = Some(!open);
+                }
+                if open {
+                    ui.indent("file-kinds", |ui| {
+                        for (f, n) in kinds {
+                            let Filter::Kind(category) = f else { continue };
+                            let (icon, ..) = category_icon(category);
+                            if item(ui, icon, f.label(lang), n, Tone::Gray, on(f), "") {
+                                go = Some(f);
+                            }
+                        }
+                    });
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     if self.traffic(ui) {
@@ -172,6 +198,15 @@ impl App {
                     ui.add_space(8.0);
                     let on = self.view == View::Settings;
                     settings = item(ui, I_SETTINGS, lang.settings(), 0, Tone::Gray, on, "Ctrl+5");
+                    plugins = item(
+                        ui,
+                        I_EXTENSION,
+                        lang.t("插件", "Plugins"),
+                        0,
+                        Tone::Gray,
+                        self.view == View::Plugins,
+                        "",
+                    );
                     if offer {
                         let label = lang.update_ready();
                         update = item(ui, I_REFRESH, label, 0, Tone::Accent, false, "");
@@ -195,6 +230,9 @@ impl App {
             let r = panel.response.rect;
             ui.painter()
                 .vline(r.right(), r.y_range(), Stroke::new(1.0, border()));
+        }
+        if plugins {
+            self.open_plugins();
         }
         if settings || update {
             self.open_settings();
@@ -970,7 +1008,7 @@ impl App {
         // Not over the buttons of the details.
         let above = match self.view {
             View::List => self.details_height,
-            View::Settings => 0.0,
+            View::Settings | View::Plugins => 0.0,
         };
         let (mut undo, mut close) = (None, None);
         let area = egui::Area::new(Id::new("toasts"))
@@ -1026,8 +1064,8 @@ pub fn nav_item(
     let paint = |ui: &mut Ui| {
         let w = ui.available_width();
         // A low window has less air between the items, but all of them.
-        let h = if ui.ctx().content_rect().height() < 620.0 {
-            28.0
+        let h = if ui.ctx().content_rect().height() < 700.0 {
+            26.0
         } else {
             32.0
         };
@@ -1543,6 +1581,120 @@ mod tests {
         assert_eq!(all, chosen.len(), "no holes");
     }
 
+    #[test]
+    fn sidebar_clicks_preserve_selection_and_footer_position() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(
+            &cc,
+            crate::app::Options {
+                shot: Some(".".into()),
+                ..Default::default()
+            },
+        );
+        app.lang = Lang::Zh;
+        let mut click = |label: &str| {
+            let mut pos = egui::Pos2::ZERO;
+            for phase in 0..5 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(820., 640.))),
+                    ..Default::default()
+                };
+                input.events.push(egui::Event::PointerMoved(pos));
+                if phase >= 3 {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: phase == 3,
+                        modifiers: Default::default(),
+                    });
+                }
+                let out = ctx.run_ui(input, |ui| app.main_ui(ui));
+                if phase == 1 {
+                    pos = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == label && t.pos.x < 192. => {
+                                Some(t.visual_bounding_rect().center())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("Missing {label}"));
+                }
+            }
+            (app.view, app.filter, app.categories, pos.y)
+        };
+        let y = click("插件").3;
+        assert_eq!(click("类型").2, Some(true));
+        assert_eq!(click("视频").1, Filter::Kind(Category::Video));
+        let (_, filter, expanded, _) = click("类型");
+        assert_eq!(filter, Filter::Kind(Category::Video));
+        assert_eq!(expanded, Some(false));
+        click("视频");
+        let (page, _, _, after) = click("插件");
+        assert_eq!(page, View::Plugins);
+        assert_eq!(after, y);
+    }
+
+    #[test]
+    fn expanded_categories_leave_room_for_update_and_footer() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(
+            &cc,
+            crate::app::Options {
+                shot: Some(".".into()),
+                ..Default::default()
+            },
+        );
+        app.categories = Some(true);
+        app.update = Some(crate::demo::demo_update(true));
+        app.open_plugins();
+        for lang in [Lang::En, Lang::Zh] {
+            app.lang = lang;
+            for height in [640., 690., 693., 699., 700., 740.] {
+                let out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(820., height),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| app.main_ui(ui),
+                );
+                let y = |label: &str| {
+                    out.shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.pos.x < 192. && t.galley.text() == label => {
+                                Some(t.visual_bounding_rect().center().y)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {label} at {height}"))
+                };
+                let last = y(Filter::Kind(Category::Other).label(lang));
+                let update = y(lang.update_ready());
+                let plugins = y(lang.t("插件", "Plugins"));
+                assert!(
+                    update - last >= 26.
+                        && plugins - update >= 25.
+                        && y(lang.settings()) - plugins >= 25.,
+                    "height {height}: {last} {update} {plugins}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn category_override_wins_over_compact_default() {
+        assert!(!categories_open(None, 640.));
+        assert!(categories_open(None, 740.));
+        assert!(categories_open(Some(true), 640.));
+        assert!(!categories_open(Some(false), 740.));
+    }
     #[test]
     fn mouse_can_reach_completed_row_menu() {
         let ctx = egui::Context::default();

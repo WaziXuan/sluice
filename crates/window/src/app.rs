@@ -46,6 +46,7 @@ pub struct Options {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
     List,
+    Plugins,
     Settings,
 }
 
@@ -326,6 +327,7 @@ pub struct App {
     /// The open section of the settings page.
     pub section: usize,
     pub plugins: crate::plugins::Plugins,
+    pub categories: Option<bool>,
     pub filter: Filter,
     pub search: String,
     pub sort: Sort,
@@ -404,6 +406,7 @@ impl App {
             pending: HashMap::new(),
             view: View::List,
             section: 0,
+            categories: None,
             plugins: crate::plugins::Plugins::new(demo || opt.mode != Mode::Main),
             filter: Filter::All,
             search: String::new(),
@@ -1120,6 +1123,12 @@ impl App {
 
     // ------------------------------------------------------------ settings
 
+    pub fn open_plugins(&mut self) {
+        self.leave_settings();
+        self.pull = None;
+        self.view = View::Plugins;
+    }
+
     pub fn open_settings(&mut self) {
         if self.view != View::Settings {
             self.view = View::Settings;
@@ -1219,6 +1228,10 @@ impl App {
             return;
         }
         if hit(Modifiers::COMMAND, Key::F) {
+            if self.view == View::Plugins {
+                self.plugins.focus_search(ctx);
+                return;
+            }
             self.show(self.filter);
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_ID)));
         }
@@ -1232,7 +1245,7 @@ impl App {
         if focused.is_some() {
             return;
         }
-        if self.view == View::Settings {
+        if self.view != View::List {
             if hit(Modifiers::NONE, Key::Escape) {
                 self.show(self.filter);
             }

@@ -160,7 +160,13 @@ impl App {
                     3 => self.set_finish(ui),
                     4 => self.set_look(ui),
                     5 => self.set_update(ui),
-                    6 => self.plugins.ui(ui, self.lang),
+                    6 => {
+                        if ico_button(ui, I_EXTENSION, self.lang.t("打开插件中心", "Open plugins"))
+                            .clicked()
+                        {
+                            self.open_plugins();
+                        }
+                    }
                     _ => crate::plugins::mcp_ui(ui, self.lang),
                 }
             });

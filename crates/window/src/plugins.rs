@@ -59,6 +59,17 @@ fn parse(input: &str) -> Option<Rule> {
 }
 
 impl Rule {
+    fn matches_query(&self, q: &str) -> bool {
+        [&self.id, &self.from, &self.to]
+            .iter()
+            .any(|s| s.to_lowercase().contains(q))
+            || CATALOG.iter().any(|entry| {
+                entry.matches(q)
+                    && parse(entry.json)
+                        .is_some_and(|r| r.id == self.id && r.from == self.from && r.to == self.to)
+            })
+    }
+
     fn resolve(&self, link: &str) -> Option<String> {
         if !self.enabled || link.len() > 4096 || link.chars().any(char::is_whitespace) {
             return None;
@@ -114,7 +125,72 @@ fn read_rules(path: &Path) -> Option<(Vec<Rule>, usize)> {
     Some((rules, skipped))
 }
 
+struct Entry {
+    title: &'static str,
+    site: &'static str,
+    color: (u32, u32),
+    icon: char,
+    json: &'static str,
+}
+impl Entry {
+    fn matches(&self, q: &str) -> bool {
+        self.title.to_lowercase().contains(q)
+            || self.site.to_lowercase().contains(q)
+            || self.json.to_lowercase().contains(q)
+    }
+}
+const CATALOG: [Entry; 4] = [
+    Entry {
+        title: "Sluice",
+        icon: I_ACTIVE,
+        site: "GitHub",
+        color: (0x1566bd, 0x83baff),
+        json: EXAMPLE,
+    },
+    Entry {
+        title: "Rust",
+        icon: I_KIND_PROGRAM,
+        site: "GitHub",
+        color: (0xa34b21, 0xf6a577),
+        json: r#"{"id":"rust-raw","from":"https://github.com/rust-lang/rust/blob/","to":"https://raw.githubusercontent.com/rust-lang/rust/"}"#,
+    },
+    Entry {
+        title: "GitLab",
+        icon: I_CONNECTIONS,
+        site: "GitLab",
+        color: (0xb45309, 0xfac467),
+        json: r#"{"id":"gitlab-raw","from":"https://gitlab.com/gitlab-org/gitlab/-/blob/","to":"https://gitlab.com/gitlab-org/gitlab/-/raw/"}"#,
+    },
+    Entry {
+        title: "GPT-2",
+        icon: I_KIND_ARCHIVE,
+        site: "Hugging Face",
+        color: (0x087868, 0x6cdbbc),
+        json: r#"{"id":"gpt2-files","from":"https://huggingface.co/openai-community/gpt2/blob/","to":"https://huggingface.co/openai-community/gpt2/resolve/"}"#,
+    },
+];
+fn columns(width: f32) -> usize {
+    if width >= 1020. {
+        3
+    } else if width >= 560. {
+        2
+    } else {
+        1
+    }
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Tab {
+    #[default]
+    Discover,
+    Installed,
+    Mcp,
+}
+
 pub struct Plugins {
+    tab: Tab,
+    query: String,
+    editing: bool,
+    bundled: bool,
     path: Option<PathBuf>,
     rules: Vec<Rule>,
     draft: String,
@@ -124,6 +200,12 @@ pub struct Plugins {
 }
 
 impl Plugins {
+    pub(crate) fn focus_search(&self, ctx: &eframe::egui::Context) {
+        if !self.editing && self.tab != Tab::Mcp {
+            ctx.memory_mut(|m| m.request_focus(eframe::egui::Id::new("plugin-search")));
+        }
+    }
+
     pub fn new(ephemeral: bool) -> Self {
         if ephemeral {
             return Self::load(None);
@@ -150,6 +232,10 @@ impl Plugins {
             skipped,
             rules,
             draft: String::new(),
+            tab: Tab::default(),
+            query: String::new(),
+            editing: false,
+            bundled: false,
             save_failed: false,
         }
     }
@@ -197,10 +283,173 @@ impl Plugins {
         }
         next.push(r);
         if self.save(next) {
-            self.draft.clear()
+            self.draft.clear();
+            self.editing = false;
+            self.query.clear();
+            self.tab = Tab::Installed;
         }
     }
     pub fn ui(&mut self, ui: &mut Ui, lang: Lang) {
+        page_header(ui, lang.t("插件", "Plugins"), "", |ui| {
+            if self.editing {
+                if button(ui, lang.t("返回", "Back")).clicked() {
+                    self.editing = false;
+                }
+            } else if self.tab != Tab::Mcp {
+                if ico_button(ui, I_ADD, lang.t("导入 JSON", "Import JSON")).clicked() {
+                    self.bundled = false;
+                    self.editing = true;
+                    self.draft.clear();
+                }
+                ui.add_space(4.);
+                field(
+                    ui,
+                    line_edit(
+                        &mut self.query,
+                        "plugin-search",
+                        lang.t("搜索名称或域名", "Search name or domain"),
+                    )
+                    .desired_width(ui.available_width().min(242.)),
+                );
+            }
+        });
+        if !self.editing {
+            ui.horizontal(|ui| {
+                for (tab, title) in [
+                    (Tab::Discover, lang.t("发现", "Discover").to_owned()),
+                    (
+                        Tab::Installed,
+                        format!("{}  {}", lang.t("已安装", "Installed"), self.rules.len()),
+                    ),
+                    (Tab::Mcp, "MCP".to_owned()),
+                ] {
+                    let on = self.tab == tab;
+                    let response = ui
+                        .selectable_label(on, sbt(title, 13., if on { accent() } else { text2() }));
+                    if response.clicked() {
+                        self.tab = tab;
+                        self.query.clear();
+                    }
+                }
+            });
+            ui.add_space(8.);
+            ui.separator();
+            ui.add_space(10.);
+        }
+        ScrollArea::vertical()
+            .id_salt(("plugin-body", self.tab, self.editing))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = eframe::egui::vec2(12., 12.);
+                if !self.editing && self.tab == Tab::Mcp {
+                    mcp_ui(ui, lang);
+                    return;
+                }
+                self.body(ui, lang);
+            });
+    }
+
+    fn discover(&mut self, ui: &mut Ui, lang: Lang) {
+        let q = self.query.trim().to_lowercase();
+        let entries: Vec<_> = CATALOG.iter().filter(|e| e.matches(&q)).collect();
+        if entries.is_empty() {
+            self.empty(ui, lang);
+            return;
+        }
+        wrap_label(ui,lang.t("内置链接规则 · 每条仅适用于指定仓库，安装前可查看完整地址。","Built-in link rules · Each covers one repository. Review the addresses before installing."),13.,text2());
+        let count = columns(ui.available_width());
+        for row in entries.chunks(count) {
+            ui.columns(count, |cols| {
+                for (ui, entry) in cols.iter_mut().zip(row) {
+                    let rule = parse(entry.json).expect("validated bundled rule");
+                    let installed = self
+                        .rules
+                        .iter()
+                        .any(|r| r.id == rule.id && r.from == rule.from && r.to == rule.to);
+                    card().inner_margin(16).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 10.;
+                        ui.horizontal(|ui| {
+                            let tint = c(entry.color.0, entry.color.1);
+                            eframe::egui::Frame::new()
+                                .fill(tint.gamma_multiply(0.12))
+                                .corner_radius(9)
+                                .inner_margin(9)
+                                .show(ui, |ui| {
+                                    ui.label(ico(entry.icon, 20., tint));
+                                });
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.;
+                                ui.label(sbt(entry.title, 15., text()));
+                                ui.label(txt(entry.site, 12., text3()));
+                            });
+                        });
+                        let repo = rule
+                            .from
+                            .split('/')
+                            .skip(3)
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        wrap_label(
+                            ui,
+                            &if lang == Lang::Zh {
+                                format!("{repo} · 文件直链")
+                            } else {
+                                format!("{repo} · Raw files")
+                            },
+                            13.,
+                            text2(),
+                        );
+                        ui.horizontal(|ui| {
+                            if icon_button(ui, I_COPY, lang.t("复制规则", "Copy JSON")).clicked()
+                            {
+                                ui.ctx().copy_text(entry.json.into());
+                            }
+                            ui.with_layout(
+                                eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
+                                |ui| {
+                                    if installed {
+                                        if button(ui, lang.t("管理", "Manage")).clicked() {
+                                            self.tab = Tab::Installed;
+                                            self.query = rule.id.clone();
+                                        }
+                                    } else if button(ui, lang.t("查看权限", "View permissions"))
+                                        .clicked()
+                                    {
+                                        self.bundled = true;
+                                        self.draft = format!(
+                                            "{:#}",
+                                            serde_json::from_str::<Value>(entry.json).unwrap()
+                                        );
+                                        self.editing = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
+            });
+        }
+    }
+    fn empty(&mut self, ui: &mut Ui, lang: Lang) {
+        ui.add_space(36.);
+        ui.vertical_centered(|ui| {
+            ui.label(ico(I_EXTENSION, 26., text3()));
+            if !self.query.is_empty() {
+                ui.label(lang.t("没有符合条件的插件", "No matching plugins"));
+                if button(ui, lang.t("清除搜索", "Clear search")).clicked() {
+                    self.query.clear();
+                }
+            } else {
+                ui.label(lang.t("还没有安装插件", "No plugins installed"));
+                if button(ui, lang.t("浏览内置规则", "Browse built-in rules")).clicked() {
+                    self.tab = Tab::Discover;
+                }
+            }
+        });
+    }
+    fn body(&mut self, ui: &mut Ui, lang: Lang) {
         if self.broken {
             wrap_label(
                 ui,
@@ -222,52 +471,74 @@ impl Plugins {
         if self.skipped > 0 {
             wrap_label(ui,lang.t("已跳过无效或重复的规则，保存更改时将移除这些条目。","Invalid or duplicate rules skipped. Saving changes will discard those entries."),13.0,warning());
         }
-        let mut action = None;
-        for (i, r) in self.rules.iter().enumerate() {
-            group(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                r.scope(ui, lang);
-                ui.horizontal_wrapped(|ui| {
-                    let label = if r.enabled {
-                        lang.t("停用", "Disable")
-                    } else {
-                        lang.t("启用", "Enable")
-                    };
-                    if button(ui, label).clicked() {
-                        action = Some((i, false))
-                    }
-                    if danger_button(ui, lang.t("移除", "Remove")).clicked() {
-                        action = Some((i, true))
-                    }
+        if !self.editing {
+            if self.tab == Tab::Discover {
+                self.discover(ui, lang);
+                return;
+            }
+            let q = self.query.trim().to_lowercase();
+            let mut found = false;
+            let mut action = None;
+            for (i, r) in self.rules.iter().enumerate() {
+                if !r.matches_query(&q) {
+                    continue;
+                }
+                found = true;
+                group(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    r.scope(ui, lang);
+                    ui.horizontal_wrapped(|ui| {
+                        let label = if r.enabled {
+                            lang.t("停用", "Disable")
+                        } else {
+                            lang.t("启用", "Enable")
+                        };
+                        if button(ui, label).clicked() {
+                            action = Some((i, false))
+                        }
+                        if danger_button(ui, lang.t("移除", "Remove")).clicked() {
+                            action = Some((i, true))
+                        }
+                    });
                 });
-            });
-        }
-        if let Some((i, remove)) = action {
-            self.change(i, remove)
+            }
+            if let Some((i, remove)) = action {
+                self.change(i, remove)
+            }
+            if !found {
+                self.empty(ui, lang)
+            }
+            return;
         }
         group(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(sbt(
-                lang.t("添加链接解析规则", "Add a link rule"),
-                15.0,
-                text(),
-            ));
-            wrap_label(ui,lang.t("粘贴 JSON。新建单个下载时，匹配最具体的前缀，点击应用才替换。规则不能运行脚本、联网或读取文件。","Paste JSON. The longest matching prefix suggests a replacement for a single new download. Apply it manually. Rules cannot run code, access files or make requests."),13.0,text2());
-            if button(ui, lang.t("载入 GitHub 示例", "Load GitHub example")).clicked() {
-                self.draft = EXAMPLE.into()
+            if self.bundled {
+                ui.label(sbt(lang.t("安装前确认", "Review permissions"), 16., text()));
+                wrap_label(ui,lang.t("仅匹配下方地址前缀。规则本身无法联网、读取文件或运行脚本。","Only the source prefix below matches. Rules cannot access the network, read files or run scripts."),13.,text2());
+                ui.separator();
+            } else {
+                ui.label(sbt(
+                    lang.t("添加链接解析规则", "Add a link rule"),
+                    15.0,
+                    text(),
+                ));
+                wrap_label(ui,lang.t("粘贴 JSON。新建单个下载时，匹配最具体的前缀，点击应用才替换。规则不能运行脚本、联网或读取文件。","Paste JSON. The longest matching prefix suggests a replacement for a single new download. Apply it manually. Rules cannot run code, access files or make requests."),13.0,text2());
+                if button(ui, lang.t("载入 GitHub 示例", "Load GitHub example")).clicked() {
+                    self.draft = EXAMPLE.into()
+                }
+                ScrollArea::vertical()
+                    .id_salt("rule-editor")
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(&mut self.draft)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(5)
+                                .char_limit(4096),
+                        );
+                    });
             }
-            ScrollArea::vertical()
-                .id_salt("rule-editor")
-                .max_height(150.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        TextEdit::multiline(&mut self.draft)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(5)
-                            .char_limit(4096),
-                    );
-                });
             if self.draft.trim().is_empty() {
                 return;
             }
@@ -290,18 +561,23 @@ impl Plugins {
                 return;
             }
             wrap_label(ui,lang.t("应用后，Sluice 会将剩余路径发送至目标站点，丢弃参数、片段、登录信息和来源页。请核对目标。","On Apply, Sluice sends the remaining path to the target, dropping queries, fragments, sign-in and referrer. Check the destination."),13.0,text2());
-            if primary_button(
-                ui,
-                if replace {
-                    lang.t("授权并替换同名规则", "Approve and replace")
-                } else {
-                    lang.t("授权并安装", "Approve and install")
-                },
-            )
-            .clicked()
-            {
-                self.approve(r)
-            }
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(
+                    ui,
+                    if replace {
+                        lang.t("授权并替换同名规则", "Approve and replace")
+                    } else {
+                        lang.t("授权并安装", "Approve and install")
+                    },
+                )
+                .clicked()
+                {
+                    self.approve(r)
+                }
+                if button(ui, lang.t("取消", "Cancel")).clicked() {
+                    self.editing = false;
+                }
+            });
         });
     }
 
@@ -408,6 +684,60 @@ pub fn mcp_ui(ui: &mut Ui, lang: Lang) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_and_title_are_searchable_before_and_after_install() {
+        for e in CATALOG {
+            let r = parse(e.json).unwrap();
+            for q in [e.site, e.title] {
+                let q = q.to_lowercase();
+                assert!(e.matches(&q));
+                assert!(r.matches_query(&q));
+            }
+        }
+    }
+
+    #[test]
+    fn find_shortcut_stays_in_plugins() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::App::new(
+            &cc,
+            crate::app::Options {
+                shot: Some(".".into()),
+                ..Default::default()
+            },
+        );
+        app.open_plugins();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        let _ = ctx.run_ui(input, |ui| {
+            app.handle_keys(ui.ctx());
+            app.main_ui(ui);
+        });
+        assert_eq!(app.view, crate::app::View::Plugins);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("plugin-search"))));
+    }
+    #[test]
+    fn catalog_rules_match_only_the_listed_repository() {
+        for entry in CATALOG {
+            let r = parse(entry.json).unwrap();
+            assert!(r.resolve(&format!("{}main/file.txt", r.from)).is_some());
+            assert!(r.resolve("https://example.org/other/file").is_none());
+            assert!(entry.matches(&entry.title.to_lowercase()));
+            assert!(!entry.matches("no-such-plugin"));
+        }
+        assert_eq!(columns(520.), 1);
+        assert_eq!(columns(856.), 2);
+        assert_eq!(columns(1190.), 3);
+    }
     #[test]
     fn disabled_rule_stays_disabled_after_approval() {
         let mut p = Plugins::load(None);
@@ -444,7 +774,7 @@ mod tests {
             ..Default::default()
         };
         for label in [
-            "Load GitHub example",
+            "View permissions",
             "Approve and install",
             "Apply and clear sign-in and referrer",
         ] {
