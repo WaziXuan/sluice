@@ -1,12 +1,14 @@
 //! Main window: sidebar, task list (only the visible rows are drawn), details panel.
 
+use std::collections::BTreeSet;
+
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin, Rect,
     Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, vec2,
 };
 use sluice_core::{Category, TaskId, TaskKind, TaskState, TaskView};
 
-use crate::app::{Act, App, SEARCH_ID, Tuning, View};
+use crate::app::{Act, App, Pull, SEARCH_ID, Tuning, View};
 use crate::fmt;
 use crate::i18n::Lang;
 use crate::model::{self, Filter, Mods, Sort, Status};
@@ -323,6 +325,7 @@ impl App {
             self.offline_banner(ui);
         }
         if self.visible.is_empty() {
+            self.pull = None;
             return self.empty_state(ui);
         }
         self.rows(ui);
@@ -414,6 +417,16 @@ impl App {
 
         let visible = std::mem::take(&mut self.visible);
         let (mut acts, mut picked) = (Vec::new(), None);
+        // Under the rows: they get the clicks, this gets the pulling, also beside them.
+        let list = ui.available_rect_before_wrap();
+        let zone = list.expand2(vec2(24.0, 0.0));
+        let ground = ui.interact(zone, Id::new("list-ground"), Sense::click_and_drag());
+        let scroll_id = ui.make_persistent_id(egui::IdSalt::new("tasks"));
+        let offset = |ctx: &egui::Context| {
+            egui::scroll_area::State::load(ctx, scroll_id).map_or(0.0, |s| s.offset.y)
+        };
+        let most = (visible.len() as f32 * ROW_H - list.height()).max(0.0);
+        let pulled_to = self.pull_box(ui, &ground, list, offset(ui.ctx()).min(most), most);
         let mut area = ScrollArea::vertical()
             .id_salt("tasks")
             .auto_shrink([false, false]);
@@ -423,8 +436,7 @@ impl App {
             .and_then(|id| visible.iter().position(|x| *x == id))
         {
             // Only as far as needed to see the row.
-            let id = ui.make_persistent_id(Id::new("tasks"));
-            let now = egui::scroll_area::State::load(ui.ctx(), id).map_or(0.0, |s| s.offset.y);
+            let now = offset(ui.ctx());
             let (top, h) = (i as f32 * ROW_H, ui.available_height());
             if top < now {
                 area = area.vertical_scroll_offset(top);
@@ -432,11 +444,31 @@ impl App {
                 area = area.vertical_scroll_offset(top + ROW_H - h);
             }
         }
-        area.show_rows(ui, ROW_H, visible.len(), |ui, range| {
-            for &id in &visible[range] {
+        if let Some(to) = pulled_to {
+            area = area.vertical_scroll_offset(to);
+        }
+        if let Some(pull) = &self.pull {
+            let end = pull.to.y - list.top() + pulled_to.unwrap_or_else(|| offset(ui.ctx()));
+            let touched = model::rows_between(pull.from.y, end, ROW_H, visible.len());
+            let down = end >= pull.from.y;
+            self.selection
+                .pull(&pull.before, &visible[touched], &visible, down, pull.mods);
+        }
+        let sole = self.selection.ids().nth(1).is_none();
+        let focus = self.selection.focus().filter(|_| !sole);
+        let out = area.show_rows(ui, ROW_H, visible.len(), |ui, range| {
+            for i in range {
+                let id = visible[i];
                 let Some(task) = self.task(id) else { continue };
                 let selected = self.selection.contains(id);
-                let resp = row(ui, task, selected, lang, &mut acts);
+                let next = visible.get(i + 1);
+                let look = Look {
+                    selected,
+                    sole,
+                    focus: focus == Some(id),
+                    line: !next.is_some_and(|id| self.selection.contains(*id)),
+                };
+                let resp = row(ui, task, look, lang, &mut acts);
                 if resp.clicked() || (resp.secondary_clicked() && !selected) {
                     let mods = ui.input(|i| Mods {
                         ctrl: i.modifiers.command,
@@ -459,12 +491,104 @@ impl App {
         });
         if let Some((id, mods)) = picked {
             self.selection.click(id, &visible, mods);
+        } else if ground.clicked() && ui.input(|i| i.modifiers.is_none()) {
+            self.selection.clear();
+        }
+        let shape = self.pull.as_ref().map(|pull| {
+            let from = pull.from.y + list.top() - out.state.offset.y;
+            Rect::from_two_pos(egui::pos2(pull.from.x, from), pull.to)
+        });
+        if let Some((shape, shown)) = motion::fading(ui.ctx(), Id::new("list-pull"), shape) {
+            ui.painter().with_clip_rect(zone).rect(
+                shape,
+                4,
+                accent().gamma_multiply(0.07 * shown),
+                Stroke::new(1.0, accent().gamma_multiply(0.7 * shown)),
+                StrokeKind::Inside,
+            );
+        }
+        if let Some(pull) = &self.pull
+            && !self.selection.is_empty()
+        {
+            self.pull_note(ui, pull.to, list);
         }
         self.visible = visible;
         let ctx = ui.ctx().clone();
         for act in acts {
             self.act(&ctx, act);
         }
+    }
+
+    /// How many tasks the box has, and how large they are, next to the pointer.
+    fn pull_note(&self, ui: &Ui, at: egui::Pos2, list: Rect) {
+        let ids: Vec<TaskId> = self.selection.ids().collect();
+        let note = self.sum_of(self.lang.items(ids.len()), &ids);
+        let font = FontId::new(12.0, semibold());
+        let p = ui.painter().with_clip_rect(list);
+        let g = p.layout_no_wrap(note, font, text());
+        let size = g.size() + vec2(16.0, 8.0);
+        let room = Rect::from_min_max(list.min, (list.max - size).max(list.min));
+        let r = Rect::from_min_size(room.clamp(at + vec2(14.0, 16.0)), size);
+        let line = Stroke::new(1.0, border_strong());
+        p.rect(r, 6, popup(), line, StrokeKind::Inside);
+        p.galley(r.min + vec2(8.0, 4.0), g, text());
+    }
+
+    /// "3 个任务 · 714 MB"; without the size while it is unknown.
+    fn sum_of(&self, count: String, ids: &[TaskId]) -> String {
+        let tasks = ids.iter().filter_map(|id| self.task(*id));
+        match tasks.map(|t| t.total.unwrap_or(t.done)).sum() {
+            0 => count,
+            size => format!("{count} · {}", fmt::fmt_size(size)),
+        }
+    }
+
+    /// Starts, follows and ends the selection box. Past the top or bottom edge the list
+    /// moves along, faster the further out the pointer is; returns where it moved to.
+    fn pull_box(
+        &mut self,
+        ui: &Ui,
+        ground: &Response,
+        list: Rect,
+        offset: f32,
+        most: f32,
+    ) -> Option<f32> {
+        if ground.drag_started_by(egui::PointerButton::Primary)
+            && let Some(at) = ui.input(|i| i.pointer.press_origin())
+        {
+            let mods = ui.input(|i| Mods {
+                ctrl: i.modifiers.command,
+                shift: i.modifiers.shift,
+            });
+            self.pull = Some(Pull {
+                from: egui::pos2(at.x, at.y - list.top() + offset),
+                to: at,
+                mods,
+                before: self.selection.clone(),
+            });
+            // Delete and Space are for the list now, not for the search field.
+            ui.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        if !ground.dragged() {
+            self.pull = None;
+        }
+        let pull = self.pull.as_mut()?;
+        if let Some(at) = ui.input(|i| i.pointer.latest_pos()) {
+            pull.to = at;
+        }
+        let y = pull.to.y;
+        let out = (y - list.bottom()).max(0.0) - (list.top() - y).max(0.0);
+        let to = (offset + out.clamp(-120.0, 120.0) * 10.0 * ui.input(|i| i.stable_dt.min(0.05)))
+            .clamp(0.0, most);
+        if out == 0.0 || to == offset {
+            return None;
+        }
+        ui.ctx().request_repaint();
+        Some(to)
     }
 
     fn offline_banner(&mut self, ui: &mut Ui) {
@@ -552,8 +676,13 @@ impl App {
         let ctx = ui.ctx().clone();
         let chosen: Vec<TaskId> = self.selection.ids().collect();
         let one = chosen.len() == 1;
-        let full = motion::opening(&ctx, Id::new("details-full"), one && self.details_open);
-        let shown = motion::opening(&ctx, Id::new("details"), !chosen.is_empty());
+        // It keeps its size while a box is pulled, so the list stays still under the pointer.
+        let (open, large) = match &self.pull {
+            Some(pull) => (!pull.before.is_empty(), pull.before.ids().count() == 1),
+            None => (!chosen.is_empty(), one),
+        };
+        let full = motion::opening(&ctx, Id::new("details-full"), large && self.details_open);
+        let shown = motion::opening(&ctx, Id::new("details"), open);
         let height = shown * egui::lerp(56.0..=236.0, full);
         self.details_height = height;
         if height <= 0.0 {
@@ -596,6 +725,8 @@ impl App {
     fn details_head(&mut self, ui: &mut Ui, t: &TaskView, ids: &[TaskId], acts: &mut Vec<Act>) {
         let lang = self.lang;
         let one = ids.len() == 1;
+        // A narrow window does without the button: Esc and a click beside the rows do it too.
+        let roomy = ui.available_width() > 760.0;
         ui.horizontal(|ui| {
             ui.set_min_height(CONTROL_H);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -614,10 +745,12 @@ impl App {
                     task_menu(ui, t, ids.to_vec(), lang, acts);
                 });
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let has = |fits: fn(&TaskState) -> bool| {
+                let fitting = |fits: fn(&TaskState) -> bool| {
                     ids.iter()
-                        .any(|id| self.task(*id).is_some_and(|t| fits(&t.state)))
+                        .filter(|id| self.task(**id).is_some_and(|t| fits(&t.state)))
+                        .count()
                 };
+                let (resumable, pausable) = (fitting(model::can_resume), fitting(model::can_pause));
                 if one && t.state == TaskState::Done {
                     if ico_button(ui, I_FOLDER, lang.act_open_folder()).clicked() {
                         acts.push(Act::OpenFolder(t.id));
@@ -633,25 +766,35 @@ impl App {
                     if primary_ico_button(ui, I_LINK, lang.act_relink()).clicked() {
                         acts.push(Act::Relink(t.id));
                     }
-                } else if has(model::can_resume) {
+                } else if resumable > 0 {
                     let failed = one && matches!(t.state, TaskState::Failed { .. });
                     let label = if failed {
                         lang.act_retry()
                     } else {
                         lang.act_resume()
                     };
-                    if primary_ico_button(ui, I_PLAY, label).clicked() {
+                    let label = lang.for_some(label, resumable, ids.len());
+                    if primary_ico_button(ui, I_PLAY, &label).clicked() {
                         acts.push(Act::Resume(ids.to_vec()));
                     }
                 }
-                if has(model::can_pause) && ico_button(ui, I_PAUSE, lang.act_pause()).clicked() {
+                let label = lang.for_some(lang.act_pause(), pausable, ids.len());
+                if pausable > 0 && ico_button(ui, I_PAUSE, &label).clicked() {
                     acts.push(Act::Pause(ids.to_vec()));
+                }
+                if !one
+                    && roomy
+                    && button(ui, lang.act_deselect())
+                        .on_hover_text("Esc")
+                        .clicked()
+                {
+                    self.selection.clear();
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let name = if one {
                         t.file_name.clone()
                     } else {
-                        lang.selected(ids.len())
+                        self.sum_of(lang.selected(ids.len()), ids)
                     };
                     let room = ui.available_width() - 8.0;
                     let font = FontId::new(14.0, semibold());
@@ -662,9 +805,51 @@ impl App {
                     if elided {
                         resp.on_hover_text(name);
                     }
+                    if !one {
+                        self.state_counts(ui, ids);
+                    }
                 });
             });
         });
+    }
+
+    /// What the selected tasks are doing, when they differ. Each count picks just those.
+    fn state_counts(&mut self, ui: &mut Ui, ids: &[TaskId]) {
+        let lang = self.lang;
+        let tasks = ids.iter().filter_map(|id| self.task(*id));
+        let groups = model::groups(tasks.map(|t| (t.id, &t.state)));
+        if groups.len() < 2 {
+            return;
+        }
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(8.0);
+        // All of them or none: a missing group would read as "there are no others".
+        let full = |n: usize, status: Status| format!("{n} {}", status.label(lang));
+        let widths = |short: bool| -> f32 {
+            let one = |(status, ids): &(Status, BTreeSet<TaskId>)| {
+                let label = if short {
+                    ids.len().to_string()
+                } else {
+                    full(ids.len(), *status)
+                };
+                count_chip_width(ui, &label)
+            };
+            groups.iter().map(one).sum()
+        };
+        let room = ui.available_width();
+        let short = widths(false) > room;
+        if short && widths(true) > room {
+            return;
+        }
+        for (status, ids) in groups {
+            let long = full(ids.len(), status);
+            let tip = format!("{long} · {}", lang.only_these());
+            let label = if short { ids.len().to_string() } else { long };
+            let (icon, tone) = (status_icon(status), tone_of_status(status));
+            if count_chip(ui, icon, &label, tone, &tip).clicked() {
+                self.selection.narrow(ids);
+            }
+        }
     }
 
     fn details_body(&mut self, ui: &mut Ui, t: &TaskView, acts: &mut Vec<Act>) {
@@ -894,7 +1079,11 @@ pub fn nav_item(
 }
 
 pub fn tone_of(s: &TaskState) -> Tone {
-    match model::status_of(s) {
+    tone_of_status(model::status_of(s))
+}
+
+fn tone_of_status(s: Status) -> Tone {
+    match s {
         Status::Running | Status::Probing | Status::Merging => Tone::Accent,
         Status::Done => Tone::Green,
         Status::Failed => Tone::Red,
@@ -905,7 +1094,11 @@ pub fn tone_of(s: &TaskState) -> Tone {
 
 /// The symbol of a state: it differs by shape, so colour is never the only sign.
 pub fn state_icon(s: &TaskState) -> char {
-    match model::status_of(s) {
+    status_icon(model::status_of(s))
+}
+
+fn status_icon(s: Status) -> char {
+    match s {
         Status::Running | Status::Probing => I_ACTIVE,
         Status::Merging => I_REFRESH,
         Status::Done => I_CHECK,
@@ -916,28 +1109,59 @@ pub fn state_icon(s: &TaskState) -> char {
     }
 }
 
+/// How a row stands among the others.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    selected: bool,
+    /// At most one is selected: it keeps its buttons and the bar on its left. With
+    /// several, the bar below has the buttons and each has a tick.
+    sole: bool,
+    /// Reached last of several.
+    focus: bool,
+    /// A line under it: not towards a selected row.
+    line: bool,
+}
+
 /// One task: file and state, progress, speed, time left, size and two buttons.
-fn row(ui: &mut Ui, t: &TaskView, selected: bool, lang: Lang, acts: &mut Vec<Act>) -> Response {
+fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -> Response {
+    let Look { selected, sole, .. } = look;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let resp = ui
         .interact(rect, Id::new(("task", t.id.0)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let over = ui.rect_contains_pointer(rect);
+    let over = ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none();
     let columns = Columns::new(rect);
     let p = ui.painter();
     let fade = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("hover"), over, motion::secs(0.08));
-    let back = rect.shrink2(vec2(0.0, 1.0));
+    let time = motion::secs(if selected { 0.08 } else { 0.11 });
+    let lit = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("selected"), selected, time);
+    // A gap between two selected rows, so each stays one thing.
+    let back = rect.shrink2(vec2(0.0, 3.0));
+    let outline = |opacity: f32| {
+        let line = Stroke::new(1.0, accent().gamma_multiply(opacity));
+        p.rect_stroke(back, 8, line, StrokeKind::Inside);
+    };
+    if lit < 1.0 && fade > 0.0 {
+        p.rect_filled(back, 8, hover().gamma_multiply(fade * (1.0 - lit)));
+    }
+    if lit > 0.0 {
+        p.rect_filled(back, 8, selected_bg().gamma_multiply(lit));
+    }
     if selected {
-        p.rect_filled(back, 6, selected_bg());
-        let bar = Rect::from_center_size(back.left_center() + vec2(1.5, 0.0), vec2(3.0, 24.0));
-        p.rect_filled(bar, 2, accent());
-    } else {
-        if fade > 0.0 {
-            p.rect_filled(back, 6, hover().gamma_multiply(fade));
+        if sole {
+            let bar = Rect::from_center_size(back.left_center() + vec2(1.5, 0.0), vec2(3.0, 20.0));
+            p.rect_filled(bar, 2, accent());
+        } else if look.focus {
+            outline(0.85);
+        } else if fade > 0.0 {
+            outline(0.3 * fade);
         }
-        let line = Stroke::new(1.0, border().gamma_multiply(1.0 - fade));
+    } else if look.line {
+        let line = Stroke::new(1.0, border().gamma_multiply((1.0 - fade) * (1.0 - lit)));
         let from = rect.left() + PAD + 46.0;
         p.hline(from..=rect.right() - PAD, rect.bottom() - 0.5, line);
     }
@@ -945,6 +1169,14 @@ fn row(ui: &mut Ui, t: &TaskView, selected: bool, lang: Lang, acts: &mut Vec<Act
     let name = columns.0[0];
     let tile = Rect::from_center_size(egui::pos2(name.min + 17.0, y), vec2(34.0, 34.0));
     file_tile(p, tile, model::category_of(t));
+    let ticked = ui.ctx().animate_bool_with_time(
+        resp.id.with("tick"),
+        selected && !sole,
+        motion::secs(0.08),
+    );
+    if ticked > 0.0 {
+        tick(p, tile, selected_bg(), ticked);
+    }
     let left = tile.right() + 12.0;
     let room = name.max - left;
 
@@ -991,7 +1223,8 @@ fn row(ui: &mut Ui, t: &TaskView, selected: bool, lang: Lang, acts: &mut Vec<Act
             egui::pos2(progress.min, y - 3.0),
             vec2(progress.span() - 50.0, 6.0),
         );
-        progress_bar(p, bar, fmt::progress_fraction(t), fill);
+        let bed = if selected { track_selected() } else { track() };
+        progress_bar_in(p, bar, fmt::progress_fraction(t), fill, bed);
         let percent = fmt::percent_text(t);
         let end = egui::pos2(progress.max, y);
         p.text(end, Align2::RIGHT_CENTER, percent, plain(12.0), text2());
@@ -1015,7 +1248,7 @@ fn row(ui: &mut Ui, t: &TaskView, selected: bool, lang: Lang, acts: &mut Vec<Act
     let menu_open = ui
         .data(|d| d.get_temp::<(TaskId, Id)>(anchor))
         .is_some_and(|(task, popup)| task == t.id && egui::Popup::is_id_open(ui.ctx(), popup));
-    if over || selected || menu_open {
+    if (over && !selected) || (selected && sole) || menu_open {
         let place = Rect::from_x_y_ranges(columns.0[5], rect.y_range());
         let builder = egui::UiBuilder::new()
             .id_salt(("buttons", t.id.0))
@@ -1156,6 +1389,160 @@ mod tests {
             }
         }
     }
+
+    /// The real list with made-up tasks, and a pointer that moves as a hand would.
+    struct Hand {
+        ctx: egui::Context,
+        app: App,
+        time: f64,
+    }
+
+    impl Hand {
+        fn new(tasks: usize) -> Self {
+            let ctx = egui::Context::default();
+            let options = crate::app::Options {
+                mode: crate::app::Mode::Main,
+                play: Some(String::new()),
+                live: false,
+                shot: None,
+                theme: Some("dark".into()),
+                size: None,
+                lang: Some("en".into()),
+                updated: false,
+            };
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = App::new(&cc, options);
+            let mut many = crate::demo::demo_many("temp");
+            many.truncate(tasks);
+            app.replace_tasks(many);
+            app.visible = app.tasks.iter().map(|t| t.id).collect();
+            let mut hand = Hand {
+                ctx,
+                app,
+                time: 0.0,
+            };
+            hand.frame(vec![]);
+            hand.frame(vec![]);
+            hand
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 400.))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let _ = self.ctx.run_ui(input, |ui| self.app.rows(ui));
+        }
+
+        fn go(&mut self, x: f32, y: f32) {
+            self.frame(vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+        }
+
+        fn press(&mut self, x: f32, y: f32, pressed: bool) {
+            self.go(x, y);
+            self.frame(vec![egui::Event::PointerButton {
+                pos: egui::pos2(x, y),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+
+        fn chosen(&self) -> Vec<usize> {
+            let at = |id| self.app.visible.iter().position(|x| *x == id).unwrap();
+            let mut at: Vec<_> = self.app.selection.ids().map(at).collect();
+            at.sort();
+            at
+        }
+    }
+
+    /// The middle of a row on the screen: the header is 26 high.
+    fn middle(row: usize) -> f32 {
+        26.0 + (row as f32 + 0.5) * ROW_H
+    }
+
+    #[test]
+    fn a_box_pulled_over_rows_selects_them_as_it_goes() {
+        let mut hand = Hand::new(5);
+        hand.press(300.0, middle(1), true);
+        hand.go(320.0, middle(2));
+        hand.go(320.0, middle(3));
+        assert_eq!(hand.chosen(), [1, 2, 3]);
+        hand.go(320.0, middle(2));
+        assert_eq!(hand.chosen(), [1, 2]);
+        hand.press(320.0, middle(2), false);
+        hand.go(320.0, middle(4));
+        assert_eq!(hand.chosen(), [1, 2], "letting go must not click or go on");
+        assert!(hand.app.pull.is_none());
+    }
+
+    #[test]
+    fn esc_gives_back_what_was_selected_before_the_box() {
+        let mut hand = Hand::new(5);
+        hand.press(300.0, middle(4), true);
+        hand.press(300.0, middle(4), false);
+        hand.press(300.0, middle(0), true);
+        hand.go(300.0, middle(2));
+        assert_eq!(hand.chosen(), [0, 1, 2]);
+        hand.ctx.input_mut(|i| {
+            i.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            })
+        });
+        let ctx = hand.ctx.clone();
+        hand.app.handle_keys(&ctx);
+        assert_eq!(hand.chosen(), [4]);
+        hand.go(300.0, middle(3));
+        assert_eq!(
+            hand.chosen(),
+            [4],
+            "it stays cancelled while the button is down"
+        );
+    }
+
+    #[test]
+    fn a_box_can_start_below_the_last_row() {
+        let mut hand = Hand::new(3);
+        hand.press(300.0, 350.0, true);
+        hand.go(300.0, 300.0);
+        assert!(hand.chosen().is_empty());
+        hand.go(300.0, middle(1));
+        assert_eq!(hand.chosen(), [1, 2]);
+    }
+
+    #[test]
+    fn a_click_still_picks_one_and_empty_space_picks_none() {
+        let mut hand = Hand::new(3);
+        hand.press(300.0, middle(1), true);
+        hand.press(300.0, middle(1), false);
+        assert_eq!(hand.chosen(), [1]);
+        hand.press(300.0, 350.0, true);
+        hand.press(300.0, 350.0, false);
+        assert!(hand.chosen().is_empty());
+    }
+
+    #[test]
+    fn the_list_moves_along_past_its_edge() {
+        let mut hand = Hand::new(200);
+        hand.press(300.0, middle(2), true);
+        hand.go(300.0, 460.0);
+        for _ in 0..60 {
+            hand.frame(vec![]);
+        }
+        let chosen = hand.chosen();
+        assert_eq!(chosen[0], 2, "the start stays with its row");
+        assert!(chosen.len() > 10, "{}", chosen.len());
+        let all = chosen.last().unwrap() - chosen[0] + 1;
+        assert_eq!(all, chosen.len(), "no holes");
+    }
+
     #[test]
     fn mouse_can_reach_completed_row_menu() {
         let ctx = egui::Context::default();
@@ -1178,7 +1565,7 @@ mod tests {
                 });
             }
             let out = ctx.run_ui(input, |ui| {
-                row(ui, &task, false, Lang::En, &mut acts);
+                row(ui, &task, Look::default(), Lang::En, &mut acts);
             });
             out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == Lang::En.act_copy_link() => {

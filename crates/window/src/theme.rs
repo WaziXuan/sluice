@@ -146,6 +146,11 @@ pub fn track() -> Color32 {
     layer((0xD5DCD8, 0x2C3531), (0x10241E, 32), (0xE6F0EB, 27))
 }
 
+/// The track on a selected row, whose tint would swallow the usual one.
+pub fn track_selected() -> Color32 {
+    layer((0xC1CDC8, 0x3A4C45), (0x10241E, 44), (0xE6F0EB, 40))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
     Green,

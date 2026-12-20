@@ -16,6 +16,17 @@ pub fn secs(normal: f32) -> f32 {
     if on() { normal } else { 0.0 }
 }
 
+/// A box that follows the pointer, and fades where it was once it is let go.
+pub fn fading(ctx: &egui::Context, id: Id, now: Option<egui::Rect>) -> Option<(egui::Rect, f32)> {
+    if let Some(rect) = now {
+        ctx.data_mut(|d| d.insert_temp(id, rect));
+    }
+    let time = if now.is_some() { 0.0 } else { secs(0.12) };
+    let shown = ctx.animate_bool_with_time(id, now.is_some(), time);
+    let rect = ctx.data(|d| d.get_temp(id))?;
+    (shown > 0.0).then_some((rect, shown))
+}
+
 /// A CSS-style cubic-bezier(x1, y1, x2, y2).
 fn bezier(p: [f32; 4], x: f32) -> f32 {
     let at = |a: f32, b: f32, t: f32| {

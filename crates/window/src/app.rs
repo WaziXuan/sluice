@@ -329,6 +329,8 @@ pub struct App {
     pub search: String,
     pub sort: Sort,
     pub selection: Selection,
+    /// The box being pulled over the list.
+    pub pull: Option<Pull>,
     pub details_open: bool,
     pub details_height: f32,
     pub scroll_to: Option<TaskId>,
@@ -345,6 +347,17 @@ pub struct App {
     title_dark: Option<bool>,
     pub logo: Option<TextureHandle>,
     pub now: f64,
+}
+
+/// A box pulled over the list with the mouse to select tasks.
+pub struct Pull {
+    /// Where it began: x on the screen, y from the top of the first row.
+    pub from: egui::Pos2,
+    /// The pointer, also while it is outside the window.
+    pub to: egui::Pos2,
+    pub mods: model::Mods,
+    /// The selection to go back to with Esc.
+    pub before: Selection,
 }
 
 pub const SEARCH_ID: &str = "search";
@@ -394,6 +407,7 @@ impl App {
             search: String::new(),
             sort: Sort::default(),
             selection: Selection::default(),
+            pull: None,
             details_open: true,
             details_height: 0.0,
             scroll_to: None,
@@ -570,6 +584,7 @@ impl App {
     pub fn show(&mut self, filter: Filter) {
         self.leave_settings();
         self.view = View::List;
+        self.pull = None;
         if self.filter != filter {
             self.filter = filter;
             self.selection.clear();
@@ -1181,7 +1196,7 @@ impl App {
 
     // ------------------------------------------------------------ keyboard
 
-    fn handle_keys(&mut self, ctx: &egui::Context) {
+    pub fn handle_keys(&mut self, ctx: &egui::Context) {
         let dialog =
             self.new_panel.is_some() || self.relink.is_some() || self.confirm_delete.is_some();
         if dialog || egui::Popup::is_any_open(ctx) {
@@ -1255,21 +1270,20 @@ impl App {
         if hit(Modifiers::COMMAND, Key::A) {
             self.selection.select_all(&self.visible);
         }
-        for (key, step) in [(Key::ArrowDown, 1isize), (Key::ArrowUp, -1)] {
-            if hit(Modifiers::NONE, key) && !self.visible.is_empty() {
-                let at = self
-                    .selection
-                    .primary()
-                    .and_then(|id| self.visible.iter().position(|x| *x == id));
-                let last = self.visible.len() as isize - 1;
-                let to = at.map_or(0, |i| (i as isize + step).clamp(0, last));
-                let id = self.visible[to as usize];
-                self.selection.select_only(id);
-                self.scroll_to = Some(id);
+        for (key, by) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
+            // Shift first: a plain arrow also matches with Shift held.
+            for (mods, extend) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
+                if hit(mods, key)
+                    && let Some(id) = self.selection.step(&self.visible, by, extend)
+                {
+                    self.scroll_to = Some(id);
+                }
             }
         }
         if hit(Modifiers::NONE, Key::Escape) {
-            if !self.selection.is_empty() {
+            if let Some(pull) = self.pull.take() {
+                self.selection = pull.before;
+            } else if !self.selection.is_empty() {
                 self.selection.clear();
             } else if !self.search.is_empty() {
                 self.search.clear();

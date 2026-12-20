@@ -577,13 +577,63 @@ pub fn busy_mark(ui: &mut Ui) {
 }
 
 pub fn progress_bar(p: &egui::Painter, rect: Rect, fraction: f32, fill: Color32) {
+    progress_bar_in(p, rect, fraction, fill, track());
+}
+
+pub fn progress_bar_in(
+    p: &egui::Painter,
+    rect: Rect,
+    fraction: f32,
+    fill: Color32,
+    track: Color32,
+) {
     let r = rect.height() / 2.0;
-    p.rect_filled(rect, r, track());
+    p.rect_filled(rect, r, track);
     let w = rect.width() * fraction.clamp(0.0, 1.0);
     if w > 0.5 {
         let bar = Rect::from_min_size(rect.min, vec2(w.max(rect.height()), rect.height()));
         p.rect_filled(bar, r, fill);
     }
+}
+
+/// A tick on the corner of a file's tile: selected, also without seeing the colour.
+/// `shown` fades it in; `behind` is the colour of the row.
+pub fn tick(p: &egui::Painter, tile: Rect, behind: Color32, shown: f32) {
+    let at = tile.right_bottom() - vec2(3.0, 3.0);
+    let badge = Rect::from_center_size(at, vec2(14.0, 14.0));
+    p.rect_filled(badge.expand(1.5), 5, behind.gamma_multiply(shown));
+    p.rect_filled(badge, 4, accent_fill().gamma_multiply(shown));
+    let color = on_accent().gamma_multiply(shown);
+    let font = FontId::new(12.0, icons());
+    p.text(at, Align2::CENTER_CENTER, I_CHECK, font, color);
+}
+
+pub fn count_chip_width(ui: &Ui, label: &str) -> f32 {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.into(), plain(12.0), text2());
+    g.size().x + 34.0
+}
+
+/// "2 已完成" with the symbol of the state; a click picks just those.
+pub fn count_chip(ui: &mut Ui, icon: char, label: &str, tone: Tone, tip: &str) -> Response {
+    let font = plain(12.0);
+    let g = ui.painter().layout_no_wrap(label.into(), font, text2());
+    let size = vec2(g.size().x + 34.0, 26.0);
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(r, 6, hover());
+    }
+    let at = r.left_center() + vec2(14.0, 0.0);
+    let font = FontId::new(14.0, icons());
+    p.text(at, Align2::CENTER_CENTER, icon, font, tone.solid());
+    p.galley(
+        egui::pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0),
+        g,
+        text2(),
+    );
+    hand(resp).on_hover_text(tip)
 }
 
 /// The symbol of a file's kind on a soft tile.

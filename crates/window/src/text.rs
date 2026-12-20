@@ -36,6 +36,8 @@ texts! {
     act_cancel: "取消", "Cancel";
     act_close: "关闭", "Close";
     act_pause: "暂停", "Pause";
+    act_deselect: "取消选择", "Clear selection";
+    only_these: "只选择这些", "Select only these";
     act_resume: "继续", "Resume";
     act_retry: "重试", "Try again";
     act_again: "重新下载", "Download again";
@@ -236,6 +238,23 @@ impl Lang {
         match self {
             Lang::Zh => format!("已选择 {n} 个任务"),
             Lang::En => format!("{n} downloads selected"),
+        }
+    }
+
+    pub fn items(self, n: usize) -> String {
+        match (self, n) {
+            (Lang::Zh, n) => format!("{n} 个任务"),
+            (Lang::En, 1) => "1 download".into(),
+            (Lang::En, n) => format!("{n} downloads"),
+        }
+    }
+
+    /// A button that only fits some of the selected tasks says how many.
+    pub fn for_some(self, label: &str, fits: usize, all: usize) -> String {
+        if fits == all {
+            label.into()
+        } else {
+            format!("{label} ({fits})")
         }
     }
 

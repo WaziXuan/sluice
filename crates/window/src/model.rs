@@ -115,6 +115,8 @@ pub struct Mods {
 pub struct Selection {
     ids: BTreeSet<TaskId>,
     anchor: Option<TaskId>,
+    /// The row reached last: where the arrow keys go on from.
+    focus: Option<TaskId>,
 }
 
 impl Selection {
@@ -137,13 +139,13 @@ impl Selection {
 
     pub fn clear(&mut self) {
         self.ids.clear();
-        self.anchor = None;
+        (self.anchor, self.focus) = (None, None);
     }
 
     pub fn select_only(&mut self, id: TaskId) {
         self.ids.clear();
         self.ids.insert(id);
-        self.anchor = Some(id);
+        (self.anchor, self.focus) = (Some(id), Some(id));
     }
 
     /// A click on a row: Shift = range from the anchor, Ctrl = toggle, otherwise only this one.
@@ -157,21 +159,74 @@ impl Selection {
         {
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
             self.ids = visible[lo..=hi].iter().copied().collect();
+            self.focus = Some(id);
             return;
         }
         if mods.ctrl {
             if !self.ids.remove(&id) {
                 self.ids.insert(id);
             }
-            self.anchor = Some(id);
+            (self.anchor, self.focus) = (Some(id), Some(id));
             return;
         }
         self.select_only(id);
     }
 
+    /// What a box pulled over the list selects: the rows it touches. With Ctrl they are
+    /// switched over, with Shift added to `before`; otherwise they replace it. `down` says
+    /// whether the box was pulled downwards, so a later Shift+click goes on from its start.
+    pub fn pull(
+        &mut self,
+        before: &Selection,
+        touched: &[TaskId],
+        visible: &[TaskId],
+        down: bool,
+        mods: Mods,
+    ) {
+        let touched_ids: BTreeSet<TaskId> = touched.iter().copied().collect();
+        let kept = || before.ids.iter().copied().filter(|id| visible.contains(id));
+        self.ids = if mods.ctrl {
+            let kept: BTreeSet<TaskId> = kept().collect();
+            kept.symmetric_difference(&touched_ids).copied().collect()
+        } else if mods.shift {
+            kept().chain(touched_ids).collect()
+        } else {
+            touched_ids
+        };
+        let (first, last) = (touched.first().copied(), touched.last().copied());
+        let (start, end) = if down { (first, last) } else { (last, first) };
+        self.anchor = start.or(before.anchor);
+        self.focus = end.or(before.focus);
+    }
+
+    /// An arrow key: the next row alone, or with Shift everything from the anchor to it.
+    /// Returns the row to bring into view.
+    pub fn step(&mut self, visible: &[TaskId], by: isize, extend: bool) -> Option<TaskId> {
+        let last = visible.len().checked_sub(1)?;
+        let from = self.focus.or(self.primary());
+        let at = from.and_then(|id| visible.iter().position(|x| *x == id));
+        let to = visible[at.map_or(0, |i| i.saturating_add_signed(by).min(last))];
+        let mods = Mods {
+            ctrl: false,
+            shift: extend,
+        };
+        self.click(to, visible, mods);
+        Some(to)
+    }
+
+    /// Keep only these of the selected tasks.
+    pub fn narrow(&mut self, ids: BTreeSet<TaskId>) {
+        self.retain(&ids);
+    }
+
+    pub fn focus(&self) -> Option<TaskId> {
+        self.focus.filter(|id| self.ids.contains(id))
+    }
+
     pub fn select_all(&mut self, visible: &[TaskId]) {
         self.ids = visible.iter().copied().collect();
         self.anchor = visible.first().copied();
+        self.focus = visible.last().copied();
     }
 
     /// Drop ids that no longer exist (or are hidden by the filter).
@@ -179,6 +234,9 @@ impl Selection {
         self.ids.retain(|id| existing.contains(id));
         if self.anchor.is_some_and(|a| !existing.contains(&a)) {
             self.anchor = self.ids.iter().next().copied();
+        }
+        if self.focus.is_some_and(|f| !existing.contains(&f)) {
+            self.focus = self.anchor;
         }
     }
 
@@ -188,6 +246,17 @@ impl Selection {
             .filter(|a| self.ids.contains(a))
             .or_else(|| self.ids.iter().next().copied())
     }
+}
+
+/// The rows between two heights in the list, measured from the top of its first row.
+pub fn rows_between(a: f32, b: f32, row: f32, count: usize) -> std::ops::Range<usize> {
+    let (top, bottom) = (a.min(b), a.max(b));
+    if bottom < 0.0 {
+        return 0..0;
+    }
+    let first = ((top.max(0.0) / row) as usize).min(count);
+    let end = ((bottom / row) as usize).saturating_add(1).min(count);
+    first..end
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,6 +297,32 @@ impl Status {
             Status::Failed => lang.t("失败", "Failed"),
         }
     }
+}
+
+/// The selected tasks by how they stand, in a fixed order, without the empty groups.
+/// Everything that is on its way counts as downloading, as in the sidebar.
+pub fn groups<'a>(
+    tasks: impl IntoIterator<Item = (TaskId, &'a TaskState)>,
+) -> Vec<(Status, BTreeSet<TaskId>)> {
+    let order = [
+        Status::Running,
+        Status::Awaiting,
+        Status::Paused,
+        Status::Failed,
+        Status::Done,
+    ];
+    let mut groups: Vec<_> = order.map(|s| (s, BTreeSet::new())).into();
+    for (id, state) in tasks {
+        let status = match status_of(state) {
+            Status::Queued | Status::Probing | Status::Merging => Status::Running,
+            status => status,
+        };
+        if let Some((_, ids)) = groups.iter_mut().find(|(s, _)| *s == status) {
+            ids.insert(id);
+        }
+    }
+    groups.retain(|(_, ids)| !ids.is_empty());
+    groups
 }
 
 pub fn can_pause(state: &TaskState) -> bool {
@@ -642,6 +737,116 @@ mod tests {
         s.retain(&[TaskId(3)].into_iter().collect());
         assert_eq!(s.ids().collect::<Vec<_>>(), vec![TaskId(3)]);
         assert_eq!(s.primary(), Some(TaskId(3)));
+    }
+
+    #[test]
+    fn a_box_touches_the_rows_between_its_edges() {
+        assert_eq!(rows_between(10.0, 130.0, 56.0, 5), 0..3);
+        assert_eq!(rows_between(130.0, 10.0, 56.0, 5), 0..3);
+        assert_eq!(rows_between(60.0, 60.0, 56.0, 5), 1..2);
+        assert_eq!(rows_between(-40.0, 20.0, 56.0, 5), 0..1);
+        assert_eq!(rows_between(-40.0, -1.0, 56.0, 5), 0..0);
+        assert!(rows_between(300.0, 900.0, 56.0, 5).is_empty());
+        assert_eq!(rows_between(230.0, 9000.0, 56.0, 5), 4..5);
+        assert!(rows_between(0.0, 100.0, 56.0, 0).is_empty());
+    }
+
+    #[test]
+    fn a_box_replaces_adds_or_switches() {
+        let visible = [TaskId(1), TaskId(2), TaskId(3), TaskId(4)];
+        let mut before = Selection::default();
+        before.select_only(TaskId(1));
+        let (ctrl, shift) = (
+            Mods {
+                ctrl: true,
+                shift: false,
+            },
+            Mods {
+                ctrl: false,
+                shift: true,
+            },
+        );
+        let pulled = |touched: &[TaskId], down, mods| {
+            let mut s = before.clone();
+            s.pull(&before, touched, &visible, down, mods);
+            (s.ids().map(|id| id.0).collect::<Vec<_>>(), s.primary())
+        };
+        let none = Mods::default();
+        assert_eq!(
+            pulled(&visible[1..3], true, none),
+            (vec![2, 3], Some(TaskId(2)))
+        );
+        assert_eq!(
+            pulled(&visible[1..3], false, none),
+            (vec![2, 3], Some(TaskId(3)))
+        );
+        assert_eq!(pulled(&[], true, none), (vec![], None));
+        assert_eq!(pulled(&visible[2..], true, shift).0, vec![1, 3, 4]);
+        assert_eq!(pulled(&visible[..2], true, ctrl).0, vec![2]);
+        // Pulled back to nothing: what was selected before is back.
+        assert_eq!(pulled(&[], true, ctrl), (vec![1], Some(TaskId(1))));
+    }
+
+    #[test]
+    fn a_box_forgets_tasks_that_left_the_list() {
+        let mut before = Selection::default();
+        before.select_only(TaskId(9));
+        let mut s = before.clone();
+        let shift = Mods {
+            ctrl: false,
+            shift: true,
+        };
+        s.pull(&before, &[TaskId(1)], &[TaskId(1), TaskId(2)], true, shift);
+        assert_eq!(s.ids().collect::<Vec<_>>(), vec![TaskId(1)]);
+    }
+
+    #[test]
+    fn arrows_go_on_from_the_row_reached_last() {
+        let visible = [TaskId(5), TaskId(4), TaskId(3), TaskId(2), TaskId(1)];
+        let chosen = |s: &Selection| s.ids().map(|id| id.0).collect::<Vec<_>>();
+        let mut s = Selection::default();
+        assert_eq!(s.step(&visible, 1, false), Some(TaskId(5)));
+        assert_eq!(s.step(&visible, 1, false), Some(TaskId(4)));
+        s.step(&visible, 1, true);
+        assert_eq!(s.step(&visible, 1, true), Some(TaskId(2)));
+        assert_eq!(chosen(&s), [2, 3, 4]);
+        assert_eq!(s.focus(), Some(TaskId(2)));
+        s.step(&visible, -1, true);
+        assert_eq!(chosen(&s), [3, 4]);
+        s.step(&visible, -1, true);
+        s.step(&visible, -1, true);
+        s.step(&visible, -1, true);
+        assert_eq!(
+            chosen(&s),
+            [4, 5],
+            "turns around at the anchor, stops at the end"
+        );
+        s.step(&visible, 1, false);
+        assert_eq!(chosen(&s), [4]);
+        assert_eq!(Selection::default().step(&[], 1, true), None);
+    }
+
+    #[test]
+    fn groups_count_the_selected_by_state() {
+        let failed = TaskState::Failed {
+            error: Error::new(ErrorKind::Network, "x"),
+        };
+        let got = groups([
+            (TaskId(1), &TaskState::Done),
+            (TaskId(2), &TaskState::Queued),
+            (TaskId(3), &failed),
+            (TaskId(4), &TaskState::Running),
+            (TaskId(5), &TaskState::Done),
+        ]);
+        let ids = |ids: &[u64]| ids.iter().map(|id| TaskId(*id)).collect::<BTreeSet<_>>();
+        assert_eq!(
+            got,
+            [
+                (Status::Running, ids(&[2, 4])),
+                (Status::Failed, ids(&[3])),
+                (Status::Done, ids(&[1, 5])),
+            ]
+        );
     }
 
     #[test]
