@@ -3,8 +3,8 @@
 ## 首次上架
 
 1. 使用长期维护的 Google 账号[注册开发者](https://developer.chrome.com/docs/webstore/register)，支付一次性注册费，验证联系邮箱，开启两步验证。
-2. 在项目根目录运行 python scripts/package-webstore.py。将 target/sluice-chrome-store-0.1.0.zip 传到[开发者后台](https://chrome.google.com/webstore/devconsole)的新项目，先保存草稿。包内只放运行文件，移除了开发 key 及未使用的 scripting 权限。
-3. 记录后台 Item ID 和 Package 页面提供的[公钥](https://developer.chrome.com/docs/extensions/reference/manifest/key)。当前本地 ID 为 lbccoeajhedfilhindjbnkmnjecnhfhl。若不同，将商店 ID 加到 scripts/install.ps1 的 allowed_origins 和 crates/cli/src/native/io.rs 的精确来源检查，常量放在 crates/cli/src/ids.rs。保留开发版兼容或统一迁移公钥和 ID，更新相应测试。不要允许任意来源。
+2. 在项目根目录运行 python scripts/package-webstore.py。将 target/sluice-chrome-store-<版本>.zip 传到[开发者后台](https://chrome.google.com/webstore/devconsole)的新项目，先保存草稿。包内只放运行文件，移除了开发 key 及未使用的 scripting 权限。
+3. 商店 ID 为 mjgnbhdfpodkooapecjkbahcgipidmpf，本地加载的 ID 仍为 lbccoeajhedfilhindjbnkmnjecnhfhl。两个都写在 crates/core/src/lib.rs 的 EXTENSION_IDS 和 scripts/install.ps1，其他来源一律拒绝。已安装的 Sluice 更新后会自己把新 ID 补进本机的清单。
 4. 重新构建和分发 Windows 配套程序。用含商店公钥的本地测试副本对照 ID，验证安装、接管、拒绝、离线回退和卸载。确认旧版用户也能更新本机注册的原生消息清单。
 5. 发布核实过的 [隐私政策](PRIVACY.md)，把公开可访问的网址填入后台。核对浏览器授权前的告知与同意，特别是登录 Cookie、自动接管、网页观察和播放列表请求。要点应在用户决定前可见。核实所有敏感数据处理符合[用户数据政策](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq)，包括 HTTP 下载的处理。此草稿不代表已合规。
 6. 填写下列表单，先选择不公开列出（知道链接的人仍能安装），验证后再考虑公开。按[发布流程](https://developer.chrome.com/docs/webstore/publish)送审，建议关闭审核通过后自动发布。
@@ -52,3 +52,5 @@ Provide a tested Windows installer link matching the store ID. Install the compa
 ## Version history
 
 0.1.0 · Initial draft. No upload or approval recorded here. Increase the extension manifest version for subsequent package updates.
+
+0.1.1 · Asks for agreement on a welcome page before anything is observed, read or handed over, and can be turned off there.

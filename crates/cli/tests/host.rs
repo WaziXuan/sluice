@@ -13,7 +13,7 @@ use sluice_core::protocol::Command;
 use tokio::io::AsyncWriteExt;
 
 fn id() -> &'static str {
-    sluice_cli::ids::EXTENSION_ID
+    sluice_cli::ids::EXTENSION_IDS[0]
 }
 
 #[tokio::test]

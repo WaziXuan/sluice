@@ -1,0 +1,24 @@
+// First page after installing: says what is used and asks. Also the place to take it back.
+
+const $ = (id) => document.getElementById(id);
+const msg = (key) => chrome.i18n.getMessage(key) || '';
+
+document.documentElement.lang = chrome.i18n.getUILanguage();
+document.title = msg('extName');
+for (const el of document.querySelectorAll('[data-msg]')) el.textContent = msg(el.dataset.msg);
+
+function show(allowed, answered) {
+  $('allow').hidden = allowed;
+  $('refuse').hidden = !allowed && answered;
+  $('refuse').textContent = msg(allowed ? 'welcomeStop' : 'welcomeRefuse');
+  $('status').textContent = allowed ? msg('welcomeOn') : answered ? msg('welcomeOff') : '';
+}
+
+async function answer(allowed) {
+  const result = await chrome.runtime.sendMessage({ type: 'setConsent', allowed });
+  show(!!(result && result.allowed), true);
+}
+
+$('allow').addEventListener('click', () => answer(true));
+$('refuse').addEventListener('click', () => answer(false));
+chrome.runtime.sendMessage({ type: 'consent' }).then((r) => show(!!(r && r.allowed), false));

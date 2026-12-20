@@ -34,7 +34,8 @@ test/*.test.js           node --test：识别、去重、上限、接管决定�
 lbccoeajhedfilhindjbnkmnjecnhfhl
 ```
 
-`crates/cli/src/ids.rs` 应使用这个常量。`key` 是 RSA-2048 公开密钥（DER/SPKI 的
+Chrome 应用店里的扩展 ID 是 `mjgnbhdfpodkooapecjkbahcgipidmpf`。两个 ID 都在
+`crates/core/src/lib.rs` 的 `EXTENSION_IDS` 里。`key` 是 RSA-2048 公开密钥（DER/SPKI 的
 base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由 `key` 算出扩展 ID，不需要
 私钥。私钥只用于把目录签名打包成 `.crx` 的少见场景，**不在仓库中**，也不得提交。
 
@@ -55,6 +56,11 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 | `<all_urls>` | 嗅探与 Cookie 读取需要覆盖任意站点；只访问页面已经发出的请求与目标 URL |
 
 ## 行为要点
+
+### 首次使用
+
+安装后打开 `welcome/welcome.html`，说明会用到的数据。用户同意之前不观察请求、不读 Cookie、
+不接管下载。之后可以从弹窗的“隐私与停用”关掉，同时清除记录。
 
 ### 接管下载
 

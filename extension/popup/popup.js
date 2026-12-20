@@ -43,6 +43,7 @@ function renderFooter() {
   const foot = $('foot');
   const toggle = $('toggleButton');
   toggle.textContent = buttonHidden ? msg('showButton') : msg('panelHide');
+  $('privacyButton').textContent = msg('privacy');
   foot.hidden = false;
 }
 
@@ -140,6 +141,17 @@ async function refresh() {
   } catch {
     state = { entries: [], hidden: false, error: msg('sendFail') };
   }
+  if (state && state.needsConsent) {
+    $('count').hidden = true;
+    $('list').textContent = '';
+    $('empty').textContent = msg('needsConsent');
+    $('empty').hidden = false;
+    $('askButton').textContent = msg('needsConsentOpen');
+    $('ask').hidden = false;
+    $('foot').hidden = true;
+    return;
+  }
+  $('ask').hidden = true;
   currentEntries = Array.isArray(state.entries) ? state.entries : [];
   buttonHidden = state.hidden === true;
   if (state.error) showNotice(state.error);
@@ -183,3 +195,9 @@ async function init() {
 }
 
 init();
+
+function openWelcome() {
+  chrome.runtime.sendMessage({ type: 'openWelcome' }).catch(() => {}).then(() => window.close());
+}
+$('askButton').addEventListener('click', openWelcome);
+$('privacyButton').addEventListener('click', openWelcome);

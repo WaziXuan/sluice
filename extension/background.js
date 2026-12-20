@@ -24,7 +24,8 @@ import {
   setTabError,
   updateTabEntries,
 } from './sw/tabstate.js';
-import { lookupRequest, recordRequest } from './sw/requests.js';
+import { forgetRequests, lookupRequest, recordRequest } from './sw/requests.js';
+import { isAllowed, openWelcome, setAllowed, whenAllowed } from './sw/consent.js';
 
 const MENU_ID = 'sluice-download';
 const REQUEST_TYPES = ['main_frame', 'sub_frame', 'media', 'xmlhttprequest', 'object', 'other'];
@@ -242,6 +243,15 @@ async function startupCleanup() {
   }
 }
 
+/** Drops everything noted about pages so far. */
+async function forgetAll() {
+  inspectedPlaylists.clear();
+  forgetRequests();
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  await Promise.all(tabs.map((tab) => clearTab(tab.id).catch(() => {})));
+  await chrome.storage.session.clear().catch(() => {});
+}
+
 // --- listeners ---------------------------------------------------------------
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
@@ -257,23 +267,23 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   clearTab(addedTabId).catch(() => {});
 });
 
-chrome.downloads.onCreated.addListener((item) => {
+chrome.downloads.onCreated.addListener(whenAllowed((item) => {
   handleDownload(item).catch(() => {});
-});
+}));
 
 chrome.webRequest.onBeforeRequest.addListener(
-  (details) => {
+  whenAllowed((details) => {
     const patch = {};
     const method = typeof details.method === 'string' ? details.method.toUpperCase() : 'GET';
     if (method !== 'GET') patch.method = method;
     if (typeof details.tabId === 'number' && details.tabId >= 0) patch.tabId = details.tabId;
     if (Object.keys(patch).length > 0) recordRequest(details.url, patch);
-  },
+  }),
   { urls: ['<all_urls>'], types: REQUEST_TYPES },
 );
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
-  (details) => {
+  whenAllowed((details) => {
     if (typeof details.url !== 'string' || !/^https?:\/\//i.test(details.url)) return;
     let referer = '';
     let ua = '';
@@ -288,13 +298,13 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     if (typeof details.method === 'string') patch.method = details.method.toUpperCase();
     if (typeof details.tabId === 'number' && details.tabId >= 0) patch.tabId = details.tabId;
     if (Object.keys(patch).length > 0) recordRequest(details.url, patch);
-  },
+  }),
   { urls: ['<all_urls>'], types: REQUEST_TYPES },
   ['requestHeaders'],
 );
 
 chrome.webRequest.onHeadersReceived.addListener(
-  (details) => {
+  whenAllowed((details) => {
     const tabId = details.tabId;
     if (typeof tabId !== 'number' || tabId < 0) return;
     const sniffed = sniffResponse({
@@ -320,7 +330,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         if (sniffed.kind === 'hls') inspectPlaylist(tabId, sniffed.url).catch(() => {});
       })
       .catch(() => {});
-  },
+  }),
   { urls: ['<all_urls>'], types: REQUEST_TYPES },
   ['responseHeaders'],
 );
@@ -343,7 +353,8 @@ function createMenus() {
   }
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener((details) => {
+  if (details && details.reason === 'install') openWelcome().catch(() => {});
   createMenus();
   startupCleanup().catch(() => {});
 });
@@ -353,10 +364,14 @@ chrome.runtime.onStartup.addListener(() => {
   startupCleanup().catch(() => {});
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!info || info.menuItemId !== MENU_ID) return;
   const url = info.linkUrl || info.srcUrl || '';
   if (!url) return;
+  if (!(await isAllowed())) {
+    openWelcome().catch(() => {});
+    return;
+  }
   const tabId = tab && typeof tab.id === 'number' ? tab.id : -1;
   captureExplicit({
     url,
@@ -376,6 +391,24 @@ async function handleMessage(message, sender) {
   if (!message || typeof message !== 'object' || typeof message.type !== 'string') return {};
   const senderTab = sender && sender.tab ? sender.tab : null;
   const senderTabId = senderTab && typeof senderTab.id === 'number' ? senderTab.id : -1;
+
+  // Content scripts run inside web pages; only the extension's own pages may answer.
+  const ownPage = !!sender && sender.id === chrome.runtime.id
+    && typeof sender.url === 'string' && sender.url.startsWith(chrome.runtime.getURL(''));
+  if (message.type === 'consent') return { allowed: await isAllowed() };
+  if (message.type === 'setConsent') {
+    if (!ownPage || typeof message.allowed !== 'boolean') return { allowed: await isAllowed() };
+    await setAllowed(message.allowed);
+    if (!message.allowed) await forgetAll();
+    return { allowed: message.allowed };
+  }
+  if (message.type === 'openWelcome') {
+    if (ownPage) await openWelcome();
+    return {};
+  }
+  if (!(await isAllowed())) {
+    return { entries: [], hidden: false, host: '', error: '', needsConsent: true, ok: false };
+  }
 
   switch (message.type) {
     // Content script: list and site preference for the sender's tab.

@@ -11,7 +11,8 @@ background.js host.js content/content.js
 icons/icon16.png icons/icon32.png icons/icon48.png icons/icon128.png
 lib/capture.js lib/entries.js lib/format.js lib/m3u8.js lib/sniff.js
 popup/popup.css popup/popup.html popup/popup.js
-sw/requests.js sw/tabstate.js
+sw/consent.js sw/requests.js sw/tabstate.js
+welcome/welcome.css welcome/welcome.html welcome/welcome.js
 """.split()
 PERMISSIONS = {"downloads", "cookies", "webRequest", "nativeMessaging", "storage", "contextMenus"}
 

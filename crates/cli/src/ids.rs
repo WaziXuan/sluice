@@ -1,4 +1,3 @@
-//! Chrome extension ID derived from the `key` in `extension/manifest.json`.
+//! Chrome extension IDs that `sluice-host` answers.
 
-/// Matches `extension/manifest.json` (see `extension/README.md`).
-pub const EXTENSION_ID: &str = "lbccoeajhedfilhindjbnkmnjecnhfhl";
+pub use sluice_core::EXTENSION_IDS;

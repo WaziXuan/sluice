@@ -13,3 +13,10 @@ pub use engine::{BoxFuture, CheckpointSink, Engine, Job, JobContext, Outcome};
 pub use error::{Error, ErrorKind, Result};
 pub use limiter::RateLimiter;
 pub use types::*;
+
+/// Who may talk to `sluice-host`: the unpacked extension (the `key` in
+/// `extension/manifest.json`) and the one in the Chrome Web Store.
+pub const EXTENSION_IDS: [&str; 2] = [
+    "lbccoeajhedfilhindjbnkmnjecnhfhl",
+    "mjgnbhdfpodkooapecjkbahcgipidmpf",
+];

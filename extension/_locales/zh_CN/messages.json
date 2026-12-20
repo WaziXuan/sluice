@@ -16,5 +16,22 @@
   "hostMissing": { "message": "无法连接 Sluice，请确认后台程序已运行" },
   "panelLabel": { "message": "Sluice" },
   "panelHide": { "message": "隐藏按钮" },
-  "showButton": { "message": "显示页面按钮" }
+  "showButton": { "message": "显示页面按钮" },
+  "welcomeIntro": { "message": "把 Chrome 的下载和网页里的视频、音频交给电脑上的 Sluice 下载。需要先安装 Sluice 桌面版。" },
+  "welcomeUses": { "message": "为此它会用到" },
+  "welcomeRequests": { "message": "你打开的网页发出的请求：地址、来源页、文件类型和大小，用来发现下载和音视频。" },
+  "welcomeCookies": { "message": "下载地址对应的 Cookie，可能包含登录信息，这样要登录才能下载的文件也能下载。" },
+  "welcomePlaylists": { "message": "视频播放列表的内容，用来显示清晰度，并识别受保护的视频。" },
+  "welcomeWhere": { "message": "这些数据去哪里" },
+  "welcomeLocal": { "message": "只交给这台电脑上的 Sluice，由它向文件所在的网站下载。不会发给 Sluice 的开发者，没有广告和统计。无痕窗口里的下载不会接管。" },
+  "welcomeAllow": { "message": "同意并启用" },
+  "welcomeRefuse": { "message": "暂不启用" },
+  "welcomeStop": { "message": "停用并清除记录" },
+  "welcomeOn": { "message": "已启用。现在可以关闭这个页面。" },
+  "welcomeOff": { "message": "未启用。扩展不会查看网页，也不会接管下载。" },
+  "welcomeInstall": { "message": "下载 Sluice 桌面版" },
+  "welcomePolicy": { "message": "隐私政策" },
+  "needsConsent": { "message": "启用前请先看一下 Sluice 会用到哪些数据" },
+  "needsConsentOpen": { "message": "查看说明" },
+  "privacy": { "message": "隐私与停用" }
 }

@@ -8,7 +8,7 @@ use sluice_core::{Error, ErrorKind, TaskId};
 use sluice_ipc::Client;
 
 use crate::backend;
-use crate::ids::EXTENSION_ID;
+use crate::ids::EXTENSION_IDS;
 use crate::native::Disposition;
 use crate::output;
 
@@ -76,14 +76,14 @@ pub fn encode_json<T: serde::Serialize>(value: &T) -> Option<Vec<u8>> {
     Some(body)
 }
 
-/// True when the first command-line argument names our extension:
+/// True when the first command-line argument names one of our extensions:
 /// `chrome-extension://<ID>/` or the bare `<ID>`.
 pub fn origin_allowed(origin: &str) -> bool {
     if let Some(rest) = origin.strip_prefix("chrome-extension://") {
         let id = rest.strip_suffix('/').unwrap_or(rest);
-        return id == EXTENSION_ID && !id.contains('/');
+        return EXTENSION_IDS.contains(&id);
     }
-    origin == EXTENSION_ID
+    EXTENSION_IDS.contains(&origin)
 }
 
 fn reply_error(seq: u64, error: Error) -> Value {

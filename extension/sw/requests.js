@@ -63,3 +63,10 @@ export async function lookupRequest(url) {
   if (Date.now() - (info.ts || 0) > REQUEST_TTL_MS) return null;
   return info;
 }
+
+export function forgetRequests() {
+  cache.clear();
+  loaded = true;
+  if (flushTimer !== null) clearTimeout(flushTimer);
+  flushTimer = null;
+}

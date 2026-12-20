@@ -1,6 +1,6 @@
 # Sluice Download Helper privacy policy
 
-Sluice Download Helper connects Chrome to Sluice for Windows. It observes download and page requests to identify downloadable resources, display media controls and hand eligible downloads to the desktop application. Automatic capture can operate without a separate click on the extension.
+Sluice Download Helper connects Chrome to Sluice for Windows. It observes download and page requests to identify downloadable resources, display media controls and hand eligible downloads to the desktop application. Nothing is observed, read or passed on until you agree on the page that opens after installation. After that, automatic capture works without a separate click on the extension.
 
 ## Information handled
 
@@ -14,7 +14,7 @@ Download details, including applicable cookies, are passed to the local Sluice c
 
 Temporary request and media information is held in memory or Chrome session storage. Site button preferences are stored locally. The Windows app keeps separate local task records, including file details and URL paths. Saved request data is protected using Windows DPAPI for the current user. Removing the extension does not remove desktop tasks or downloaded files.
 
-Use Chrome's extension controls to restrict site access, disable or remove the extension. Manage capture preferences and remove tasks in Sluice. Review deletion options before removing files.
+You can take your agreement back at any time: open the extension and choose Privacy and turning off. This stops all of the above and clears what the extension has noted about pages. Use Chrome's extension controls to restrict site access, disable or remove the extension. Manage capture preferences and remove tasks in Sluice. Review deletion options before removing files.
 
 ## Contact
 

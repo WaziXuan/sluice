@@ -16,5 +16,22 @@
   "hostMissing": { "message": "Could not reach Sluice. Check that the background app is running" },
   "panelLabel": { "message": "Sluice" },
   "panelHide": { "message": "Hide button" },
-  "showButton": { "message": "Show page button" }
+  "showButton": { "message": "Show page button" },
+  "welcomeIntro": { "message": "Hands Chrome downloads and the video and audio on web pages to Sluice on this computer. The Sluice desktop app has to be installed." },
+  "welcomeUses": { "message": "What it uses for this" },
+  "welcomeRequests": { "message": "Requests made by the pages you open: address, referring page, file type and size, to find downloads and media." },
+  "welcomeCookies": { "message": "Cookies of the download address, which can include sign-ins, so that files behind a sign-in can be downloaded." },
+  "welcomePlaylists": { "message": "The contents of video playlists, to show the quality and to recognise protected video." },
+  "welcomeWhere": { "message": "Where it goes" },
+  "welcomeLocal": { "message": "Only to Sluice on this computer, which downloads from the site that has the file. Nothing is sent to the developer of Sluice. There are no ads or analytics. Downloads in incognito windows are left alone." },
+  "welcomeAllow": { "message": "Agree and turn on" },
+  "welcomeRefuse": { "message": "Not now" },
+  "welcomeStop": { "message": "Turn off and clear records" },
+  "welcomeOn": { "message": "Turned on. You can close this page." },
+  "welcomeOff": { "message": "Turned off. The extension does not look at pages or take over downloads." },
+  "welcomeInstall": { "message": "Get the Sluice desktop app" },
+  "welcomePolicy": { "message": "Privacy policy" },
+  "needsConsent": { "message": "Before turning it on, see which data Sluice uses" },
+  "needsConsentOpen": { "message": "Show me" },
+  "privacy": { "message": "Privacy and turning off" }
 }

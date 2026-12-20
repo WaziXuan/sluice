@@ -100,6 +100,13 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
     let exe_dir = crate::paths::exe_dir();
     let program_dir = crate::update::installed(exe_dir.as_deref());
     let settled = crate::update::settle(program_dir.as_deref(), &home, &log);
+    if let Some(dir) = &program_dir {
+        match crate::host_file::refresh(dir) {
+            Ok(true) => log.info("Chrome may now start the host for a new extension ID"),
+            Ok(false) => {}
+            Err(e) => log.warn(&format!("cannot update the file for Chrome: {e}")),
+        }
+    }
 
     let store = match Store::open(home.clone()) {
         Ok(store) => Arc::new(store),

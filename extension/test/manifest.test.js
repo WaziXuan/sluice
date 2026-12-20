@@ -66,6 +66,7 @@ test('locales: zh_CN and en define the same keys and every used msg key exists',
     if (!/\.(js|html)$/.test(rel) || rel.startsWith('test/')) continue;
     const text = fs.readFileSync(path.join(root, rel), 'utf8');
     for (const m of text.matchAll(/(?:msg|getMessage)\(\s*['"]([A-Za-z0-9_]+)['"]/g)) used.add(m[1]);
+    for (const m of text.matchAll(/data-msg="([A-Za-z0-9_]+)"/g)) used.add(m[1]);
     for (const m of text.matchAll(/__MSG_([A-Za-z0-9_]+)__/g)) used.add(m[1]);
   }
   for (const key of used) {
@@ -81,7 +82,12 @@ test('safe DOM: no innerHTML/eval and no remote code in shipped scripts or html'
     const text = fs.readFileSync(path.join(root, rel), 'utf8');
     assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(text), false, `unsafe DOM in ${rel}`);
     assert.equal(/\beval\s*\(|new Function\s*\(/.test(text), false, `dynamic code in ${rel}`);
-    if (rel !== 'manifest.json') {
+    if (rel === 'welcome/welcome.html') {
+      // Links for the user to click; nothing is loaded from there.
+      const links = [...text.matchAll(/https?:\/\/[^"]+/g)].map((m) => m[0]);
+      assert.ok(links.every((url) => url.startsWith('https://github.com/WaziXuan/sluice/')), rel);
+      assert.equal((text.match(/<a href="https:/g) || []).length, links.length, rel);
+    } else if (rel !== 'manifest.json') {
       assert.equal(/https?:\/\//.test(text.replace(/https?:\/\/\$\{[^}]*\}/g, '')), false, `remote URL in ${rel}`);
     }
     assert.equal(/<script[^>]+src\s*=\s*["']https?:/.test(text), false, `remote script in ${rel}`);

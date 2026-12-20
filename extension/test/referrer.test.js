@@ -15,7 +15,7 @@ function stub(path) {
       return stub(path ? `${path}.${String(key)}` : String(key));
     },
     apply() {
-      return Promise.resolve(path.endsWith('.get') ? {} : undefined);
+      return Promise.resolve(path.endsWith('.get') ? { consent: 1 } : undefined);
     },
   });
 }

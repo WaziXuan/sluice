@@ -6,6 +6,7 @@ mod args;
 mod daemon;
 mod factory;
 mod hand_over;
+mod host_file;
 mod launcher;
 mod logs;
 mod motw;

@@ -34,8 +34,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $HostName = 'com.wazixuan.sluice'
-# 与 extension/manifest.json 的 key 对应的扩展 ID（见 extension/README.md）。
-$ExtensionId = 'lbccoeajhedfilhindjbnkmnjecnhfhl'
+# 本地加载的扩展（对应 extension/manifest.json 的 key）和 Chrome 应用店里的扩展。
+# 与 crates/core/src/lib.rs 的 EXTENSION_IDS 一致。
+$ExtensionIds = @('lbccoeajhedfilhindjbnkmnjecnhfhl', 'mjgnbhdfpodkooapecjkbahcgipidmpf')
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Sluice'
 $RegHostsKey = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName"
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -124,7 +125,7 @@ $manifest = [ordered]@{
     description     = 'Sluice native messaging host'
     path            = $hostPath
     type            = 'stdio'
-    allowed_origins = @("chrome-extension://$ExtensionId/")
+    allowed_origins = @($ExtensionIds | ForEach-Object { "chrome-extension://$_/" })
 }
 $manifestJson = $manifest | ConvertTo-Json -Depth 4
 

@@ -74,10 +74,9 @@ fn install_script_writes_the_documented_entries() {
         "install.ps1 must say where to run it"
     );
     assert!(text.contains("SupportsShouldProcess"), "-WhatIf support");
-    assert!(
-        text.contains("lbccoeajhedfilhindjbnkmnjecnhfhl"),
-        "extension id from extension/README.md"
-    );
+    for id in sluice_core::EXTENSION_IDS {
+        assert!(text.contains(id), "{id}");
+    }
     assert!(text.contains("com.wazixuan.sluice"), "native host name");
     assert!(
         text.contains("NativeMessagingHosts"),

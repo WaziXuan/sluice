@@ -1,4 +1,4 @@
-use crate::ids::EXTENSION_ID;
+use crate::ids::EXTENSION_IDS;
 use crate::native::Disposition;
 use crate::native::io::*;
 use serde_json::Value;
@@ -10,23 +10,19 @@ fn parse_reply(bytes: &[u8]) -> Value {
 }
 
 #[test]
-fn origin_check_accepts_only_our_extension() {
-    assert!(origin_allowed(&format!(
-        "chrome-extension://{EXTENSION_ID}/"
-    )));
-    assert!(origin_allowed(EXTENSION_ID));
-    assert!(!origin_allowed(
-        "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
-    ));
-    assert!(!origin_allowed(&format!(
-        "chrome-extension://{EXTENSION_ID}//"
-    )));
-    assert!(!origin_allowed(&format!("{EXTENSION_ID}/")));
-    assert!(!origin_allowed(&format!(
-        "chrome-extension://{EXTENSION_ID}/extra"
-    )));
-    assert!(!origin_allowed(""));
-    assert!(!origin_allowed("https://example.test"));
+fn origin_check_accepts_only_our_extensions() {
+    for id in EXTENSION_IDS {
+        assert!(origin_allowed(&format!("chrome-extension://{id}/")));
+        assert!(origin_allowed(id));
+        assert!(!origin_allowed(
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
+        ));
+        assert!(!origin_allowed(&format!("chrome-extension://{id}//")));
+        assert!(!origin_allowed(&format!("{id}/")));
+        assert!(!origin_allowed(&format!("chrome-extension://{id}/extra")));
+        assert!(!origin_allowed(""));
+        assert!(!origin_allowed("https://example.test"));
+    }
 }
 
 #[test]
