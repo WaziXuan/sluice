@@ -37,6 +37,14 @@ The programs aren't code-signed, so Windows may warn about an unknown publisher 
 - **With the Neat Download Manager extension:** it works as it is, with nothing to set up. Neat Download Manager itself can't run at the same time, because both use the same port.
 - **With Sluice's own extension:** open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the `extension` folder from the release. One of the two extensions is enough.
 
+## Link rules and MCP
+
+In Settings → Plugins, load the GitHub example, review the URLs and approve it. Paste `https://github.com/WaziXuan/sluice/blob/master/README.md` into New download and apply the suggested raw file link. The original URL is still probed as usual. Only single new downloads receive suggestions.
+
+Each JSON rule contains id, from and to. Both prefixes must be HTTPS URLs ending in /. Path segments accept ASCII letters, digits, periods, underscores and hyphens. Escapes and relative segments are unsupported. The longest enabled prefix wins. Applying sends the remaining path to the target, dropping queries, fragments, sign-in and referrer. Replacements require approval and preserve disabled status.
+
+Copy the configuration in Settings → MCP into a client supporting mcpServers. It starts sluicectl mcp locally on demand. Use trusted clients only. They can read and manage tasks, including deleting files.
+
 ## Command line
 
 ```

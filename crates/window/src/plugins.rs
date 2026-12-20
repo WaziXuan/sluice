@@ -79,9 +79,9 @@ impl Rule {
     }
 }
 
-fn read_rules(path: &Path) -> Option<Vec<Rule>> {
+fn read_rules(path: &Path) -> Option<(Vec<Rule>, usize)> {
     let file = match fs::File::open(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some((vec![], 0)),
         f => f.ok()?,
     };
     let mut buf = Vec::new();
@@ -93,19 +93,25 @@ fn read_rules(path: &Path) -> Option<Vec<Rule>> {
     if items.len() > LIMIT {
         return None;
     }
+    let total = items.len();
     let mut rules = Vec::new();
     for item in items {
-        let mut r = parse(&item["rule"].to_string())?;
-        r.enabled = item["enabled"].as_bool()?;
+        let (Some(mut r), Some(enabled)) =
+            (parse(&item["rule"].to_string()), item["enabled"].as_bool())
+        else {
+            continue;
+        };
+        r.enabled = enabled;
         if rules
             .iter()
             .any(|old: &Rule| old.id == r.id || old.from == r.from)
         {
-            return None;
+            continue;
         }
         rules.push(r);
     }
-    Some(rules)
+    let skipped = total - rules.len();
+    Some((rules, skipped))
 }
 
 pub struct Plugins {
@@ -114,6 +120,7 @@ pub struct Plugins {
     draft: String,
     broken: bool,
     save_failed: bool,
+    skipped: usize,
 }
 
 impl Plugins {
@@ -134,11 +141,14 @@ impl Plugins {
         state
     }
     fn load(path: Option<PathBuf>) -> Self {
-        let data = path.as_deref().map_or(Some(vec![]), read_rules);
+        let data = path.as_deref().map_or(Some((vec![], 0)), read_rules);
+        let broken = data.is_none();
+        let (rules, skipped) = data.unwrap_or_default();
         Self {
             path,
-            broken: data.is_none(),
-            rules: data.unwrap_or_default(),
+            broken,
+            skipped,
+            rules,
             draft: String::new(),
             save_failed: false,
         }
@@ -163,6 +173,7 @@ impl Plugins {
             }
         }
         self.save_failed = false;
+        self.skipped = 0;
         self.rules = next;
         true
     }
@@ -175,7 +186,10 @@ impl Plugins {
         }
         self.save(next);
     }
-    fn approve(&mut self, r: Rule) {
+    fn approve(&mut self, mut r: Rule) {
+        if let Some(old) = self.rules.iter().find(|old| old.id == r.id) {
+            r.enabled = old.enabled;
+        }
         let mut next = self.rules.clone();
         next.retain(|old| old.id != r.id);
         if next.len() >= LIMIT || next.iter().any(|old| old.from == r.from) {
@@ -204,6 +218,9 @@ impl Plugins {
                 danger(),
                 lang.t("保存失败，未改变规则。", "Save failed. Rules unchanged."),
             );
+        }
+        if self.skipped > 0 {
+            wrap_label(ui,lang.t("已跳过无效或重复的规则，保存更改时将移除这些条目。","Invalid or duplicate rules skipped. Saving changes will discard those entries."),13.0,warning());
         }
         let mut action = None;
         for (i, r) in self.rules.iter().enumerate() {
@@ -391,6 +408,91 @@ pub fn mcp_ui(ui: &mut Ui, lang: Lang) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disabled_rule_stays_disabled_after_approval() {
+        let mut p = Plugins::load(None);
+        p.approve(parse(EXAMPLE).unwrap());
+        p.change(0, false);
+        p.approve(parse(&EXAMPLE.replace("raw.githubusercontent.com", "example.org")).unwrap());
+        assert!(!p.rules[0].enabled);
+    }
+
+    #[test]
+    fn invalid_entry_does_not_disable_other_rules() {
+        let ok: Value = serde_json::from_str(EXAMPLE).unwrap();
+        let path = std::env::temp_dir().join(format!("sluice-mixed-{}.json", std::process::id()));
+        fs::write(
+            &path,
+            json!([{"rule":ok,"enabled":true},{"rule":{},"enabled":true}]).to_string(),
+        )
+        .unwrap();
+        let p = Plugins::load(Some(path.clone()));
+        fs::remove_file(path).unwrap();
+        assert_eq!(p.rules.len(), 1);
+        assert!(p.rules[0].enabled);
+    }
+
+    #[test]
+    fn click_install_then_apply_in_egui() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, Some(false));
+        let mut plugins = Plugins::load(None);
+        let mut panel = NewPanel {
+            links: "https://github.com/WaziXuan/sluice/blob/master/README.md".into(),
+            ..Default::default()
+        };
+        for label in [
+            "Load GitHub example",
+            "Approve and install",
+            "Apply and clear sign-in and referrer",
+        ] {
+            let dialog = label.starts_with("Apply");
+            let mut pos = egui::Pos2::ZERO;
+            for phase in 0..5 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(520., 820.),
+                    )),
+                    ..Default::default()
+                };
+                input.events.push(egui::Event::PointerMoved(pos));
+                if phase >= 3 {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: phase == 3,
+                        modifiers: Default::default(),
+                    });
+                }
+                let out = ctx.run_ui(input, |ui| {
+                    if dialog {
+                        plugins.suggest(ui, &mut panel, Lang::En, false);
+                    } else {
+                        plugins.ui(ui, Lang::En);
+                    }
+                });
+                if phase == 1 {
+                    pos = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == label => {
+                                Some(t.visual_bounding_rect().center())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("Missing {label}"));
+                }
+            }
+        }
+        assert_eq!(
+            panel.links,
+            "https://raw.githubusercontent.com/WaziXuan/sluice/master/README.md"
+        );
+    }
     #[test]
     fn apply_drops_credentials_and_stale_metadata() {
         let mut p = NewPanel {

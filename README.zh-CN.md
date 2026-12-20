@@ -37,6 +37,14 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - **用 Neat Download Manager 的扩展**：装好扩展即可，不用设置。Neat Download Manager 本身不能同时运行，因为两者使用同一个端口。
 - **用 Sluice 自己的扩展**：打开 `chrome://extensions`，开启“开发者模式”，点“加载已解压的扩展程序”，选择发布包里的 `extension` 文件夹。两个扩展用一个就够。
 
+## 链接插件与 MCP
+
+在「设置 → 插件」载入 GitHub 示例，核对地址后授权。打开「新建下载」，粘贴 `https://github.com/WaziXuan/sluice/blob/master/README.md`，点击应用可改用原始文件地址。原地址仍会按常规自动探测。规则只在单个新下载中提供建议。
+
+每条 JSON 规则使用 id、from、to 三个字段。两个前缀均为以 / 结尾的 HTTPS 地址，路径段只支持英文字母、数字、点、下划线和短横线，不支持编码字符和相对路径。匹配最长的已启用前缀。应用会把剩余路径交给目标站点，移除查询参数、片段、登录信息和来源页。同名替换要重新授权，停用状态会保留。
+
+在「设置 → MCP」复制配置，合并到支持 mcpServers 的客户端。客户端按需启动本地 sluicectl mcp 进程。只连接可信客户端，它可以读取和管理任务，包括删除下载文件。
+
 ## 命令行
 
 ```
