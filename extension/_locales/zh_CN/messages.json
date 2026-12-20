@@ -1,0 +1,20 @@
+{
+  "extName": { "message": "Sluice 下载助手" },
+  "extDescription": { "message": "把浏览器下载和网页里的视频、音频交给 Sluice 下载。" },
+  "actionTitle": { "message": "Sluice" },
+  "typeHls": { "message": "HLS" },
+  "typeVideo": { "message": "视频" },
+  "typeAudio": { "message": "音频" },
+  "download": { "message": "下载" },
+  "downloadWith": { "message": "用 Sluice 下载" },
+  "protected": { "message": "受保护" },
+  "protectedHint": { "message": "内容受 DRM 保护，不提供下载" },
+  "qualityLabel": { "message": "清晰度" },
+  "empty": { "message": "此页面没有发现可下载的媒体" },
+  "sendOk": { "message": "已交给 Sluice" },
+  "sendFail": { "message": "无法交给 Sluice，下载可能未开始" },
+  "hostMissing": { "message": "无法连接 Sluice，请确认后台程序已运行" },
+  "panelLabel": { "message": "Sluice" },
+  "panelHide": { "message": "隐藏按钮" },
+  "showButton": { "message": "显示页面按钮" }
+}

@@ -1,0 +1,150 @@
+//! Builds the engine set from settings. The HTTP and HLS engines share one
+//! reqwest client so connections and proxy settings are common.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use sluice_core::{
+    BoxFuture, Engine, Error, ErrorKind, Job, JobContext, Outcome, ProbeInfo, ProxySetting,
+    RequestSpec, Result, Settings, TaskKind,
+};
+use sluice_hls::HlsEngine;
+use sluice_http::{HttpEngine, LocalProxy};
+use sluice_manager::EngineFactory;
+
+/// Captures the ffmpeg location once; it does not depend on settings.
+pub fn engine_factory(ffmpeg: Option<PathBuf>) -> EngineFactory {
+    Box::new(move |settings: &Settings| -> Result<Vec<Arc<dyn Engine>>> {
+        let client = sluice_http::build_client(&settings.proxy, settings.proxy_fallback)?;
+        let http: Arc<dyn Engine> = Arc::new(HttpEngine::new(client.clone()));
+        let hls: Arc<dyn Engine> = Arc::new(HlsEngine::new(client, ffmpeg.clone()));
+        Ok(match &settings.proxy {
+            ProxySetting::Manual { url } if !settings.proxy_fallback => [http, hls]
+                .map(|inner| {
+                    let proxy = LocalProxy::new(url);
+                    Arc::new(OnlyProxied { inner, proxy }) as Arc<dyn Engine>
+                })
+                .into(),
+            _ => vec![http, hls],
+        })
+    })
+}
+
+/// An engine while nothing may go around the proxy.
+struct OnlyProxied {
+    inner: Arc<dyn Engine>,
+    /// Known when it is on this computer.
+    proxy: Option<LocalProxy>,
+}
+
+impl OnlyProxied {
+    /// FTP never uses the proxy.
+    fn allowed(request: &RequestSpec) -> Result<()> {
+        let scheme = request.url.split(':').next().unwrap_or_default();
+        if scheme.trim().eq_ignore_ascii_case("ftp") {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "无法下载：FTP 不能经过代理，而设置不允许直连",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Says so when the proxy is the reason.
+    fn explain(&self, e: Error) -> Error {
+        let down = e.retryable() && self.proxy.as_ref().is_some_and(|p| !p.is_up());
+        if down {
+            Error::new(e.kind, "无法连接代理：请确认代理程序已启动")
+        } else {
+            e
+        }
+    }
+}
+
+impl Engine for OnlyProxied {
+    fn kind(&self) -> TaskKind {
+        self.inner.kind()
+    }
+    fn probe<'a>(&'a self, request: &'a RequestSpec) -> BoxFuture<'a, Result<ProbeInfo>> {
+        Box::pin(async move {
+            Self::allowed(request)?;
+            let out = self.inner.probe(request).await;
+            out.map_err(|e| self.explain(e))
+        })
+    }
+    fn run(&self, job: Job, ctx: JobContext) -> BoxFuture<'_, Result<Outcome>> {
+        Box::pin(async move {
+            Self::allowed(&job.request)?;
+            let out = self.inner.run(job, ctx).await;
+            out.map_err(|e| self.explain(e))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factory_makes_both_engines_for_every_proxy() {
+        for proxy in [
+            ProxySetting::None,
+            ProxySetting::System,
+            ProxySetting::Manual {
+                url: "http://127.0.0.1:7890".into(),
+            },
+        ] {
+            let settings = Settings {
+                proxy,
+                ..Settings::default()
+            };
+            let engines = engine_factory(None)(&settings).expect("build");
+            let kinds: Vec<TaskKind> = engines.iter().map(|e| e.kind()).collect();
+            assert_eq!(kinds, vec![TaskKind::Http, TaskKind::Hls]);
+        }
+    }
+
+    #[test]
+    fn bad_proxy_is_reported_not_panicked() {
+        let settings = Settings {
+            proxy: ProxySetting::Manual {
+                url: "not a proxy".into(),
+            },
+            ..Settings::default()
+        };
+        let err = engine_factory(None)(&settings).err().expect("error");
+        assert!(!err.message.contains("not a proxy"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn without_the_fallback_nothing_goes_around_the_proxy() {
+        let server = sluice_testserver::TestServer::start().await;
+        server.set("/file", sluice_testserver::Route::default());
+        let request = RequestSpec::new(server.url("/file"));
+        // A port nobody listens on.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let mut settings = Settings {
+            proxy: ProxySetting::Manual { url },
+            ..Settings::default()
+        };
+        let factory = engine_factory(None);
+
+        let before = factory(&settings).unwrap();
+        assert!(before[0].probe(&request).await.is_ok());
+        let asked = server.seen().len();
+
+        settings.proxy_fallback = false;
+        let strict = factory(&settings).unwrap();
+        for engine in &strict {
+            assert!(engine.probe(&request).await.is_err());
+        }
+        assert_eq!(server.seen().len(), asked, "the server was asked directly");
+        let e = strict[0].probe(&request).await.unwrap_err();
+        assert!(e.message.contains("代理"), "{}", e.message);
+        let ftp = RequestSpec::new("FTP://127.0.0.1:9/x");
+        let e = strict[0].probe(&ftp).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidInput);
+    }
+}

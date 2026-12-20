@@ -1,0 +1,391 @@
+//! Background link to the Sluice daemon. All pipe traffic happens on a worker
+//! thread with one tokio runtime; the UI only reads the mirror and posts requests.
+//! The UI thread never blocks on the pipe.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui;
+use sluice_core::protocol::{Command, Event, Reply};
+use sluice_core::{Error, ErrorKind, Settings, TaskId, TaskView};
+use sluice_ipc::Client;
+use tokio::sync::mpsc as tokio_mpsc;
+
+use crate::i18n::Lang;
+
+/// One request sent to the worker. `seq` is echoed back so replies match.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub seq: u64,
+    pub command: Command,
+}
+
+/// What the worker tells the UI.
+pub enum Incoming {
+    Connected,
+    Disconnected {
+        reason: String,
+    },
+    Tasks {
+        tasks: Vec<TaskView>,
+    },
+    Task {
+        task: Box<TaskView>,
+    },
+    Removed {
+        id: TaskId,
+    },
+    Settings {
+        settings: Settings,
+    },
+    /// A reply to a request the UI sent.
+    Reply {
+        seq: u64,
+        result: Result<Reply, ReplyError>,
+    },
+    /// A probe reply, matched by the request seq.
+    Probe {
+        seq: u64,
+        result: Result<sluice_core::ProbeInfo, ReplyError>,
+    },
+    Lagged,
+}
+
+/// Plain error mirror so the UI does not depend on tokio types.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl From<Error> for ReplyError {
+    fn from(e: Error) -> Self {
+        ReplyError {
+            kind: e.kind,
+            message: e.message,
+        }
+    }
+}
+
+impl ReplyError {
+    pub fn to_error(&self) -> Error {
+        Error::new(self.kind, self.message.clone())
+    }
+    pub fn ui_text(&self, lang: Lang) -> String {
+        crate::model::error_text(lang, &self.to_error())
+    }
+}
+
+/// Sends an `Incoming` and wakes the UI thread so the window repaints once.
+#[derive(Clone)]
+struct Wake {
+    tx: Sender<Incoming>,
+    ctx: Arc<Mutex<Option<egui::Context>>>,
+}
+
+impl Wake {
+    fn send(&self, msg: Incoming) {
+        if self.tx.send(msg).is_ok()
+            && let Ok(guard) = self.ctx.lock()
+            && let Some(ctx) = guard.as_ref()
+        {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Handle owned by the app. Dropping it stops the worker.
+pub struct Backend {
+    pub tx: Sender<WorkerMsg>,
+    pub rx: std::sync::mpsc::Receiver<Incoming>,
+    ctx: Arc<Mutex<Option<egui::Context>>>,
+}
+
+impl Backend {
+    /// Give the worker a way to wake this egui context when something arrives.
+    pub fn attach_ctx(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    pub fn send(&self, msg: WorkerMsg) {
+        let _ = self.tx.send(msg);
+    }
+
+    pub fn request(&self, req: Request) {
+        let _ = self.tx.send(WorkerMsg::Request(req));
+    }
+}
+
+pub enum WorkerMsg {
+    Request(Request),
+    StartDaemon,
+}
+
+/// Create the worker thread and its channels.
+pub fn start() -> Backend {
+    let (cmd_tx, cmd_rx) = channel::<WorkerMsg>();
+    let (ev_tx, ev_rx) = channel::<Incoming>();
+    let ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+    let wake = Wake {
+        tx: ev_tx,
+        ctx: Arc::clone(&ctx),
+    };
+    let _ = std::thread::Builder::new()
+        .name("sluice-ipc".into())
+        .spawn(move || worker(cmd_rx, wake));
+    Backend {
+        tx: cmd_tx,
+        rx: ev_rx,
+        ctx,
+    }
+}
+
+fn worker(cmd_rx: std::sync::mpsc::Receiver<WorkerMsg>, wake: Wake) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            wake.send(Incoming::Disconnected {
+                reason: format!("无法启动连接线程：{e}"),
+            });
+            return;
+        }
+    };
+    rt.block_on(async move { worker_loop(cmd_rx, wake).await });
+}
+
+async fn worker_loop(cmd_rx: std::sync::mpsc::Receiver<WorkerMsg>, wake: Wake) {
+    // Bridge the std channel (written from the UI thread) into async.
+    let (bridge_tx, mut bridge_rx) = tokio_mpsc::unbounded_channel::<WorkerMsg>();
+    std::thread::spawn(move || {
+        while let Ok(m) = cmd_rx.recv() {
+            if bridge_tx.send(m).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Requests that arrived while disconnected wait here, in order.
+    let mut queued: VecDeque<WorkerMsg> = VecDeque::new();
+
+    loop {
+        let name = match sluice_ipc::pipe_name() {
+            Ok(n) => n,
+            Err(e) => {
+                wake.send(Incoming::Disconnected {
+                    reason: format!("无法读取管道名：{}", e.message),
+                });
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
+        let client = match Client::connect(&name).await {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                wake.send(Incoming::Disconnected {
+                    reason: if e.kind == ErrorKind::NotFound {
+                        String::new()
+                    } else {
+                        format!("无法连接后台：{}", e.message)
+                    },
+                });
+                // Wait for StartDaemon or the retry timer; requests queue up meanwhile.
+                let deadline = tokio::time::sleep(Duration::from_millis(1200));
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        _ = &mut deadline => break,
+                        m = bridge_rx.recv() => match m {
+                            Some(WorkerMsg::StartDaemon) => {
+                                let _ = crate::win::spawn_daemon();
+                                // Give the daemon a moment to create the pipe.
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                break;
+                            }
+                            Some(WorkerMsg::Request(r)) => queued.push_back(WorkerMsg::Request(r)),
+                            None => return,
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
+        wake.send(Incoming::Connected);
+        let reason = run_session(client, &mut bridge_rx, &wake, &mut queued).await;
+        wake.send(Incoming::Disconnected { reason });
+        queued.clear();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+/// One connection: fetch the list and settings, subscribe, then serve until it drops.
+/// Returns the disconnect reason (empty for a clean shutdown).
+async fn run_session(
+    client: Arc<Client>,
+    bridge_rx: &mut tokio_mpsc::UnboundedReceiver<WorkerMsg>,
+    wake: &Wake,
+    queued: &mut VecDeque<WorkerMsg>,
+) -> String {
+    // Subscribe BEFORE listing so no event published between List and Subscribe is lost.
+    let mut events = match client.subscribe().await {
+        Ok(rx) => rx,
+        Err(e) => return format!("无法订阅事件：{}", e.message),
+    };
+    match client.request(Command::List).await {
+        Ok(Reply::Tasks { tasks }) => wake.send(Incoming::Tasks { tasks }),
+        Ok(_) => {}
+        Err(e) => return format!("无法获取任务列表：{}", e.message),
+    }
+    match client.request(Command::GetSettings).await {
+        Ok(Reply::Settings { settings }) => wake.send(Incoming::Settings { settings }),
+        Ok(_) => {}
+        Err(e) => return format!("无法获取设置：{}", e.message),
+    }
+
+    // Commands other than Probe run one at a time in arrival order on this
+    // task, so a Confirm always follows the SetSettings sent before it.
+    let (order_tx, mut order_rx) = tokio_mpsc::unbounded_channel::<Request>();
+    {
+        let c = Arc::clone(&client);
+        let w = wake.clone();
+        tokio::spawn(async move {
+            while let Some(req) = order_rx.recv().await {
+                let reply = c.request(req.command).await;
+                w.send(reply_to_incoming(req.seq, reply));
+            }
+        });
+    }
+
+    let mut pending = std::mem::take(queued);
+    loop {
+        let msg = if let Some(m) = pending.pop_front() {
+            m
+        } else {
+            tokio::select! {
+                m = bridge_rx.recv() => match m {
+                    Some(m) => m,
+                    None => return String::new(),
+                },
+                ev = events.recv() => {
+                    match ev {
+                        Some(Event::Lagged) => {
+                            // Events were dropped: re-fetch tasks and settings right away.
+                            match client.request(Command::List).await {
+                                Ok(Reply::Tasks { tasks }) => wake.send(Incoming::Tasks { tasks }),
+                                Ok(_) => {}
+                                Err(e) => return format!("无法获取任务列表：{}", e.message),
+                            }
+                            match client.request(Command::GetSettings).await {
+                                Ok(Reply::Settings { settings }) => {
+                                    wake.send(Incoming::Settings { settings })
+                                }
+                                Ok(_) => {}
+                                Err(e) => return format!("无法获取设置：{}", e.message),
+                            }
+                            continue;
+                        }
+                        Some(ev) => {
+                            forward_event(ev, wake);
+                            continue;
+                        }
+                        None => return "后台连接已断开".to_string(),
+                    }
+                }
+            }
+        };
+        match msg {
+            WorkerMsg::StartDaemon => {
+                let _ = crate::win::spawn_daemon();
+            }
+            WorkerMsg::Request(req) => {
+                if matches!(req.command, Command::Probe { .. } | Command::Relink { .. }) {
+                    // Both ask the server first (up to 60 s): run them beside the queue.
+                    let c = Arc::clone(&client);
+                    let w = wake.clone();
+                    tokio::spawn(async move {
+                        let reply = c.request(req.command).await;
+                        w.send(reply_to_incoming(req.seq, reply));
+                    });
+                } else {
+                    let _ = order_tx.send(req);
+                }
+            }
+        }
+    }
+}
+
+fn forward_event(ev: Event, wake: &Wake) {
+    match ev {
+        Event::Task { task } => wake.send(Incoming::Task { task }),
+        Event::Removed { id } => wake.send(Incoming::Removed { id }),
+        Event::Settings { settings } => wake.send(Incoming::Settings { settings }),
+        Event::Lagged => wake.send(Incoming::Lagged),
+    }
+}
+
+fn reply_to_incoming(seq: u64, reply: Result<Reply, Error>) -> Incoming {
+    match reply {
+        Ok(Reply::Probe { info }) => Incoming::Probe {
+            seq,
+            result: Ok(info),
+        },
+        Ok(other) => Incoming::Reply {
+            seq,
+            result: Ok(other),
+        },
+        Err(e) => Incoming::Reply {
+            seq,
+            result: Err(e.into()),
+        },
+    }
+}
+
+/// Helper for the app: a request with a fresh seq.
+pub struct Sequencer {
+    next: u64,
+}
+
+impl Sequencer {
+    pub fn new() -> Self {
+        Self { next: 1 }
+    }
+    pub fn make(&mut self, command: Command) -> Request {
+        let seq = self.next;
+        self.next += 1;
+        Request { seq, command }
+    }
+}
+
+impl Default for Sequencer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequencer_increments() {
+        let mut s = Sequencer::new();
+        assert_eq!(s.make(Command::List).seq, 1);
+        assert_eq!(s.make(Command::List).seq, 2);
+    }
+
+    #[test]
+    fn error_mirror_round_trips() {
+        let e = Error::new(ErrorKind::LinkExpired, "expired");
+        let r: ReplyError = e.clone().into();
+        assert_eq!(r.to_error(), e);
+        assert!(r.ui_text(Lang::Zh).starts_with("无法"));
+    }
+}

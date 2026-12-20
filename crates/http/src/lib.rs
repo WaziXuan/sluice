@@ -1,0 +1,55 @@
+//! HTTP/HTTPS engine: probing, dynamic multi-connection ranges, resume, retries.
+
+mod auth;
+mod checkpoint;
+mod client;
+mod disk;
+mod ftp;
+mod local_proxy;
+mod name;
+mod plan;
+mod probe;
+mod range;
+mod run;
+mod single;
+mod source;
+mod state;
+mod writer;
+
+use sluice_core::{
+    BoxFuture, Engine, Job, JobContext, Outcome, ProbeInfo, ProxySetting, RequestSpec, Result,
+    TaskKind,
+};
+
+pub use local_proxy::LocalProxy;
+pub use name::clean_file_name;
+
+/// Builds the client both engines use. HTTP/1.1 only, so that every range gets its own
+/// connection; redirects to another host must drop Cookie and Authorization.
+///
+/// `fallback` is `Settings::proxy_fallback`.
+pub fn build_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Client> {
+    client::build_client(proxy, fallback)
+}
+
+pub struct HttpEngine {
+    client: reqwest::Client,
+}
+
+impl HttpEngine {
+    pub fn new(client: reqwest::Client) -> Self {
+        Self { client }
+    }
+}
+
+impl Engine for HttpEngine {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Http
+    }
+    fn probe<'a>(&'a self, request: &'a RequestSpec) -> BoxFuture<'a, Result<ProbeInfo>> {
+        Box::pin(probe::probe(&self.client, request))
+    }
+    fn run(&self, job: Job, ctx: JobContext) -> BoxFuture<'_, Result<Outcome>> {
+        Box::pin(run::run(&self.client, job, ctx))
+    }
+}

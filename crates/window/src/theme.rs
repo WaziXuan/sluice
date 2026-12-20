@@ -1,0 +1,407 @@
+//! Palette and egui styling: Windows 11 restraint, mica material when available,
+//! follows the system light/dark setting. Accent is deep teal, never blue or purple.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub use crate::glyphs::*;
+use eframe::egui::{self, Color32, FontFamily, FontId, Margin, Stroke, TextStyle, Theme, vec2};
+
+static DARK: AtomicBool = AtomicBool::new(false);
+static GLASS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_dark(dark: bool) {
+    DARK.store(dark, Ordering::Relaxed);
+}
+
+pub fn is_dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
+
+/// On the mica material, surfaces are thin layers of white or black instead of solid fills.
+pub fn set_glass(on: bool) {
+    GLASS.store(on, Ordering::Relaxed);
+}
+
+pub fn is_glass() -> bool {
+    GLASS.load(Ordering::Relaxed)
+}
+
+/// (light, dark)
+pub fn c(light: u32, dark: u32) -> Color32 {
+    let h = if is_dark() { dark } else { light };
+    Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
+}
+
+/// On the window material a surface is a thin layer of white or black (colour, opacity);
+/// without it, a solid colour for light and for dark.
+fn layer(solid: (u32, u32), light: (u32, u8), dark: (u32, u8)) -> Color32 {
+    if !is_glass() {
+        return c(solid.0, solid.1);
+    }
+    let (h, a) = if is_dark() { dark } else { light };
+    Color32::from_rgba_unmultiplied((h >> 16) as u8, (h >> 8) as u8, h as u8, a)
+}
+
+/// The content sheet; the sidebar and the title bar are the bare material.
+pub fn bg() -> Color32 {
+    layer((0xF4F5F3, 0x141816), (0xF6F7F5, 190), (0x101412, 150))
+}
+
+pub fn sidebar() -> Color32 {
+    layer((0xEAEDE9, 0x101312), (0xFFFFFF, 0), (0xFFFFFF, 0))
+}
+
+pub fn surface() -> Color32 {
+    layer((0xFCFCFB, 0x1A1F1D), (0xFFFFFF, 190), (0xE6F0EB, 13))
+}
+
+pub fn raised() -> Color32 {
+    layer((0xE6EAE6, 0x29302D), (0x10241E, 17), (0xE6F0EB, 23))
+}
+
+pub fn hover() -> Color32 {
+    layer((0xE8ECE8, 0x222926), (0x10241E, 13), (0xE6F0EB, 14))
+}
+
+/// Selected row: a tint of the accent, never a saturated block.
+pub fn selected_bg() -> Color32 {
+    layer((0xDCEBE6, 0x1E322C), (0x0F6256, 30), (0x63C7AD, 34))
+}
+
+pub fn border() -> Color32 {
+    layer((0xD4DAD4, 0x2B332F), (0x10241E, 30), (0xE6F0EB, 24))
+}
+
+/// Outline of a field: at least 3:1 contrast, like `outline`.
+pub fn border_strong() -> Color32 {
+    c(0x7D8882, 0x6E7873)
+}
+
+pub fn field_bg() -> Color32 {
+    layer((0xFFFFFF, 0x121614), (0xFFFFFF, 200), (0x000000, 70))
+}
+
+pub fn btn_hover() -> Color32 {
+    layer((0xDAE0DB, 0x343D39), (0x10241E, 30), (0xE6F0EB, 35))
+}
+
+pub fn btn_active() -> Color32 {
+    layer((0xCED6D0, 0x3F4945), (0x10241E, 42), (0xE6F0EB, 44))
+}
+
+/// Menus, dialogs and notices: always solid, whatever is under them.
+pub fn popup() -> Color32 {
+    c(0xFFFFFF, 0x1F2522)
+}
+
+pub fn text() -> Color32 {
+    c(0x161E1B, 0xE7ECE9)
+}
+
+pub fn text2() -> Color32 {
+    c(0x3E4A45, 0xB7C2BC)
+}
+
+pub fn text3() -> Color32 {
+    c(0x58645F, 0x96A19C)
+}
+
+/// Outline of an empty box or a switch that is off: at least 3:1 contrast.
+pub fn outline() -> Color32 {
+    border_strong()
+}
+
+pub fn accent() -> Color32 {
+    c(0x0E5A4F, 0x63C7AD)
+}
+
+/// Filled accent control; white text sits on the light one, near-black on the dark one.
+pub fn accent_fill() -> Color32 {
+    c(0x0F6256, 0x63C7AD)
+}
+
+pub fn on_accent() -> Color32 {
+    c(0xFFFFFF, 0x0E1F1B)
+}
+
+/// The edge of the water: where a part of the file is being written.
+pub fn crest() -> Color32 {
+    c(0x083C34, 0xC4F0E3)
+}
+
+pub fn success() -> Color32 {
+    c(0x1D6942, 0x68C785)
+}
+
+pub fn warning() -> Color32 {
+    c(0x8C530A, 0xE2A955)
+}
+
+pub fn danger() -> Color32 {
+    c(0x9E2E2B, 0xE5807A)
+}
+
+/// Thin progress bar track and fill.
+pub fn track() -> Color32 {
+    layer((0xD5DCD8, 0x2C3531), (0x10241E, 32), (0xE6F0EB, 27))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tone {
+    Green,
+    Yellow,
+    Red,
+    Gray,
+    Accent,
+}
+
+impl Tone {
+    /// Status colour for text and small marks.
+    pub fn solid(self) -> Color32 {
+        match self {
+            Tone::Green => success(),
+            Tone::Yellow => warning(),
+            Tone::Red => danger(),
+            Tone::Gray => text3(),
+            Tone::Accent => accent(),
+        }
+    }
+
+    /// Soft background for small chips.
+    pub fn bg(self) -> Color32 {
+        match self {
+            Tone::Green => c(0xE4F0E8, 0x1C2F23),
+            Tone::Yellow => c(0xF6EBDA, 0x2F2617),
+            Tone::Red => c(0xF6E4E2, 0x34211F),
+            Tone::Gray => c(0xECEEEC, 0x232826),
+            Tone::Accent => c(0xDCEBE6, 0x1E322C),
+        }
+    }
+
+    pub fn fg(self) -> Color32 {
+        match self {
+            Tone::Green => c(0x1D6942, 0x68C785),
+            Tone::Yellow => c(0x8C530A, 0xE2A955),
+            Tone::Red => c(0x9E2E2B, 0xF0A39E),
+            Tone::Gray => c(0x3E4A45, 0xB7C2BC),
+            Tone::Accent => c(0x0E5A4F, 0x63C7AD),
+        }
+    }
+}
+
+pub fn semibold() -> FontFamily {
+    FontFamily::Name("semibold".into())
+}
+
+/// Sluice's own symbols, drawn in `icons/icons.json`.
+pub fn icons() -> FontFamily {
+    FontFamily::Name("icons".into())
+}
+
+/// The symbol of a kind of file, and its colour on a soft tile of the same hue.
+pub fn category_icon(category: sluice_core::Category) -> (char, Color32, Color32) {
+    use sluice_core::Category::*;
+    match category {
+        Video => (I_KIND_VIDEO, c(0x8A3D2B, 0xDFA08C), c(0xF4E7E3, 0x33231E)),
+        Audio => (I_KIND_AUDIO, c(0x3D6438, 0x9FC697), c(0xE6EDE4, 0x202B1F)),
+        Image => (I_KIND_IMAGE, c(0x7A5616, 0xD8B776), c(0xF3ECDE, 0x2E271A)),
+        Document => (
+            I_KIND_DOCUMENT,
+            c(0x4D4D42, 0xC4C3B4),
+            c(0xEAEAE5, 0x282823),
+        ),
+        Archive => (I_KIND_ARCHIVE, c(0x6D4E35, 0xCEAA89), c(0xEFE8E1, 0x2C241D)),
+        Program => (I_KIND_PROGRAM, c(0x165E53, 0x7AC7B3), c(0xDFEBE8, 0x1A2D28)),
+        Other => (I_KIND_OTHER, c(0x4F5A55, 0xB1BBB6), c(0xE6E9E7, 0x252A28)),
+    }
+}
+
+pub fn shadow(y: i8, blur: u8, light: u8, dark: u8) -> egui::epaint::Shadow {
+    let a = if is_dark() { dark } else { light };
+    egui::epaint::Shadow {
+        offset: [0, y],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(a),
+    }
+}
+
+/// Load system fonts (Segoe UI, Microsoft YaHei, Consolas) mapped from disk, so Chinese
+/// and English look like native Windows apps without bundling fonts.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = crate::win::system_fonts_dir();
+    let mut mapped: std::collections::HashMap<&'static str, &'static [u8]> = Default::default();
+    let mut reg =
+        |fonts: &mut egui::FontDefinitions, key: &str, file: &'static str, index: u32| -> bool {
+            let bytes = match mapped.get(file) {
+                Some(b) => *b,
+                None => match crate::win::map_file(&dir.join(file)) {
+                    Some(b) => {
+                        mapped.insert(file, b);
+                        b
+                    }
+                    None => return false,
+                },
+            };
+            let mut fd = egui::FontData::from_static(bytes);
+            fd.index = index;
+            if key == "consolas" {
+                // Consolas sits higher in its line than Segoe UI; level them.
+                fd.tweak.y_offset_factor = 0.12;
+            }
+            fonts.font_data.insert(key.into(), std::sync::Arc::new(fd));
+            true
+        };
+    let mut prop = Vec::new();
+    let mut mono = Vec::new();
+    let mut bold = Vec::new();
+    if reg(&mut fonts, "segoe", "segoeui.ttf", 0) {
+        prop.push("segoe".to_string());
+    }
+    if reg(&mut fonts, "segoe_sb", "seguisb.ttf", 0) {
+        bold.push("segoe_sb".to_string());
+    }
+    if reg(&mut fonts, "consolas", "consola.ttf", 0) {
+        mono.push("consolas".to_string());
+    }
+    let cjk = if reg(&mut fonts, "yahei", "msyh.ttc", 1) || reg(&mut fonts, "yahei", "msyh.ttc", 0)
+    {
+        Some("yahei")
+    } else if reg(&mut fonts, "simsun", "simsun.ttc", 0) {
+        Some("simsun")
+    } else {
+        None
+    };
+    if let Some(k) = cjk {
+        prop.push(k.to_string());
+        mono.push(k.to_string());
+    }
+    if reg(&mut fonts, "yahei_b", "msyhbd.ttc", 1) {
+        bold.push("yahei_b".to_string());
+    } else if let Some(k) = cjk {
+        bold.push(k.to_string());
+    }
+    let defaults = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for (fam, mut first) in [
+        (FontFamily::Proportional, prop),
+        (FontFamily::Monospace, mono),
+    ] {
+        let list = fonts.families.entry(fam).or_default();
+        first.append(list);
+        *list = first;
+    }
+    bold.extend(defaults);
+    fonts.families.insert(semibold(), bold);
+    let symbols = egui::FontData::from_static(include_bytes!("../icons/icons.ttf"));
+    fonts.font_data.insert("icons".into(), symbols.into());
+    fonts.families.insert(icons(), vec!["icons".into()]);
+    ctx.set_fonts(fonts);
+}
+
+/// Both themes are installed once; the palette follows the active egui theme.
+pub fn apply_style(ctx: &egui::Context, force: Option<bool>) {
+    ctx.set_theme(match force {
+        None => egui::ThemePreference::System,
+        Some(true) => egui::ThemePreference::Dark,
+        Some(false) => egui::ThemePreference::Light,
+    });
+    for dark in [false, true] {
+        set_dark(dark);
+        style_for(ctx, dark);
+    }
+}
+
+fn style_for(ctx: &egui::Context, dark: bool) {
+    ctx.style_mut_of(if dark { Theme::Dark } else { Theme::Light }, |s| {
+        s.text_styles = [
+            (TextStyle::Heading, FontId::new(22.0, semibold())),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+            (
+                TextStyle::Button,
+                FontId::new(13.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Small,
+                FontId::new(11.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Monospace,
+                FontId::new(12.0, FontFamily::Monospace),
+            ),
+        ]
+        .into();
+        s.spacing.item_spacing = vec2(8.0, 6.0);
+        s.spacing.button_padding = vec2(10.0, 4.0);
+        s.spacing.interact_size.y = 30.0;
+        s.spacing.window_margin = Margin::same(24);
+        s.spacing.menu_margin = Margin::same(6);
+        s.spacing.scroll.fade.strength = 0.0;
+        s.interaction.selectable_labels = false;
+        let v = &mut s.visuals;
+        v.dark_mode = dark;
+        v.panel_fill = bg();
+        v.window_fill = popup();
+        v.window_stroke = Stroke::new(1.0, border());
+        v.window_corner_radius = 8.into();
+        v.menu_corner_radius = 8.into();
+        v.extreme_bg_color = field_bg();
+        v.faint_bg_color = hover();
+        v.code_bg_color = raised();
+        v.hyperlink_color = accent();
+        v.warn_fg_color = warning();
+        v.error_fg_color = danger();
+        v.weak_text_color = Some(text3());
+        v.selection.bg_fill = if dark {
+            Color32::from_rgba_unmultiplied(0x63, 0xC7, 0xAD, 70)
+        } else {
+            Color32::from_rgba_unmultiplied(0x0F, 0x62, 0x56, 56)
+        };
+        v.selection.stroke = Stroke::new(1.0, accent());
+        v.striped = false;
+        v.window_shadow = shadow(12, 32, 38, 130);
+        v.popup_shadow = shadow(6, 16, 30, 100);
+        let w = &mut v.widgets;
+        let set = |x: &mut egui::style::WidgetVisuals, bg: Color32, stroke: Stroke, fg: Color32| {
+            x.bg_fill = bg;
+            x.weak_bg_fill = bg;
+            x.bg_stroke = stroke;
+            x.fg_stroke = Stroke::new(1.0, fg);
+            x.corner_radius = 6.into();
+            x.expansion = 0.0;
+        };
+        set(
+            &mut w.noninteractive,
+            popup(),
+            Stroke::new(1.0, border()),
+            text(),
+        );
+        set(
+            &mut w.inactive,
+            surface(),
+            Stroke::new(1.0, border()),
+            text(),
+        );
+        set(
+            &mut w.hovered,
+            btn_hover(),
+            Stroke::new(1.0, border()),
+            text(),
+        );
+        set(
+            &mut w.active,
+            btn_active(),
+            Stroke::new(1.0, accent()),
+            text(),
+        );
+        set(&mut w.open, btn_hover(), Stroke::new(1.0, border()), text());
+    });
+}
+
+pub fn modal_shadow() -> egui::epaint::Shadow {
+    shadow(12, 32, 38, 130)
+}

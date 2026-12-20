@@ -1,0 +1,10 @@
+target/
+*.part
+*.log
+.env
+*.key
+*.pem
+node_modules/
+# local notes about who does what; never published
+docs/HANDOFF.md
+.work/

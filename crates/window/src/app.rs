@@ -1,0 +1,1419 @@
+//! Application state. The window draws a mirror of the daemon's tasks; every command
+//! goes through the background worker in `backend`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
+
+use eframe::egui::{self, Key, Modifiers, TextureHandle};
+use sluice_core::protocol::{BridgeStatus, Command, Reply, UpdateStatus};
+use sluice_core::{
+    ErrorKind, NewTask, ProbeInfo, ProxySetting, RequestSpec, Settings, TaskId, TaskState, TaskView,
+};
+
+use crate::backend::{Backend, Incoming, ReplyError, Sequencer, WorkerMsg};
+use crate::i18n::Lang;
+use crate::model::{self, Filter, Op, ProxyForm, Selection, Sort};
+use crate::play::Play;
+use crate::shot::Shots;
+use crate::theme::Tone;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    Main,
+    /// Asks about a download the browser handed over.
+    Confirm(TaskId),
+    /// Follows a download to its end.
+    Progress(TaskId),
+    /// Says that a download is complete.
+    Done(TaskId),
+}
+
+#[derive(Default)]
+pub struct Options {
+    pub mode: Mode,
+    pub play: Option<String>,
+    pub live: bool,
+    pub shot: Option<PathBuf>,
+    pub theme: Option<String>,
+    pub size: Option<String>,
+    pub lang: Option<String>,
+    pub updated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    List,
+    Settings,
+}
+
+/// What a request was for, so its answer reaches the right place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Intent {
+    Other,
+    Add,
+    Relink,
+    AwaitLink,
+    Remove(TaskId),
+    Settings,
+    Bridge,
+    Update,
+    Tune,
+    /// The small window's question about its task.
+    Load,
+    /// Something the small window does before it closes.
+    Small,
+}
+
+/// What a row, a menu or the details panel asks for.
+#[derive(Clone, Debug)]
+pub enum Act {
+    Open(TaskId),
+    OpenFolder(TaskId),
+    CopyLink(TaskId),
+    Relink(TaskId),
+    Again(Vec<TaskId>),
+    Pause(Vec<TaskId>),
+    Resume(Vec<TaskId>),
+    Remove(Vec<TaskId>),
+    RemoveFiles(Vec<TaskId>),
+}
+
+/// The folder dialog runs on a thread of its own; its answer arrives here.
+#[derive(Default)]
+pub struct FolderPick(Option<Receiver<PathBuf>>);
+
+impl FolderPick {
+    pub fn open(&mut self, ctx: &egui::Context, start: PathBuf, title: &'static str) {
+        if self.0.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            if start.is_dir() {
+                dialog = dialog.set_directory(start);
+            }
+            if let Some(folder) = dialog.pick_folder() {
+                let _ = tx.send(folder);
+            }
+            drop(tx);
+            ctx.request_repaint();
+        });
+        self.0 = Some(rx);
+    }
+
+    pub fn poll(&mut self) -> Option<PathBuf> {
+        match self.0.as_ref()?.try_recv() {
+            Ok(folder) => {
+                self.0 = None;
+                Some(folder)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.0 = None;
+                None
+            }
+        }
+    }
+}
+
+/// The new-download dialog.
+#[derive(Default)]
+pub struct NewPanel {
+    pub links: String,
+    pub focus: bool,
+    pub probe_seq: Option<u64>,
+    pub probe: Option<ProbeInfo>,
+    pub probe_error: Option<String>,
+    /// What was last asked about, sign-in included.
+    pub probed: String,
+    pub probe_at: Option<f64>,
+    pub file_name: String,
+    pub name_edited: bool,
+    /// `None` = the folder from the settings.
+    pub dir: Option<PathBuf>,
+    pub folder: FolderPick,
+    pub variant: Option<String>,
+    pub more: bool,
+    pub user: String,
+    pub password: String,
+    pub referer: String,
+    pub connections: u8,
+    pub speed_limit: u64,
+}
+
+impl NewPanel {
+    /// The request for one link, with what was filled in under "more options".
+    pub fn request(&self, link: &str) -> RequestSpec {
+        let url = model::with_sign_in(link, self.user.trim(), &self.password);
+        let mut request = RequestSpec::new(url);
+        let referer = self.referer.trim();
+        if model::looks_like_url(referer) {
+            request.headers.push(("Referer".into(), referer.into()));
+        }
+        request
+    }
+}
+
+/// The replace-link dialog.
+pub struct RelinkDialog {
+    pub id: TaskId,
+    pub link: String,
+    pub invalid: bool,
+    /// The new link is being checked.
+    pub busy: bool,
+    /// Waiting for the browser to hand one over.
+    pub waiting: bool,
+    pub error: Option<String>,
+    pub focus: bool,
+}
+
+/// Tasks taken off the list but not yet removed, so that undo loses nothing.
+#[derive(Clone, Debug, Default)]
+pub struct Removal {
+    pub ids: Vec<TaskId>,
+    /// Those that were at work and go on after an undo.
+    pub resume: Vec<TaskId>,
+}
+
+/// A note at the bottom right.
+pub struct Toast {
+    pub text: String,
+    pub tone: Tone,
+    pub until: f64,
+    pub undo: Option<Removal>,
+}
+
+/// State of the small confirm and done windows.
+pub struct Small {
+    pub id: TaskId,
+    pub task: Option<TaskView>,
+    pub file_name: String,
+    pub name_edited: bool,
+    pub dir: Option<PathBuf>,
+    pub folder: FolderPick,
+    pub variant: Option<String>,
+    /// "From now on" box: start right away, or don't show this window.
+    pub always: bool,
+    pub error: Option<String>,
+    /// Requests still to be answered before the window closes.
+    pub waiting: usize,
+    pub gone: bool,
+    pub closing: bool,
+    /// Goes on as the progress window once the requests are answered.
+    pub follow: bool,
+    /// "Cancel download" was clicked once and asks again.
+    pub cancelling: bool,
+    /// The title last given to the window.
+    pub title: String,
+}
+
+impl Small {
+    fn new(id: TaskId) -> Self {
+        Small {
+            id,
+            task: None,
+            file_name: String::new(),
+            name_edited: false,
+            dir: None,
+            folder: FolderPick::default(),
+            variant: None,
+            always: false,
+            error: None,
+            waiting: 0,
+            gone: false,
+            closing: false,
+            follow: false,
+            cancelling: false,
+            title: String::new(),
+        }
+    }
+
+    pub fn apply(&mut self, task: &TaskView) {
+        if !self.name_edited && !task.file_name.is_empty() {
+            self.file_name = task.file_name.clone();
+        }
+        self.task = Some(task.clone());
+    }
+}
+
+/// The settings page's own copy, saved shortly after each change.
+pub struct SettingsForm {
+    pub draft: Settings,
+    pub proxy: ProxyForm,
+    pub skip: String,
+    pub due: Option<f64>,
+    pub folder: FolderPick,
+}
+
+impl SettingsForm {
+    fn new(settings: &Settings) -> Self {
+        SettingsForm {
+            draft: settings.clone(),
+            proxy: match &settings.proxy {
+                ProxySetting::Manual { url } => ProxyForm::parse(url),
+                _ => ProxyForm::default(),
+            },
+            skip: settings.capture_skip_ext.join(", "),
+            due: None,
+            folder: FolderPick::default(),
+        }
+    }
+
+    pub fn proxy_bad(&self) -> bool {
+        matches!(self.draft.proxy, ProxySetting::Manual { .. }) && self.proxy.url().is_none()
+    }
+
+    /// What is to be saved. An unfinished proxy address leaves the old proxy in use.
+    fn result(&self, old: &Settings) -> Settings {
+        let mut settings = self.draft.clone();
+        if matches!(settings.proxy, ProxySetting::Manual { .. }) {
+            settings.proxy = match self.proxy.url() {
+                Some(url) => ProxySetting::Manual { url },
+                None => old.proxy.clone(),
+            };
+        }
+        settings.capture_skip_ext = self
+            .skip
+            .split([',', '，', ' ', ';', '、'])
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        settings.user_agent = settings.user_agent.trim().to_string();
+        settings
+    }
+}
+
+/// A change to one task that is sent once the value has settled.
+pub struct Tuning {
+    pub id: TaskId,
+    pub connections: u8,
+    pub speed_limit: u64,
+    pub due: f64,
+}
+
+pub struct App {
+    pub mode: Mode,
+    pub demo: bool,
+    pub lang: Lang,
+    pub tasks: Vec<TaskView>,
+    index: HashMap<TaskId, usize>,
+    /// Removed here, but still to be undone.
+    hidden: BTreeSet<TaskId>,
+    pub visible: Vec<TaskId>,
+    pub dirty_list: bool,
+    pub settings: Settings,
+    pub form: SettingsForm,
+    pub bridge: Option<BridgeStatus>,
+    bridge_at: f64,
+    pub update: Option<UpdateStatus>,
+    pub update_at: f64,
+    /// Since when the service is away to be replaced.
+    pub updating: Option<f64>,
+    /// This window is the new version's, so it need not make way for another.
+    pub updated: bool,
+    pub backend: Option<Backend>,
+    pub connected: bool,
+    /// `None` = still connecting; empty = the daemon simply isn't running.
+    pub offline_reason: Option<String>,
+    seq: Sequencer,
+    pending: HashMap<u64, Intent>,
+    pub view: View,
+    /// The open section of the settings page.
+    pub section: usize,
+    pub filter: Filter,
+    pub search: String,
+    pub sort: Sort,
+    pub selection: Selection,
+    pub details_open: bool,
+    pub details_height: f32,
+    pub scroll_to: Option<TaskId>,
+    pub tuning: Option<Tuning>,
+    pub new_panel: Option<NewPanel>,
+    pub relink: Option<RelinkDialog>,
+    pub confirm_delete: Option<Vec<TaskId>>,
+    pub toasts: Vec<Toast>,
+    pub toast_hover: bool,
+    pub small: Option<Small>,
+    play: Option<Play>,
+    pub shots: Option<Shots>,
+    pub tour: Option<crate::tour::Tour>,
+    title_dark: Option<bool>,
+    pub logo: Option<TextureHandle>,
+    pub now: f64,
+}
+
+pub const SEARCH_ID: &str = "search";
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, opt: Options) -> Self {
+        let ctx = &cc.egui_ctx;
+        crate::theme::install_fonts(ctx);
+        crate::theme::apply_style(ctx, opt.theme.as_deref().map(|t| t == "dark"));
+        let acted = opt.play.is_some() || opt.shot.is_some();
+        let demo = acted && !opt.live;
+        let dir = r"C:\Downloads";
+        let settings = if demo {
+            crate::demo::demo_settings(dir)
+        } else {
+            Settings::default()
+        };
+        let mut app = App {
+            mode: opt.mode,
+            demo,
+            lang: opt
+                .lang
+                .as_deref()
+                .and_then(Lang::from_code)
+                .unwrap_or_else(|| Lang::pick("", crate::win::system_lang_zh())),
+            tasks: Vec::new(),
+            index: HashMap::new(),
+            hidden: BTreeSet::new(),
+            visible: Vec::new(),
+            dirty_list: true,
+            form: SettingsForm::new(&settings),
+            settings,
+            bridge: demo.then_some(BridgeStatus::Listening { browsers: 1 }),
+            bridge_at: 0.0,
+            update: None,
+            update_at: 0.0,
+            updating: None,
+            updated: opt.updated,
+            backend: None,
+            connected: demo,
+            offline_reason: None,
+            seq: Sequencer::new(),
+            pending: HashMap::new(),
+            view: View::List,
+            section: 0,
+            filter: Filter::All,
+            search: String::new(),
+            sort: Sort::default(),
+            selection: Selection::default(),
+            details_open: true,
+            details_height: 0.0,
+            scroll_to: None,
+            tuning: None,
+            new_panel: None,
+            relink: None,
+            confirm_delete: None,
+            toasts: Vec::new(),
+            toast_hover: false,
+            small: match opt.mode {
+                Mode::Main => None,
+                Mode::Confirm(id) | Mode::Progress(id) | Mode::Done(id) => Some(Small::new(id)),
+            },
+            play: opt.play.as_deref().map(Play::load),
+            shots: acted.then(|| Shots::new(true)),
+            tour: None,
+            title_dark: None,
+            logo: None,
+            now: 0.0,
+        };
+        if demo {
+            app.start_demo(opt.shot, dir);
+        } else {
+            let backend = crate::backend::start();
+            backend.attach_ctx(ctx.clone());
+            app.backend = Some(backend);
+            app.load_small();
+        }
+        if opt.updated {
+            let text = app.lang.updated(env!("CARGO_PKG_VERSION"));
+            app.toast(text, Tone::Green);
+        }
+        app
+    }
+
+    fn start_demo(&mut self, shots: Option<PathBuf>, dir: &str) {
+        match self.mode {
+            Mode::Main => self.replace_tasks(crate::demo::demo_tasks(dir)),
+            Mode::Confirm(id) => {
+                let task = crate::demo::demo_confirm_task(id, dir);
+                self.small.as_mut().unwrap().apply(&task);
+            }
+            Mode::Progress(id) => {
+                let task = crate::demo::demo_progress_task(id, dir);
+                self.small.as_mut().unwrap().apply(&task);
+            }
+            Mode::Done(id) => {
+                let task = crate::demo::demo_done_task(id, dir);
+                self.small.as_mut().unwrap().apply(&task);
+            }
+        }
+        self.tour = shots.map(|dir| crate::tour::Tour::new(dir, self.mode));
+    }
+
+    fn load_small(&mut self) {
+        if let Some(id) = self.small.as_ref().map(|s| s.id) {
+            self.request(Command::Get { id }, Intent::Load);
+        }
+    }
+
+    pub fn request(&mut self, command: Command, intent: Intent) -> u64 {
+        let req = self.seq.make(command);
+        let seq = req.seq;
+        if let Some(b) = &self.backend {
+            self.pending.insert(seq, intent);
+            b.request(req);
+        }
+        seq
+    }
+
+    // ------------------------------------------------------------ notes
+
+    pub fn toast(&mut self, text: impl Into<String>, tone: Tone) {
+        self.note(text.into(), tone, None);
+    }
+
+    fn note(&mut self, text: String, tone: Tone, undo: Option<Removal>) {
+        // Saying the same again only keeps it up longer.
+        if undo.is_none() {
+            self.toasts.retain(|t| t.undo.is_some() || t.text != text);
+        }
+        let secs = match (tone, &undo) {
+            // An error stays until it has been read.
+            (Tone::Red, _) => f64::INFINITY,
+            (_, Some(_)) => 10.0,
+            _ => 6.0,
+        };
+        self.toasts.push(Toast {
+            text,
+            tone,
+            until: self.now + secs,
+            undo,
+        });
+        if self.toasts.len() > 4 {
+            self.drop_toast(0);
+        }
+    }
+
+    /// The note goes, and with it the chance to undo.
+    pub fn drop_toast(&mut self, i: usize) {
+        if let Some(removal) = self.toasts.remove(i).undo {
+            self.remove_now(&removal.ids, false);
+        }
+    }
+
+    fn expire_toasts(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.toast_hover) {
+            // Under the pointer they stay, so "undo" never vanishes just before the click.
+            for t in &mut self.toasts {
+                t.until = t.until.max(self.now + 2.0);
+            }
+        }
+        while let Some(i) = self.toasts.iter().position(|t| t.until <= self.now) {
+            self.drop_toast(i);
+        }
+        if let Some(next) = self.toasts.iter().map(|t| t.until).reduce(f64::min) {
+            wake(ctx, next - self.now);
+        }
+    }
+
+    // ------------------------------------------------------------ the mirror of the tasks
+
+    pub fn task(&self, id: TaskId) -> Option<&TaskView> {
+        self.index.get(&id).and_then(|i| self.tasks.get(*i))
+    }
+
+    /// Tasks that are on the list, whatever the filter.
+    pub fn shown(&self) -> impl Iterator<Item = &TaskView> {
+        self.tasks.iter().filter(|t| !self.hidden.contains(&t.id))
+    }
+
+    pub fn upsert(&mut self, task: TaskView) {
+        match self.index.get(&task.id) {
+            Some(&i) => self.tasks[i] = task,
+            None => {
+                self.index.insert(task.id, self.tasks.len());
+                self.tasks.push(task);
+            }
+        }
+        self.dirty_list = true;
+    }
+
+    pub fn replace_tasks(&mut self, tasks: Vec<TaskView>) {
+        self.tasks = tasks;
+        self.index = self
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+        self.dirty_list = true;
+    }
+
+    fn forget(&mut self, id: TaskId) {
+        self.hidden.remove(&id);
+        if self.index.contains_key(&id) {
+            let mut tasks = std::mem::take(&mut self.tasks);
+            tasks.retain(|t| t.id != id);
+            self.replace_tasks(tasks);
+        }
+    }
+
+    fn refresh_visible(&mut self) {
+        self.visible = model::arrange(&self.tasks, self.filter, &self.search, self.sort);
+        if !self.hidden.is_empty() {
+            let hidden = &self.hidden;
+            self.visible.retain(|id| !hidden.contains(id));
+        }
+        self.dirty_list = false;
+        self.selection
+            .retain(&self.visible.iter().copied().collect());
+    }
+
+    pub fn show(&mut self, filter: Filter) {
+        self.leave_settings();
+        self.view = View::List;
+        if self.filter != filter {
+            self.filter = filter;
+            self.selection.clear();
+            self.dirty_list = true;
+        }
+    }
+
+    // ------------------------------------------------------------ what the daemon says
+
+    fn drain_incoming(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(backend) = &self.backend {
+            events.extend(backend.rx.try_iter());
+        }
+        for event in events {
+            self.on_incoming(event, ctx);
+        }
+    }
+
+    fn on_incoming(&mut self, event: Incoming, ctx: &egui::Context) {
+        match event {
+            Incoming::Connected => {
+                self.connected = true;
+                self.offline_reason = None;
+                self.bridge_at = 0.0;
+                self.ask_for_updates();
+            }
+            Incoming::Disconnected { reason } => {
+                self.connected = false;
+                self.offline_reason = Some(reason);
+                // Their answers will not come any more.
+                self.pending.clear();
+                if let Some(p) = &mut self.new_panel {
+                    p.probe_seq = None;
+                    p.probed.clear();
+                }
+                if let Some(r) = &mut self.relink {
+                    (r.busy, r.waiting) = (false, false);
+                }
+                if let Some(s) = &mut self.small {
+                    s.waiting = 0;
+                }
+                self.bridge = None;
+            }
+            Incoming::Tasks { tasks } => {
+                // What a lost connection kept from being removed shows up again.
+                let held: BTreeSet<TaskId> = self
+                    .toasts
+                    .iter()
+                    .filter_map(|t| t.undo.as_ref())
+                    .flat_map(|u| u.ids.iter().copied())
+                    .chain(self.pending.values().filter_map(|i| match i {
+                        Intent::Remove(id) => Some(*id),
+                        _ => None,
+                    }))
+                    .collect();
+                self.hidden.retain(|id| held.contains(id));
+                if let Some(s) = &mut self.small
+                    && let Some(task) = tasks.iter().find(|t| t.id == s.id)
+                {
+                    s.apply(task);
+                }
+                self.replace_tasks(tasks);
+            }
+            Incoming::Task { task } => self.on_task(*task),
+            Incoming::Removed { id } => {
+                if let Some(s) = &mut self.small
+                    && s.id == id
+                {
+                    s.closing = true;
+                }
+                if self.relink.as_ref().is_some_and(|r| r.id == id) {
+                    self.relink = None;
+                }
+                self.forget(id);
+            }
+            Incoming::Settings { settings } => self.on_settings(settings),
+            Incoming::Probe { seq, result } => {
+                self.on_probe(seq, result.map_err(|e| e.ui_text(self.lang)))
+            }
+            Incoming::Reply { seq, result } => self.on_reply(seq, result, ctx),
+            // The worker reads the whole list again by itself.
+            Incoming::Lagged => {}
+        }
+    }
+
+    fn on_task(&mut self, task: TaskView) {
+        if let Some(s) = &mut self.small
+            && s.id == task.id
+        {
+            let waiting = matches!(task.state, TaskState::AwaitingConfirm);
+            s.apply(&task);
+            if matches!(self.mode, Mode::Confirm(_)) && !waiting && s.waiting == 0 {
+                // Answered somewhere else.
+                s.closing = true;
+            }
+        }
+        // The browser has handed over the link the dialog was waiting for.
+        if let Some(r) = &self.relink
+            && r.id == task.id
+            && r.waiting
+            && !model::can_resume(&task.state)
+        {
+            self.relink = None;
+            self.toast(self.lang.link_replaced(), Tone::Green);
+        }
+        self.upsert(task);
+    }
+
+    fn on_settings(&mut self, settings: Settings) {
+        self.lang = Lang::pick(&settings.language, crate::win::system_lang_zh());
+        self.settings = settings;
+        let writing = self.view == View::Settings
+            && (self.form.due.is_some()
+                || self.form.proxy_bad()
+                || self.form.result(&self.settings) == self.settings);
+        if !writing {
+            self.form = SettingsForm::new(&self.settings);
+        }
+    }
+
+    fn probing(&self, seq: u64) -> bool {
+        self.new_panel
+            .as_ref()
+            .is_some_and(|p| p.probe_seq == Some(seq))
+    }
+
+    fn on_probe(&mut self, seq: u64, result: Result<ProbeInfo, String>) {
+        self.pending.remove(&seq);
+        let Some(p) = self.new_panel.as_mut().filter(|p| p.probe_seq == Some(seq)) else {
+            return;
+        };
+        p.probe_seq = None;
+        match result {
+            Ok(info) => {
+                if !p.name_edited {
+                    p.file_name = info.file_name.clone();
+                }
+                p.variant = info.variants.first().map(|v| v.id.clone());
+                p.probe = Some(info);
+            }
+            Err(e) => p.probe_error = Some(e),
+        }
+    }
+
+    fn on_reply(&mut self, seq: u64, result: Result<Reply, ReplyError>, ctx: &egui::Context) {
+        let Some(intent) = self.pending.remove(&seq) else {
+            return;
+        };
+        match result {
+            Err(e) if self.probing(seq) => {
+                // A site that turns us away may only want a sign-in, so offer the fields.
+                let refused = e.kind == ErrorKind::LinkExpired;
+                let reason = if refused {
+                    self.lang.err_refused().to_string()
+                } else {
+                    e.ui_text(self.lang)
+                };
+                if let Some(p) = &mut self.new_panel {
+                    p.more |= refused;
+                }
+                self.on_probe(seq, Err(reason));
+            }
+            Ok(reply) => self.on_answer(reply, intent, ctx),
+            Err(e) => self.on_refusal(e, intent),
+        }
+    }
+
+    fn on_answer(&mut self, reply: Reply, intent: Intent, ctx: &egui::Context) {
+        match (intent, reply) {
+            (Intent::Small, _) => {
+                if let Some(s) = &mut self.small {
+                    s.waiting = s.waiting.saturating_sub(1);
+                    if s.waiting == 0 && s.error.is_none() {
+                        if std::mem::take(&mut s.follow) {
+                            let id = s.id;
+                            self.follow_progress(id, ctx);
+                        } else {
+                            s.closing = true;
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            (Intent::Relink, _) => {
+                self.relink = None;
+                self.toast(self.lang.link_replaced(), Tone::Green);
+            }
+            (Intent::AwaitLink, Reply::AwaitingLink { page: Some(page) }) => {
+                crate::win::open_page(&page);
+            }
+            (Intent::Bridge, Reply::Bridge { status }) => self.bridge = Some(status),
+            (_, Reply::Update { status }) => self.on_update(status),
+            (_, Reply::Task { task }) => {
+                let (id, added) = (task.id, intent == Intent::Add);
+                self.on_task(*task);
+                if added && (self.filter == Filter::All || self.visible.is_empty()) {
+                    self.selection.select_only(id);
+                    self.scroll_to = Some(id);
+                }
+            }
+            (_, Reply::Settings { settings }) => self.on_settings(settings),
+            _ => {}
+        }
+    }
+
+    fn on_refusal(&mut self, e: ReplyError, intent: Intent) {
+        let reason = e.ui_text(self.lang);
+        let what = match intent {
+            Intent::Load => {
+                if let Some(s) = &mut self.small {
+                    s.gone = e.kind == ErrorKind::NotFound;
+                    s.error = (!s.gone).then_some(reason);
+                }
+                return;
+            }
+            Intent::Small => {
+                if let Some(s) = &mut self.small {
+                    s.waiting = s.waiting.saturating_sub(1);
+                    s.error = Some(format!("{}：{reason}", self.lang.err_confirm()));
+                }
+                return;
+            }
+            Intent::Relink | Intent::AwaitLink if self.relink.is_some() => {
+                let r = self.relink.as_mut().unwrap();
+                (r.busy, r.waiting) = (false, false);
+                r.error = Some(reason);
+                return;
+            }
+            Intent::Remove(id) => {
+                self.hidden.remove(&id);
+                self.dirty_list = true;
+                if e.kind == ErrorKind::NotFound {
+                    return self.forget(id);
+                }
+                self.lang.err_remove()
+            }
+            Intent::Relink | Intent::AwaitLink => self.lang.err_relink(),
+            Intent::Add => self.lang.err_add(),
+            Intent::Settings => self.lang.err_save(),
+            Intent::Tune => self.lang.err_tune(),
+            Intent::Bridge | Intent::Update => return,
+            Intent::Other => "",
+        };
+        let text = if what.is_empty() {
+            reason
+        } else {
+            format!("{what}：{reason}")
+        };
+        self.toast(text, Tone::Red);
+    }
+
+    // ------------------------------------------------------------ actions
+
+    pub fn act(&mut self, ctx: &egui::Context, act: Act) {
+        match act {
+            Act::Open(id) => self.open(id),
+            Act::OpenFolder(id) => {
+                if let Some(t) = self.task(id) {
+                    let file = t.dir.join(&t.file_name);
+                    if file.exists() {
+                        crate::win::show_in_folder(&file);
+                    } else {
+                        crate::win::shell_open(&t.dir);
+                    }
+                }
+            }
+            Act::CopyLink(id) => {
+                if let Some(url) = self.task(id).map(|t| t.url.clone()) {
+                    ctx.copy_text(url);
+                    self.toast(self.lang.link_copied(), Tone::Gray);
+                }
+            }
+            Act::Relink(id) => {
+                self.relink = Some(RelinkDialog {
+                    id,
+                    link: String::new(),
+                    invalid: false,
+                    busy: false,
+                    waiting: false,
+                    error: None,
+                    focus: true,
+                });
+            }
+            Act::Again(ids) => {
+                for id in ids {
+                    self.request(Command::Again { id }, Intent::Add);
+                }
+            }
+            Act::Pause(ids) => self.pause_or_resume(&ids, Op::Pause),
+            Act::Resume(ids) => self.pause_or_resume(&ids, Op::Resume),
+            Act::Remove(ids) => self.remove(ids),
+            Act::RemoveFiles(ids) => self.confirm_delete = Some(ids),
+        }
+    }
+
+    fn pause_or_resume(&mut self, ids: &[TaskId], op: Op) {
+        for &id in ids {
+            let Some(state) = self.task(id).map(|t| t.state.clone()) else {
+                continue;
+            };
+            let (fits, command, after) = match op {
+                Op::Pause => (
+                    model::can_pause(&state),
+                    Command::Pause { id },
+                    TaskState::Paused,
+                ),
+                Op::Resume => (
+                    model::can_resume(&state),
+                    Command::Resume { id },
+                    TaskState::Queued,
+                ),
+            };
+            if fits {
+                self.request(command, Intent::Other);
+                if self.demo {
+                    self.demo_state(id, after);
+                }
+            }
+        }
+    }
+
+    fn demo_state(&mut self, id: TaskId, state: TaskState) {
+        if let Some(mut t) = self.task(id).cloned() {
+            (t.state, t.bytes_per_sec, t.eta_secs) = (state, 0, None);
+            self.upsert(t);
+        }
+    }
+
+    pub fn every(&self, fits: fn(&TaskState) -> bool) -> Vec<TaskId> {
+        self.shown()
+            .filter(|t| fits(&t.state))
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// Opens a finished file; a stopped task goes on.
+    pub fn open(&mut self, id: TaskId) {
+        let Some(t) = self.task(id) else {
+            return;
+        };
+        if t.state == TaskState::Done {
+            let file = t.dir.join(&t.file_name);
+            if !file.exists() || !crate::win::shell_open(&file) {
+                self.toast(self.lang.err_open(), Tone::Red);
+            }
+        } else if model::can_resume(&t.state) {
+            self.pause_or_resume(&[id], Op::Resume);
+        } else {
+            self.details_open = true;
+        }
+    }
+
+    /// Off the list now; really removed when the note with "undo" goes.
+    pub fn remove(&mut self, ids: Vec<TaskId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let resume: Vec<TaskId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.task(*id).is_some_and(|t| model::can_pause(&t.state)))
+            .collect();
+        self.pause_or_resume(&resume, Op::Pause);
+        self.hidden.extend(&ids);
+        self.dirty_list = true;
+        let text = self.lang.removed(ids.len());
+        self.note(text, Tone::Gray, Some(Removal { ids, resume }));
+    }
+
+    pub fn undo(&mut self, i: usize) {
+        if let Some(removal) = self.toasts.remove(i).undo {
+            for id in &removal.ids {
+                self.hidden.remove(id);
+            }
+            self.dirty_list = true;
+            self.pause_or_resume(&removal.resume, Op::Resume);
+        }
+    }
+
+    pub fn remove_now(&mut self, ids: &[TaskId], delete_file: bool) {
+        self.hidden.extend(ids);
+        self.dirty_list = true;
+        for &id in ids {
+            self.request(Command::Remove { id, delete_file }, Intent::Remove(id));
+        }
+        if self.demo {
+            ids.iter().for_each(|id| self.forget(*id));
+        }
+    }
+
+    pub fn open_new(&mut self, text: &str) {
+        let links = text.trim().to_string();
+        self.new_panel = Some(NewPanel {
+            probe_at: Some(self.now),
+            focus: true,
+            links,
+            connections: self.settings.connections,
+            ..Default::default()
+        });
+    }
+
+    /// Asks the server about the link once typing has paused.
+    fn tick_probe(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.new_panel else {
+            return;
+        };
+        if let Some(folder) = p.folder.poll() {
+            p.dir = Some(folder);
+        }
+        let Some(at) = p.probe_at else {
+            return;
+        };
+        if at > self.now {
+            return wake(ctx, at - self.now);
+        }
+        p.probe_at = None;
+        let request = match model::links_in(&p.links).as_deref() {
+            Some([one]) => p.request(one),
+            _ => return,
+        };
+        if request.url == p.probed {
+            return;
+        }
+        p.probed = request.url.clone();
+        (p.probe, p.probe_error, p.variant) = (None, None, None);
+        if !p.name_edited {
+            p.file_name.clear();
+        }
+        let seq = self.request(Command::Probe { request }, Intent::Other);
+        self.new_panel.as_mut().unwrap().probe_seq = Some(seq);
+        if self.demo {
+            self.on_probe(
+                seq,
+                Ok(crate::demo::demo_probe("lecture-08-networking.mp4")),
+            );
+        }
+    }
+
+    /// Adds what the dialog describes and closes it.
+    pub fn submit_new(&mut self, paused: bool) {
+        let Some(p) = &self.new_panel else {
+            return;
+        };
+        let Some(links) = model::links_in(&p.links) else {
+            return;
+        };
+        let one = links.len() == 1;
+        let name = p.file_name.trim();
+        let tasks: Vec<NewTask> = links
+            .iter()
+            .map(|link| {
+                let mut task = NewTask::new(p.request(link));
+                task.dir = p.dir.clone();
+                task.file_name = (one && !name.is_empty()).then(|| name.to_string());
+                task.variant = p.variant.clone().filter(|_| one);
+                task.connections =
+                    (p.connections != self.settings.connections).then_some(p.connections);
+                task.speed_limit = (p.speed_limit > 0).then_some(p.speed_limit);
+                task.paused = paused;
+                task
+            })
+            .collect();
+        self.new_panel = None;
+        let note = match (one, paused) {
+            (false, _) => self.lang.added_many(tasks.len()),
+            (true, true) => self.lang.added_later().into(),
+            (true, false) => self.lang.added().into(),
+        };
+        for task in tasks {
+            self.request(Command::Add { task }, Intent::Add);
+        }
+        if !matches!(self.filter, Filter::All | Filter::Active) {
+            self.show(Filter::All);
+        }
+        self.toast(note, Tone::Green);
+    }
+
+    pub fn submit_relink(&mut self) {
+        let Some(r) = self.relink.as_mut().filter(|r| !r.busy) else {
+            return;
+        };
+        let link = r.link.trim().to_string();
+        r.invalid = !model::looks_like_url(&link);
+        if r.invalid {
+            return;
+        }
+        (r.busy, r.error) = (!self.demo, None);
+        let id = r.id;
+        let request = RequestSpec::new(link);
+        self.request(Command::Relink { id, request }, Intent::Relink);
+    }
+
+    /// Starts or stops waiting for a link from the browser.
+    pub fn await_link(&mut self, on: bool) {
+        if let Some(r) = &mut self.relink {
+            (r.waiting, r.error) = (on, None);
+            let id = r.id;
+            self.request(Command::AwaitLink { id, on }, Intent::AwaitLink);
+        }
+    }
+
+    pub fn close_relink(&mut self) {
+        if self.relink.as_ref().is_some_and(|r| r.waiting) {
+            self.await_link(false);
+        }
+        self.relink = None;
+    }
+
+    fn tick_tuning(&mut self, ctx: &egui::Context) {
+        let Some(t) = &self.tuning else {
+            return;
+        };
+        if t.due > self.now {
+            return wake(ctx, t.due - self.now);
+        }
+        let t = self.tuning.take().unwrap();
+        if let Some(mut task) = self.task(t.id).cloned() {
+            (task.connections, task.speed_limit) = (t.connections, t.speed_limit);
+            self.upsert(task);
+        }
+        self.request(
+            Command::Tune {
+                id: t.id,
+                speed_limit: Some(t.speed_limit),
+                connections: Some(t.connections),
+            },
+            Intent::Tune,
+        );
+    }
+
+    // ------------------------------------------------------------ settings
+
+    pub fn open_settings(&mut self) {
+        if self.view != View::Settings {
+            self.view = View::Settings;
+            self.form = SettingsForm::new(&self.settings);
+            self.bridge_at = 0.0;
+        }
+    }
+
+    fn leave_settings(&mut self) {
+        if self.form.due.is_some() {
+            self.save_settings();
+        }
+    }
+
+    pub fn save_settings(&mut self) {
+        self.form.due = None;
+        let settings = self.form.result(&self.settings);
+        if settings == self.settings {
+            return;
+        }
+        self.settings = settings.clone();
+        self.lang = Lang::pick(&settings.language, crate::win::system_lang_zh());
+        self.request(Command::SetSettings { settings }, Intent::Settings);
+        // The port opens or closes a moment after the change.
+        self.bridge_at = self.now + 0.5;
+    }
+
+    fn tick_settings(&mut self, ctx: &egui::Context) {
+        if self.view != View::Settings {
+            return;
+        }
+        if let Some(folder) = self.form.folder.poll() {
+            self.form.draft.download_dir = folder;
+            self.form.due = Some(self.now);
+        }
+        if let Some(due) = self.form.due {
+            if due <= self.now {
+                self.save_settings();
+            } else {
+                wake(ctx, due - self.now);
+            }
+        }
+        if self.connected && !self.demo && ctx.input(|i| i.focused) {
+            if self.bridge_at <= self.now {
+                self.bridge_at = self.now + 5.0;
+                self.request(Command::BridgeStatus, Intent::Bridge);
+            }
+            wake(ctx, self.bridge_at - self.now);
+        }
+    }
+
+    pub fn default_dir(&self) -> PathBuf {
+        if self.settings.download_dir.as_os_str().is_empty() {
+            crate::win::default_download_dir()
+        } else {
+            self.settings.download_dir.clone()
+        }
+    }
+
+    pub fn start_daemon(&mut self) {
+        if let Some(b) = &self.backend {
+            b.send(WorkerMsg::StartDaemon);
+            self.offline_reason = None;
+        }
+    }
+
+    /// A fresh worker, so that a stuck attempt starts over at once.
+    pub fn reconnect(&mut self, ctx: &egui::Context) {
+        let backend = crate::backend::start();
+        backend.attach_ctx(ctx.clone());
+        self.backend = Some(backend);
+        self.offline_reason = None;
+        self.connected = false;
+        self.load_small();
+    }
+
+    // ------------------------------------------------------------ keyboard
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        let dialog =
+            self.new_panel.is_some() || self.relink.is_some() || self.confirm_delete.is_some();
+        if dialog || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let pages = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
+        for (key, filter) in pages.into_iter().zip(Filter::STATES) {
+            if hit(Modifiers::COMMAND, key) {
+                self.show(filter);
+            }
+        }
+        if hit(Modifiers::COMMAND, Key::Num5) {
+            self.open_settings();
+        }
+        if hit(Modifiers::COMMAND, Key::N) {
+            self.open_new("");
+            return;
+        }
+        if hit(Modifiers::COMMAND, Key::F) {
+            self.show(self.filter);
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_ID)));
+        }
+        let focused = ctx.memory(|m| m.focused());
+        if focused == Some(egui::Id::new(SEARCH_ID)) && hit(Modifiers::NONE, Key::Escape) {
+            self.search.clear();
+            self.dirty_list = true;
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(SEARCH_ID)));
+            return;
+        }
+        if focused.is_some() {
+            return;
+        }
+        if self.view == View::Settings {
+            if hit(Modifiers::NONE, Key::Escape) {
+                self.show(self.filter);
+            }
+            return;
+        }
+        let pasted = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Paste(text) => Some(text.clone()),
+                _ => None,
+            })
+        });
+        if let Some(text) = pasted.filter(|t| !t.trim().is_empty()) {
+            self.open_new(&text);
+            return;
+        }
+        let chosen: Vec<TaskId> = self.selection.ids().collect();
+        if hit(Modifiers::NONE, Key::Space) {
+            let states: Vec<(TaskId, TaskState)> = chosen
+                .iter()
+                .filter_map(|id| Some((*id, self.task(*id)?.state.clone())))
+                .collect();
+            let states: Vec<_> = states.iter().map(|(id, s)| (*id, s)).collect();
+            for (id, op) in model::space_ops(&states) {
+                self.pause_or_resume(&[id], op);
+            }
+        }
+        if hit(Modifiers::SHIFT, Key::Delete) && !chosen.is_empty() {
+            self.confirm_delete = Some(chosen);
+        } else if hit(Modifiers::NONE, Key::Delete) {
+            self.remove(chosen);
+        }
+        if hit(Modifiers::NONE, Key::Enter)
+            && let Some(id) = self.selection.primary()
+        {
+            self.open(id);
+        }
+        if hit(Modifiers::COMMAND, Key::A) {
+            self.selection.select_all(&self.visible);
+        }
+        for (key, step) in [(Key::ArrowDown, 1isize), (Key::ArrowUp, -1)] {
+            if hit(Modifiers::NONE, key) && !self.visible.is_empty() {
+                let at = self
+                    .selection
+                    .primary()
+                    .and_then(|id| self.visible.iter().position(|x| *x == id));
+                let last = self.visible.len() as isize - 1;
+                let to = at.map_or(0, |i| (i as isize + step).clamp(0, last));
+                let id = self.visible[to as usize];
+                self.selection.select_only(id);
+                self.scroll_to = Some(id);
+            }
+        }
+        if hit(Modifiers::NONE, Key::Escape) {
+            if !self.selection.is_empty() {
+                self.selection.clear();
+            } else if !self.search.is_empty() {
+                self.search.clear();
+                self.dirty_list = true;
+            } else {
+                self.show(Filter::All);
+            }
+        }
+    }
+}
+
+/// One repaint when something is due, instead of looking all the time.
+pub fn wake(ctx: &egui::Context, secs: f64) {
+    if secs.is_finite() {
+        ctx.request_repaint_after(Duration::from_secs_f64(secs.max(0.01)));
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if crate::theme::is_glass() {
+            [0.0; 4]
+        } else {
+            crate::theme::bg().to_normalized_gamma_f32()
+        }
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let (Some(p), Some(s)) = (self.play.as_mut(), self.shots.as_mut()) {
+            p.feed(ctx, raw, s);
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.now = ctx.input(|i| i.time);
+        self.drain_incoming(ctx);
+        if self.dirty_list {
+            self.refresh_visible();
+        }
+        if self.mode == Mode::Main {
+            self.handle_keys(ctx);
+            self.tick_probe(ctx);
+            self.tick_settings(ctx);
+            self.tick_update(ctx);
+            self.tick_tuning(ctx);
+            if self.dirty_list {
+                self.refresh_visible();
+            }
+        }
+        self.expire_toasts(ctx);
+        if let Some(play) = &self.play
+            && !play.finished()
+        {
+            ctx.request_repaint_after(play.due_in().max(Duration::from_millis(10)));
+        }
+        if let (Some(play), Some(shots)) = (self.play.as_mut(), self.shots.as_ref()) {
+            play.after_frame(shots);
+        }
+        if self.tour.is_some() {
+            self.tour_step(ctx);
+        }
+        self.settle_small(ctx);
+        if self.small.as_ref().is_some_and(|s| s.closing) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let dark = ui.visuals().dark_mode;
+        crate::theme::set_dark(dark);
+        if self.title_dark != Some(dark) {
+            self.title_dark = Some(dark);
+            if !self.demo {
+                crate::win::set_dark_titlebar(dark);
+            }
+        }
+        match self.mode {
+            Mode::Main => self.main_ui(ui),
+            Mode::Confirm(_) => self.confirm_ui(ui),
+            Mode::Progress(_) => self.progress_ui(ui),
+            Mode::Done(_) => self.done_ui(ui),
+        }
+    }
+
+    /// What was only waiting for an undo or for typing to pause is done now.
+    fn on_exit(&mut self) {
+        if self.demo || !self.connected {
+            return;
+        }
+        if self.view == View::Settings {
+            self.leave_settings();
+        }
+        while !self.toasts.is_empty() {
+            self.drop_toast(0);
+        }
+        let last = |i: &Intent| matches!(i, Intent::Remove(_) | Intent::Settings);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while self.pending.values().any(last) {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let Some(Ok(event)) = self.backend.as_ref().map(|b| b.rx.recv_timeout(left)) else {
+                return;
+            };
+            if let Incoming::Reply { seq, .. } = event {
+                self.pending.remove(&seq);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sign_in_and_page_of_the_dialog_reach_the_request() {
+        let panel = NewPanel {
+            user: "me ".into(),
+            password: "x y".into(),
+            referer: "https://a.test/page".into(),
+            ..Default::default()
+        };
+        let request = panel.request("https://a.test/f");
+        assert_eq!(request.url, "https://me:x%20y@a.test/f");
+        assert_eq!(request.page_url(), Some("https://a.test/page"));
+        let plain = NewPanel::default().request("https://a.test/f");
+        assert_eq!(plain, RequestSpec::new("https://a.test/f"));
+    }
+
+    #[test]
+    fn an_unfinished_proxy_keeps_the_old_one() {
+        let old = Settings {
+            proxy: ProxySetting::System,
+            ..Default::default()
+        };
+        let mut form = SettingsForm::new(&old);
+        form.draft.proxy = ProxySetting::Manual { url: String::new() };
+        form.proxy.address = "127.0.0.1".into();
+        assert!(form.proxy_bad());
+        assert_eq!(form.result(&old).proxy, ProxySetting::System);
+        form.proxy.address = "127.0.0.1:8080".into();
+        form.skip = ".EXE， msi;;zip".into();
+        let new = form.result(&old);
+        let url = "http://127.0.0.1:8080".to_string();
+        assert_eq!(new.proxy, ProxySetting::Manual { url });
+        assert_eq!(new.capture_skip_ext, ["exe", "msi", "zip"]);
+    }
+}

@@ -1,0 +1,471 @@
+//! Joining downloaded pieces into the final file: raw concatenation for plain TS
+//! and single-map fMP4, ffmpeg when the map changes mid-playlist or there is a
+//! separate audio rendition. Also the optional MP4 remux.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+use sluice_core::{Error, ErrorKind, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::fetch::cancelled_error;
+
+/// Windows: do not show a console window for child processes.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// One piece of a stream as stored on disk.
+#[derive(Debug, Clone)]
+pub struct PieceFile {
+    pub file: PathBuf,
+    pub map: Option<usize>,
+    pub duration: f64,
+    pub discontinuity: bool,
+}
+
+/// All local pieces of one stream, in order.
+#[derive(Debug, Clone)]
+pub struct StreamFiles {
+    pub pieces: Vec<PieceFile>,
+    /// Map files (one per distinct `EXT-X-MAP`), already downloaded.
+    pub maps: Vec<PathBuf>,
+    pub is_fmp4: bool,
+}
+
+impl StreamFiles {
+    fn changes_map(&self) -> bool {
+        let mut first: Option<Option<usize>> = None;
+        for piece in &self.pieces {
+            match first {
+                None => first = Some(piece.map),
+                Some(prev) if prev != piece.map => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+/// True when ffmpeg produced a non-empty output file.
+async fn output_ready(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// The joined result inside the part directory.
+#[derive(Debug, Clone)]
+pub struct Produced {
+    pub file: PathBuf,
+    pub ext: &'static str,
+}
+
+/// Joins the video stream (and optional separate audio stream). With
+/// `remux_mp4` and ffmpeg the result is an MP4 with `-c copy -movflags
+/// +faststart`; a failed remux of a plain .ts keeps the .ts.
+pub async fn join(
+    part_dir: &Path,
+    video: StreamFiles,
+    audio: Option<StreamFiles>,
+    ffmpeg: Option<&Path>,
+    remux_mp4: bool,
+    cancel: &CancellationToken,
+) -> Result<Produced> {
+    let needs_ffmpeg = audio.is_some()
+        || video.changes_map()
+        || audio.as_ref().is_some_and(StreamFiles::changes_map);
+    if needs_ffmpeg {
+        let Some(ffmpeg) = ffmpeg else {
+            let reason = if audio.is_some() {
+                "有独立音轨"
+            } else {
+                "初始化段在播放中途发生变化"
+            };
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "无法合并：{reason}，需要 ffmpeg 才能合并（直接拼接会丢失声音或损坏文件）。请安装 ffmpeg 并放到 PATH 后重试。"
+                ),
+            ));
+        };
+        return join_with_ffmpeg(part_dir, &video, audio.as_ref(), ffmpeg, remux_mp4, cancel).await;
+    }
+
+    let joined = part_dir.join("joined.part");
+    if video.is_fmp4 {
+        let Some(init) = video.maps.first() else {
+            return Err(Error::new(ErrorKind::Internal, "无法合并：缺少初始化段"));
+        };
+        let mut files = Vec::with_capacity(1 + video.pieces.len());
+        files.push(init.clone());
+        files.extend(video.pieces.iter().map(|p| p.file.clone()));
+        concat_files(&files, &joined, cancel).await?;
+        if remux_mp4 && let Some(ffmpeg) = ffmpeg {
+            let out = part_dir.join("remux.out");
+            let args = remux_args(&joined, &out, "mp4");
+            match run_ffmpeg(ffmpeg, &args, part_dir, cancel).await {
+                Ok(()) if output_ready(&out).await => {
+                    let _ = tokio::fs::remove_file(&joined).await;
+                    return Ok(Produced {
+                        file: out,
+                        ext: "mp4",
+                    });
+                }
+                Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+                _ => {
+                    // Keep the plain concatenation: it is already a valid MP4.
+                    let _ = tokio::fs::remove_file(&out).await;
+                }
+            }
+        }
+        return Ok(Produced {
+            file: joined,
+            ext: "mp4",
+        });
+    }
+
+    // Plain MPEG-TS: concatenating the pieces in order is the standard join.
+    let files: Vec<PathBuf> = video.pieces.iter().map(|p| p.file.clone()).collect();
+    concat_files(&files, &joined, cancel).await?;
+    if remux_mp4 && let Some(ffmpeg) = ffmpeg {
+        let out = part_dir.join("remux.out");
+        let args = remux_args(&joined, &out, "mp4");
+        match run_ffmpeg(ffmpeg, &args, part_dir, cancel).await {
+            Ok(()) if output_ready(&out).await => {
+                let _ = tokio::fs::remove_file(&joined).await;
+                return Ok(Produced {
+                    file: out,
+                    ext: "mp4",
+                });
+            }
+            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            _ => {
+                // Remux failed: keep the .ts and finish normally.
+                let _ = tokio::fs::remove_file(&out).await;
+            }
+        }
+    }
+    Ok(Produced {
+        file: joined,
+        ext: "ts",
+    })
+}
+
+async fn concat_files(files: &[PathBuf], out: &Path, cancel: &CancellationToken) -> Result<()> {
+    let tmp = out.with_extension("tmp");
+    let result = concat_inner(files, &tmp, cancel).await;
+    match result {
+        Ok(()) => {
+            tokio::fs::rename(&tmp, out)
+                .await
+                .map_err(|e| Error::new(ErrorKind::Io, format!("无法保存合并结果：{e}")))?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            Err(e)
+        }
+    }
+}
+
+async fn concat_inner(files: &[PathBuf], tmp: &Path, cancel: &CancellationToken) -> Result<()> {
+    let mut dst = tokio::fs::File::create(tmp)
+        .await
+        .map_err(|e| Error::new(ErrorKind::Io, format!("无法创建合并文件：{e}")))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    for path in files {
+        let mut src = tokio::fs::File::open(path).await.map_err(|e| {
+            Error::new(
+                ErrorKind::Io,
+                format!("无法读取片段（{}）：{e}", path.display()),
+            )
+        })?;
+        loop {
+            let read = tokio::select! {
+                _ = cancel.cancelled() => return Err(cancelled_error()),
+                r = src.read(&mut buf) => r,
+            }
+            .map_err(|e| Error::new(ErrorKind::Io, format!("无法读取片段：{e}")))?;
+            if read == 0 {
+                break;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(cancelled_error()),
+                r = dst.write_all(&buf[..read]) => r,
+            }
+            .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并文件：{e}")))?;
+        }
+    }
+    dst.flush()
+        .await
+        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并文件：{e}")))?;
+    dst.sync_all()
+        .await
+        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并文件：{e}")))?;
+    Ok(())
+}
+
+fn remux_args(input: &Path, output: &Path, format: &str) -> Vec<String> {
+    vec![
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-protocol_whitelist".into(),
+        "file,pipe".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-c".into(),
+        "copy".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        "-f".into(),
+        format.into(),
+        output.to_string_lossy().into_owned(),
+    ]
+}
+
+async fn join_with_ffmpeg(
+    part_dir: &Path,
+    video: &StreamFiles,
+    audio: Option<&StreamFiles>,
+    ffmpeg: &Path,
+    remux_mp4: bool,
+    cancel: &CancellationToken,
+) -> Result<Produced> {
+    let video_list = write_local_playlist(part_dir, "local_video.m3u8", video).await?;
+    let mut args: Vec<String> = vec![
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    args.push("-protocol_whitelist".into());
+    args.push("file,pipe".into());
+    args.push("-i".into());
+    args.push(video_list.to_string_lossy().into_owned());
+    if let Some(audio) = audio {
+        let audio_list = write_local_playlist(part_dir, "local_audio.m3u8", audio).await?;
+        args.push("-protocol_whitelist".into());
+        args.push("file,pipe".into());
+        args.push("-i".into());
+        args.push(audio_list.to_string_lossy().into_owned());
+        args.push("-map".into());
+        args.push("0:v:0".into());
+        args.push("-map".into());
+        args.push("1:a:0".into());
+    }
+    args.push("-c".into());
+    args.push("copy".into());
+    let container = if remux_mp4 || video.is_fmp4 {
+        "mp4"
+    } else {
+        "mpegts"
+    };
+    if container == "mp4" && remux_mp4 {
+        args.push("-movflags".into());
+        args.push("+faststart".into());
+    }
+    let out = part_dir.join("ffmpeg.out");
+    args.push("-f".into());
+    args.push(container.into());
+    args.push(out.to_string_lossy().into_owned());
+    match run_ffmpeg(ffmpeg, &args, part_dir, cancel).await {
+        Ok(()) => Ok(Produced {
+            file: out,
+            ext: if container == "mp4" { "mp4" } else { "ts" },
+        }),
+        Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+        Err(e) => Err(Error::new(
+            ErrorKind::Internal,
+            format!("无法合并：ffmpeg 处理失败（{}）", e.message),
+        )),
+    }
+}
+
+/// Writes a local m3u8 that ffmpeg can read from disk; only our own file
+/// names appear in it, no remote URL ever reaches ffmpeg. ffmpeg's HLS
+/// demuxer only accepts known segment extensions, so the stored `.seg` files
+/// are referenced through `.ts`/`.m4s` names created by hard links.
+async fn write_local_playlist(
+    part_dir: &Path,
+    name: &str,
+    stream: &StreamFiles,
+) -> Result<PathBuf> {
+    let ext = if stream.is_fmp4 { "m4s" } else { "ts" };
+    let mut text = String::new();
+    let max_dur = stream
+        .pieces
+        .iter()
+        .map(|p| p.duration)
+        .fold(0.0f64, f64::max)
+        .ceil()
+        .max(1.0);
+    text.push_str("#EXTM3U\n");
+    text.push_str(&format!(
+        "#EXT-X-VERSION:{}\n",
+        if stream.is_fmp4 { 7 } else { 3 }
+    ));
+    text.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", max_dur as u64));
+    text.push_str("#EXT-X-MEDIA-SEQUENCE:0\n");
+    let mut current_map: Option<usize> = None;
+    let stem = name.trim_end_matches(".m3u8");
+    for (index, piece) in stream.pieces.iter().enumerate() {
+        if piece.map != current_map {
+            if let Some(map_index) = piece.map {
+                let map_file = stream
+                    .maps
+                    .get(map_index)
+                    .ok_or_else(|| Error::new(ErrorKind::Internal, "无法合并：缺少初始化段"))?;
+                let link = link_local(part_dir, map_file, &format!("{stem}_map_{map_index}.{ext}"))
+                    .await?;
+                let file_name = link.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                    Error::new(ErrorKind::Internal, "无法合并：初始化段文件名无效")
+                })?;
+                text.push_str(&format!("#EXT-X-MAP:URI=\"{file_name}\"\n"));
+            }
+            current_map = piece.map;
+        }
+        if piece.discontinuity {
+            text.push_str("#EXT-X-DISCONTINUITY\n");
+        }
+        let duration = if piece.duration > 0.0 {
+            piece.duration
+        } else {
+            1.0
+        };
+        let link = link_local(part_dir, &piece.file, &format!("{stem}_{index:06}.{ext}")).await?;
+        let file_name = link
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "无法合并：片段文件名无效"))?;
+        text.push_str(&format!("#EXTINF:{duration:.6},\n{file_name}\n"));
+    }
+    text.push_str("#EXT-X-ENDLIST\n");
+    let path = part_dir.join(name);
+    tokio::fs::write(&path, text)
+        .await
+        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并列表：{e}")))?;
+    Ok(path)
+}
+
+/// Creates (or replaces) a hard link with a known extension next to `src`.
+async fn link_local(part_dir: &Path, src: &Path, link_name: &str) -> Result<PathBuf> {
+    let link = part_dir.join(link_name);
+    let _ = tokio::fs::remove_file(&link).await;
+    match tokio::fs::hard_link(src, &link).await {
+        Ok(()) => Ok(link),
+        Err(_) => {
+            tokio::fs::copy(src, &link)
+                .await
+                .map_err(|e| Error::new(ErrorKind::Io, format!("无法准备合并文件：{e}")))?;
+            Ok(link)
+        }
+    }
+}
+
+/// Terminates `child` and anything it spawned. `taskkill` is the only way to
+/// reach grandchildren on Windows (an ffmpeg launched by a `.cmd` wrapper);
+/// CreateProcess is used directly through std, no shell involved.
+fn kill_process_tree(child: &tokio::process::Child) {
+    #[cfg(windows)]
+    {
+        if let Some(pid) = child.id() {
+            let mut command = std::process::Command::new("taskkill");
+            command
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            // SAFETY: passing a constant flag; CreateProcess ignores nothing
+            // else here. No window is shown for the helper process.
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+            let _ = command.status();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+    }
+}
+
+/// Runs ffmpeg with an argument array (never through a shell), no console
+/// window, and kills it when the task is cancelled.
+async fn run_ffmpeg(
+    ffmpeg: &Path,
+    args: &[String],
+    part_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(args)
+        .current_dir(part_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command
+        .spawn()
+        .map_err(|e| Error::new(ErrorKind::Internal, format!("无法启动 ffmpeg：{e}")))?;
+    let mut stderr = child.stderr.take();
+    let reader = tokio::spawn(async move {
+        let mut collected = Vec::new();
+        if let Some(pipe) = stderr.as_mut() {
+            let mut buf = [0u8; 1024];
+            loop {
+                match pipe.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if collected.len() < 2048 {
+                            collected.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+            }
+        }
+        collected
+    });
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            // On Windows a `.cmd` wrapper runs under cmd.exe, so killing the
+            // direct child would leave the actual ffmpeg running. `taskkill /T`
+            // terminates the whole tree. If that fails, fall back to killing
+            // the direct child.
+            kill_process_tree(&child);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            // Do not wait for the stderr reader: a wrapper script's children
+            // may still hold the pipe open, and cancellation must return fast.
+            reader.abort();
+            return Err(cancelled_error());
+        }
+        status = child.wait() => status,
+    };
+    let stderr_bytes = reader.await.unwrap_or_default();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => {
+            let detail = String::from_utf8_lossy(&stderr_bytes);
+            let detail = detail.trim().lines().last().unwrap_or("").to_string();
+            Err(Error::new(
+                ErrorKind::Internal,
+                if detail.is_empty() {
+                    format!("退出码 {status}")
+                } else {
+                    detail
+                },
+            ))
+        }
+        Err(e) => Err(Error::new(ErrorKind::Internal, e.to_string())),
+    }
+}

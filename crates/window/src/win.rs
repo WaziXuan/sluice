@@ -1,0 +1,485 @@
+//! Small Windows wrappers: single instance, foreground, mica, fonts, shell.
+//! All `unsafe` calls live here, one wrapper per API.
+
+use std::path::{Path, PathBuf};
+
+/// UTF-16 with a terminating zero, for the Win32 wide APIs.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// User's Downloads folder (or the profile folder when that does not exist).
+pub fn default_download_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    if let Some(home) = home {
+        let downloads = home.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        return home;
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Windows' display language is Chinese.
+#[cfg(windows)]
+pub fn system_lang_zh() -> bool {
+    // SAFETY: no parameters, no pointers.
+    let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+    crate::i18n::langid_is_chinese(id)
+}
+
+#[cfg(not(windows))]
+pub fn system_lang_zh() -> bool {
+    false
+}
+
+/// Named mutex that lives as long as the returned handle is kept (or the process ends).
+#[cfg(windows)]
+pub struct InstanceLock {
+    handle: isize,
+}
+
+#[cfg(windows)]
+impl InstanceLock {
+    /// `None` when another window already holds the name.
+    pub fn acquire(name: &str) -> Option<InstanceLock> {
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let w = wide(&format!("Local\\{name}"));
+        // SAFETY: valid NUL-terminated UTF-16 name, null attributes, no borrow escapes.
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 1, w.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+                return None;
+            }
+            Some(InstanceLock { handle: h as isize })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        // SAFETY: the handle came from CreateMutexW and is closed once.
+        unsafe {
+            CloseHandle(self.handle as HANDLE);
+        }
+    }
+}
+
+/// Bring the Sluice window (class "Window Class", the winit class) to the front.
+#[cfg(windows)]
+pub fn show_existing_window(title: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+    let class = wide("Window Class");
+    let title = wide(title);
+    // SAFETY: both strings outlive the call and are NUL-terminated.
+    unsafe {
+        let h = FindWindowW(class.as_ptr(), title.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        let cmd = if IsIconic(h) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        ShowWindow(h, cmd);
+        SetForegroundWindow(h);
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_existing_window(_title: &str) -> bool {
+    false
+}
+
+/// The window handle stored for DWM calls, 0 when unknown.
+static HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn set_hwnd(raw: isize) {
+    HWND.store(raw, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Windows 11 22H2 and newer, with transparency effects turned on.
+#[cfg(windows)]
+pub fn mica_available() -> bool {
+    let build = reg_string(
+        windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "CurrentBuildNumber",
+    )
+    .and_then(|s| s.trim().parse::<u32>().ok())
+    .unwrap_or(0);
+    let transparency = reg_dword(
+        windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "EnableTransparency",
+    )
+    .unwrap_or(1);
+    build >= 22621 && transparency != 0
+}
+
+#[cfg(not(windows))]
+pub fn mica_available() -> bool {
+    false
+}
+
+/// Reads a REG_SZ value; `None` when missing or unreadable.
+#[cfg(windows)]
+fn reg_string(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value: &str,
+) -> Option<String> {
+    use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
+    let sub = wide(subkey);
+    let val = wide(value);
+    let mut buf = [0u16; 128];
+    let mut len = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: buffers are valid for their stated sizes; RegGetValueW writes at most `len` bytes.
+    let rc = unsafe {
+        windows_sys::Win32::System::Registry::RegGetValueW(
+            hkey,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let chars = (len as usize / 2).min(buf.len());
+    // The returned length includes the terminating zero.
+    Some(String::from_utf16_lossy(&buf[..chars.saturating_sub(1)]))
+}
+
+/// Reads a REG_DWORD value; `None` when missing or unreadable.
+#[cfg(windows)]
+fn reg_dword(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value: &str,
+) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::RRF_RT_REG_DWORD;
+    let sub = wide(subkey);
+    let val = wide(value);
+    let mut data: u32 = 0;
+    let mut len = 4u32;
+    // SAFETY: `data` is a valid 4-byte buffer, `len` states its size.
+    let rc = unsafe {
+        windows_sys::Win32::System::Registry::RegGetValueW(
+            hkey,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(data)
+}
+
+/// Mica behind the whole window, title bar included.
+#[cfg(windows)]
+pub fn set_mica() {
+    use windows_sys::Win32::Foundation::HWND as HWND_T;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea,
+        DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, InvalidateRect};
+    use windows_sys::Win32::UI::Controls::MARGINS;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HBRBACKGROUND, SetClassLongPtrW};
+    let raw = HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = raw as HWND_T;
+    // SAFETY: hwnd was created by this process's window; structs outlive the calls.
+    unsafe {
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // Windows paints a fresh window white; black is treated as see-through.
+        let brush = GetStockObject(BLACK_BRUSH);
+        SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+        let kind = DWMSBT_MAINWINDOW;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&kind as *const i32).cast(),
+            4,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_mica() {}
+
+/// The title bar follows the app's light or dark theme.
+#[cfg(windows)]
+pub fn set_dark_titlebar(dark: bool) {
+    use windows_sys::Win32::Foundation::HWND as HWND_T;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let raw = HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let on: i32 = i32::from(dark);
+    // SAFETY: valid hwnd of this process; `on` is a 4-byte BOOL.
+    unsafe {
+        DwmSetWindowAttribute(
+            raw as HWND_T,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&on as *const i32).cast(),
+            4,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_dark_titlebar(_dark: bool) {}
+
+#[cfg(windows)]
+pub fn system_fonts_dir() -> PathBuf {
+    std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts")
+}
+
+/// A read-only view of a system font file for the life of the process.
+/// The CJK fonts are tens of megabytes; mapping avoids reading them whole.
+#[cfg(windows)]
+pub fn map_file(path: &Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: the handle is open for reading; the view lives until the process exits,
+    // and the mapping object is closed right after the view is created.
+    unsafe {
+        let mapping = CreateFileMappingW(
+            file.as_raw_handle() as HANDLE,
+            std::ptr::null(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        if mapping.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(mapping);
+        let ptr = view.Value as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+/// Open a downloaded file with its default program. Windows keeps whatever security
+/// prompts and Mark of the Web checks it applies to the file.
+#[cfg(windows)]
+pub fn shell_open(path: &Path) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let op = wide("open");
+    let file = wide(&path.to_string_lossy());
+    // SAFETY: all strings are NUL-terminated and live across the call; hwnd is unused.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (rc as isize) > 32
+}
+
+#[cfg(not(windows))]
+pub fn shell_open(_path: &Path) -> bool {
+    false
+}
+
+/// Open Explorer with the file selected. Falls back to opening the folder itself.
+#[cfg(windows)]
+pub fn show_in_folder(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let arg = format!("/select,\"{}\"", path.display());
+    let mut cmd = std::process::Command::new("explorer.exe");
+    cmd.raw_arg(arg);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if cmd.spawn().is_err() {
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(path.parent().unwrap_or(path).display().to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_in_folder(_path: &Path) {}
+
+/// Start the background process next to this executable, without a console window.
+pub fn daemon_beside_exe() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("sluice.exe").is_file()))
+        .unwrap_or(false)
+}
+
+pub fn spawn_daemon() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| format!("无法启动后台：{e}"))?;
+    let daemon = exe
+        .parent()
+        .map(|d| d.join("sluice.exe"))
+        .ok_or_else(|| "无法启动后台：找不到 sluice.exe".to_string())?;
+    if !daemon.is_file() {
+        return Err("无法启动后台：找不到 sluice.exe".to_string());
+    }
+    let mut cmd = std::process::Command::new(&daemon);
+    // Without this the service would open a second window.
+    cmd.arg("--background").creation_flags(0x0800_0000);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动后台：{e}"))
+}
+
+/// Windows' "Animation effects" setting.
+#[cfg(windows)]
+pub fn animations_on() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut on: i32 = 1;
+    // SAFETY: this query writes one BOOL into `on`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut on as *mut i32).cast(),
+            0,
+        )
+    };
+    ok == 0 || on != 0
+}
+
+#[cfg(not(windows))]
+pub fn animations_on() -> bool {
+    true
+}
+
+/// Opens a web page in the default browser; anything that isn't a web address is refused.
+pub fn open_page(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")) && shell_open(Path::new(url))
+}
+
+/// Year, month, day, hour and minute in local time.
+#[cfg(windows)]
+pub fn local_time(unix: u64) -> [u16; 5] {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = unix
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000);
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: plain structs, valid for the two calls.
+    unsafe {
+        let (mut utc, mut local) = (
+            std::mem::zeroed::<SYSTEMTIME>(),
+            std::mem::zeroed::<SYSTEMTIME>(),
+        );
+        if FileTimeToSystemTime(&file, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return [1970, 1, 1, 0, 0];
+        }
+        [
+            local.wYear,
+            local.wMonth,
+            local.wDay,
+            local.wHour,
+            local.wMinute,
+        ]
+    }
+}
+
+#[cfg(not(windows))]
+pub fn local_time(_unix: u64) -> [u16; 5] {
+    [1970, 1, 1, 0, 0]
+}
+
+pub fn now() -> [u16; 5] {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    local_time(unix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_ends_with_zero() {
+        let w = wide("ab");
+        assert_eq!(w, vec![b'a' as u16, b'b' as u16, 0]);
+    }
+
+    #[test]
+    fn default_download_dir_is_absolute() {
+        let d = default_download_dir();
+        assert!(d.is_absolute(), "{}", d.display());
+    }
+
+    #[test]
+    fn only_web_pages_are_opened() {
+        for bad in ["calc.exe", "file:///C:/x", "ms-settings:", "javascript:1"] {
+            assert!(!open_page(bad));
+        }
+    }
+
+    #[test]
+    fn local_time_is_within_a_day_of_utc() {
+        let [y, m, d, ..] = local_time(1_766_232_000);
+        assert_eq!((y, m), (2025, 12));
+        assert!((19..=21).contains(&d));
+    }
+}

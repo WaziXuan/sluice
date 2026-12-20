@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sluice</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="bar">
+    <span class="title" id="title">Sluice</span>
+    <span class="count" id="count" hidden></span>
+  </header>
+  <p class="notice" id="notice" hidden></p>
+  <main id="list" class="list" aria-live="polite"></main>
+  <p class="empty" id="empty" hidden></p>
+  <footer class="foot" id="foot" hidden>
+    <button type="button" class="link" id="toggleButton"></button>
+  </footer>
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

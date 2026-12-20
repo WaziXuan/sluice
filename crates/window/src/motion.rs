@@ -1,0 +1,301 @@
+//! How things move, after WinUI: a pushed item sinks and springs back, the selection bar
+//! travels to the chosen page, buttons fade. Everything stops asking for frames once it
+//! has arrived, and nothing moves when Windows' animation effects are off.
+
+use eframe::egui::{self, Color32, Id, Response, Stroke, Ui, emath::TSTransform, vec2};
+
+use crate::theme::I_CHEVRON_DOWN;
+
+/// Windows' "Animation effects" setting.
+pub fn on() -> bool {
+    crate::win::animations_on()
+}
+
+/// Seconds for a movement, or none at all.
+pub fn secs(normal: f32) -> f32 {
+    if on() { normal } else { 0.0 }
+}
+
+/// A CSS-style cubic-bezier(x1, y1, x2, y2).
+fn bezier(p: [f32; 4], x: f32) -> f32 {
+    let at = |a: f32, b: f32, t: f32| {
+        3.0 * (1.0 - t) * (1.0 - t) * t * a + 3.0 * (1.0 - t) * t * t * b + t * t * t
+    };
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..16 {
+        let t = (lo + hi) / 2.0;
+        if at(p[0], p[2], t) < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    at(p[1], p[3], (lo + hi) / 2.0)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sink {
+    x: f32,
+    v: f32,
+    until: f64,
+    last: f64,
+    down: bool,
+    moving: bool,
+}
+
+impl Sink {
+    /// Moves on by `dt` seconds. Quick and firm going down; loose coming up, so it goes
+    /// a little past its place before it rests.
+    fn step(&mut self, held: bool, mut dt: f32) {
+        let (to, stiffness, damping) = if held {
+            (1.0, 1600.0, 75.0)
+        } else {
+            (0.0, 700.0, 26.0)
+        };
+        while dt > 0.0 {
+            let h = dt.min(0.002);
+            self.v += ((to - self.x) * stiffness - self.v * damping) * h;
+            self.x += self.v * h;
+            dt -= h;
+        }
+        self.moving = (self.x - to).abs() >= 0.004 || self.v.abs() >= 0.05;
+        if !self.moving {
+            (self.x, self.v) = (to, 0.0);
+        }
+    }
+}
+
+/// How far something is pushed down, 0 to 1. A quick click is held long enough to be seen.
+fn sink(ctx: &egui::Context, resp: &Response) -> f32 {
+    let (id, now) = (resp.id.with("sink"), ctx.input(|i| i.time));
+    let mut s = ctx.data(|d| d.get_temp::<Sink>(id)).unwrap_or_default();
+    let down = resp.is_pointer_button_down_on();
+    if (!down && s.x == 0.0 && s.v == 0.0 && now >= s.until) || !on() {
+        return 0.0;
+    }
+    if down && !s.down {
+        s.until = now + 0.09;
+    }
+    s.down = down;
+    let held = down || now < s.until;
+    if !s.moving {
+        // At rest no time passes.
+        s.last = now;
+    }
+    let dt = ((now - s.last) as f32).clamp(0.0, 0.05);
+    s.step(held, dt);
+    s.last = now;
+    if s.moving || (held && !down) {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, s));
+    s.x
+}
+
+/// How something answers being pushed: only what is an item of its own moves as a whole.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Feel {
+    /// Sidebar items: the whole item sinks.
+    Tile,
+    /// Buttons with a label stay where they are and fade a little.
+    Button,
+    /// Coloured buttons have no other fill for the pointer, so they fade under it too.
+    Accent,
+    /// The symbol gives way, its button stays.
+    Icon,
+    /// What opens a menu or a list: its arrow dips.
+    Chevron,
+}
+
+/// Draws something that can be pushed: `paint` paints it and gives its response.
+/// Also says how far it is down.
+pub fn feel(ui: &mut Ui, kind: Feel, paint: impl FnOnce(&mut Ui) -> Response) -> (Response, f32) {
+    let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
+    let next = || ctx.graphics_mut(|g| g.entry(layer).next_idx());
+    let from = next();
+    // The outline and the brighter fill are for the keyboard's focus; under the mouse a
+    // button gets quieter instead.
+    let focus = ui.visuals().widgets.active;
+    let mouse = ui.input(|i| i.pointer.any_down());
+    if mouse {
+        let w = &mut ui.visuals_mut().widgets;
+        (w.active.bg_stroke, w.active.weak_bg_fill) = (Stroke::NONE, w.inactive.weak_bg_fill);
+    }
+    let r = paint(ui);
+    if mouse {
+        ui.visuals_mut().widgets.active = focus;
+    }
+    let to = next();
+    let down = if matches!(kind, Feel::Button | Feel::Accent) {
+        0.0
+    } else {
+        sink(&ctx, &r)
+    };
+    let around =
+        |c: egui::Pos2, s: f32, y: f32| TSTransform::new(c.to_vec2() * (1.0 - s) + vec2(0.0, y), s);
+    if kind == Feel::Tile {
+        if down != 0.0 {
+            let how = around(r.rect.center(), 1.0 - 0.045 * down, down);
+            ctx.graphics_mut(|g| g.entry(layer).transform_range(from, to, how));
+        }
+        return (r, down);
+    }
+    let fade = |name: &str, on: bool| ctx.animate_bool_with_time(r.id.with(name), on, secs(0.083));
+    let mut dim = 0.24 * fade("dim", r.is_pointer_button_down_on());
+    if kind == Feel::Accent {
+        dim += 0.1 * fade("over", r.hovered());
+    }
+    if dim <= 0.0 && down == 0.0 {
+        return (r, down);
+    }
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in from.0..to.0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                if down != 0.0
+                    && let egui::Shape::Text(x) = &s.shape
+                {
+                    let arrow = x.galley.text().starts_with(I_CHEVRON_DOWN);
+                    match kind {
+                        Feel::Icon => {
+                            s.shape
+                                .transform(around(r.rect.center(), 1.0 - 0.16 * down, 0.0));
+                        }
+                        Feel::Chevron if arrow => {
+                            s.shape
+                                .transform(TSTransform::from_translation(vec2(0.0, 2.5 * down)));
+                        }
+                        _ => {}
+                    }
+                }
+                if dim > 0.0 {
+                    egui::epaint::shape_transform::adjust_colors(&mut s.shape, move |c| {
+                        // Stands for "the text's own colour", which is faded by itself.
+                        if *c != Color32::PLACEHOLDER {
+                            *c = c.gamma_multiply(1.0 - dim);
+                        }
+                    });
+                }
+            });
+        }
+    });
+    (r, down)
+}
+
+/// Two edges of something that moves to a new place.
+#[derive(Clone, Copy)]
+struct Glide {
+    from: [f32; 2],
+    to: [f32; 2],
+    start: f64,
+    secs: f32,
+    seen: u64,
+}
+
+impl Glide {
+    /// Where the edges are after `k` (0 to 1) of the way. With `stretch` the edge in front
+    /// takes a third of the time, then the one behind catches up (WinUI's own curves).
+    fn at(&self, k: f32, stretch: bool) -> [f32; 2] {
+        let (front, back) = if stretch {
+            (
+                bezier([0.9, 0.1, 1.0, 0.2], (k * 3.0).min(1.0)),
+                bezier([0.1, 0.9, 0.2, 1.0], ((k * 3.0 - 1.0) / 2.0).max(0.0)),
+            )
+        } else {
+            let ease = 1.0 - (1.0 - k).powi(3);
+            (ease, ease)
+        };
+        let edges = if self.to[0] > self.from[0] {
+            [back, front]
+        } else {
+            [front, back]
+        };
+        [0, 1].map(|i| egui::lerp(self.from[i]..=self.to[i], edges[i]))
+    }
+}
+
+/// Where the two edges are now, on their way to `to`.
+pub fn glide(ctx: &egui::Context, id: Id, to: [f32; 2], time: f32, stretch: bool) -> [f32; 2] {
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    let part = |g: &Glide| {
+        if g.secs > 0.0 {
+            (((now - g.start) as f32) / g.secs).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+    let mut g = match ctx.data(|d| d.get_temp::<Glide>(id)) {
+        // Not on screen a moment ago: it is simply there.
+        Some(g) if pass.saturating_sub(g.seen) <= 4 => g,
+        _ => Glide {
+            from: to,
+            to,
+            start: now,
+            secs: 0.0,
+            seen: pass,
+        },
+    };
+    if g.to != to {
+        g = Glide {
+            from: g.at(part(&g), stretch),
+            to,
+            start: now,
+            secs: secs(time),
+            seen: pass,
+        };
+    }
+    g.seen = pass;
+    let k = part(&g);
+    ctx.data_mut(|d| d.insert_temp(id, g));
+    if k < 1.0 {
+        ctx.request_repaint();
+    }
+    g.at(k, stretch)
+}
+
+/// How far something is open, 0 to 1, slowing down towards the end.
+pub fn opening(ctx: &egui::Context, id: Id, open: bool) -> f32 {
+    let t = ctx.animate_bool_with_time(id, open, secs(0.167));
+    1.0 - (1.0 - t).powi(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pushed_item_comes_back_and_rests() {
+        let mut s = Sink::default();
+        for _ in 0..40 {
+            s.step(true, 0.01);
+        }
+        assert_eq!(s.x, 1.0);
+        let mut lowest = 1.0f32;
+        for _ in 0..100 {
+            s.step(false, 0.01);
+            lowest = lowest.min(s.x);
+        }
+        assert!(lowest < 0.0, "springs past its place");
+        assert_eq!((s.x, s.moving), (0.0, false));
+    }
+
+    #[test]
+    fn the_bar_starts_and_ends_exactly_in_place() {
+        let g = Glide {
+            from: [10.0, 26.0],
+            to: [110.0, 126.0],
+            start: 0.0,
+            secs: 0.5,
+            seen: 0,
+        };
+        for stretch in [true, false] {
+            for (k, want) in [(0.0, g.from), (1.0, g.to)] {
+                let got = g.at(k, stretch);
+                assert!((got[0] - want[0]).abs() < 0.1 && (got[1] - want[1]).abs() < 0.1);
+            }
+        }
+        // On its way it is longer than at rest.
+        let [a, b] = g.at(0.35, true);
+        assert!(b - a > 40.0);
+    }
+}

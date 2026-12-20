@@ -1,0 +1,43 @@
+[package]
+name = "sluice-daemon"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sluice-core.workspace = true
+sluice-http.workspace = true
+sluice-hls.workspace = true
+sluice-store.workspace = true
+sluice-manager.workspace = true
+sluice-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[[bin]]
+name = "sluice"
+path = "src/main.rs"
+
+# Test helper: stands in for sluice-window.exe so tests can verify how the
+# daemon launches it without putting a window on the user's desktop.
+[[bin]]
+name = "fake-window"
+path = "src/fake_window.rs"
+
+# Test helper: stands in for the programs of a newer release.
+[[bin]]
+name = "fake-update"
+path = "src/fake_update.rs"
+
+[dev-dependencies]
+tempfile.workspace = true
+sluice-testserver.workspace = true
+bytes.workspace = true

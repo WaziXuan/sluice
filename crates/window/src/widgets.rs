@@ -1,0 +1,595 @@
+//! The controls of the window, shaped and moving like LogonLoom's, in Sluice's colours.
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin, Rect,
+    Response, RichText, Sense, Stroke, StrokeKind, Ui, text::LayoutJob, vec2,
+};
+
+use crate::motion::{self, Feel, feel, glide};
+use crate::theme::*;
+
+pub fn txt(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s).size(size).color(color)
+}
+
+pub fn sbt(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    txt(s, size, color).family(semibold())
+}
+
+pub fn ico(code: char, size: f32, color: Color32) -> RichText {
+    txt(code, size, color).family(icons())
+}
+
+pub fn plain(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+/// Symbol and text in one button.
+fn ico_txt(code: char, text: &str, family: FontFamily, color: Color32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let format = |family, size| egui::TextFormat {
+        font_id: FontId::new(size, family),
+        color,
+        valign: Align::Center,
+        ..Default::default()
+    };
+    job.append(&code.to_string(), 0.0, format(icons(), 16.0));
+    job.append(text, 6.0, format(family, 13.0));
+    job
+}
+
+/// One line of text, cut to the width with an ellipsis.
+pub fn cut(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    col: Color32,
+    w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, col);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(w.max(10.0));
+    p.layout_job(job)
+}
+
+/// One cut line in the layout; the whole text under the pointer when it didn't fit.
+pub fn one_line(ui: &mut Ui, text: &str, size: f32, color: Color32) -> Response {
+    let galley = cut(ui.painter(), text, plain(size), color, ui.available_width());
+    let elided = galley.elided;
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, color);
+    if elided {
+        resp.on_hover_text(text)
+    } else {
+        resp
+    }
+}
+
+pub fn wrap_label(ui: &mut Ui, text: &str, size: f32, color: Color32) {
+    ui.add(egui::Label::new(txt(text, size, color)).wrap());
+}
+
+// ---------------------------------------------------------------- frames
+
+pub fn card() -> Frame {
+    Frame::new()
+        .fill(surface())
+        .stroke(Stroke::new(1.0, border()))
+        .corner_radius(8)
+}
+
+pub fn page_header(ui: &mut Ui, title: &str, note: &str, right: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        ui.label(sbt(title, 20.0, text()));
+        if !note.is_empty() {
+            ui.label(txt(note, 13.0, text3()));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+    });
+    ui.add_space(14.0);
+}
+
+/// Symbol, title and description on the left, the control on the right. Without a symbol
+/// the row belongs to the one above it.
+pub fn setting_row(
+    ui: &mut Ui,
+    icon: char,
+    title: &str,
+    note: &str,
+    tone: Tone,
+    right: impl FnOnce(&mut Ui),
+) {
+    Frame::new()
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                let p = ui.painter();
+                if icon == '\0' {
+                    let line = Stroke::new(2.0, border());
+                    p.vline(r.center().x, r.y_range().expand(4.0), line);
+                } else {
+                    p.rect_filled(r, 7, raised());
+                    let font = FontId::new(18.0, icons());
+                    p.text(r.center(), Align2::CENTER_CENTER, icon, font, text2());
+                }
+                let id = ui.id().with(("setting", title));
+                // The control's width on the last frame leaves the rest to the text.
+                let taken: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(120.0);
+                let w = (ui.available_width() - taken - 20.0).max(140.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if note.is_empty() {
+                        // Alone, the title sits level with its symbol.
+                        ui.add_space(8.0);
+                    }
+                    ui.label(sbt(title, 13.0, text()));
+                    if !note.is_empty() {
+                        let color = if tone == Tone::Gray {
+                            text3()
+                        } else {
+                            tone.solid()
+                        };
+                        wrap_label(ui, note, 12.0, color);
+                    }
+                });
+                let used = ui
+                    .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        right(ui);
+                        ui.min_rect().width()
+                    })
+                    .inner;
+                if (used - taken).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(id, used));
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+}
+
+/// The thin line between two rows of a card.
+pub fn divider(ui: &mut Ui) {
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(
+        r.x_range().shrink(16.0),
+        r.top(),
+        Stroke::new(1.0, border()),
+    );
+}
+
+/// Centered dialog over a dimmed window.
+pub fn dialog(
+    id: &str,
+    ctx: &egui::Context,
+    width: f32,
+    add: impl FnOnce(&mut Ui),
+) -> egui::ModalResponse<()> {
+    let frame = Frame::new()
+        .fill(popup())
+        .stroke(Stroke::new(1.0, border()))
+        .corner_radius(8)
+        .inner_margin(Margin::same(24))
+        .shadow(modal_shadow());
+    let width = width.min(ctx.content_rect().width() - 80.0);
+    egui::Modal::new(Id::new(id))
+        .frame(frame)
+        .backdrop_color(Color32::from_black_alpha(if is_dark() { 150 } else { 70 }))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            add(ui);
+        })
+}
+
+/// Label in a fixed column, controls to its right.
+pub fn form_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(78.0, CONTROL_H),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(78.0);
+                ui.label(txt(label, 13.0, text2()));
+            },
+        );
+        add(ui);
+    });
+}
+
+// ---------------------------------------------------------------- buttons
+
+/// Height of buttons and fields.
+pub const CONTROL_H: f32 = 32.0;
+
+fn hand(r: Response) -> Response {
+    r.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn press(ui: &mut Ui, b: egui::Button) -> Response {
+    hand(feel(ui, Feel::Button, |ui| ui.add(b)).0)
+}
+
+pub fn button(ui: &mut Ui, label: &str) -> Response {
+    press(ui, egui::Button::new(label).min_size(vec2(0.0, CONTROL_H)))
+}
+
+pub fn ico_button(ui: &mut Ui, code: char, label: &str) -> Response {
+    let job = ico_txt(code, label, FontFamily::Proportional, text());
+    press(ui, egui::Button::new(job).min_size(vec2(0.0, CONTROL_H)))
+}
+
+fn filled(ui: &mut Ui, job: LayoutJob, fill: Color32, line: Stroke) -> Response {
+    let b = egui::Button::new(job)
+        .fill(fill)
+        .stroke(line)
+        .min_size(vec2(0.0, CONTROL_H));
+    hand(feel(ui, Feel::Accent, |ui| ui.add(b)).0)
+}
+
+fn bold(label: &str, color: Color32) -> LayoutJob {
+    LayoutJob::simple_singleline(label.to_owned(), FontId::new(13.0, semibold()), color)
+}
+
+/// The main action of a page or dialog.
+pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
+    filled(ui, bold(label, on_accent()), accent_fill(), Stroke::NONE)
+}
+
+pub fn primary_ico_button(ui: &mut Ui, code: char, label: &str) -> Response {
+    let job = ico_txt(code, label, semibold(), on_accent());
+    filled(ui, job, accent_fill(), Stroke::NONE)
+}
+
+pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
+    let tone = Tone::Red;
+    let line = Stroke::new(1.0, tone.solid().gamma_multiply(0.45));
+    filled(ui, bold(label, tone.fg()), tone.bg(), line)
+}
+
+pub fn icon_button(ui: &mut Ui, code: char, tip: &str) -> Response {
+    let b = egui::Button::new(ico(code, 17.0, text2()))
+        .frame_when_inactive(false)
+        .min_size(vec2(28.0, 28.0));
+    let r = hand(feel(ui, Feel::Icon, |ui| ui.add(b)).0);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    if tip.is_empty() {
+        r
+    } else {
+        r.on_hover_text(tip)
+    }
+}
+
+/// Symbol button with a menu behind it.
+pub fn more_menu(ui: &mut Ui, tip: &str, add: impl FnOnce(&mut Ui)) -> Response {
+    let b = egui::Button::new(ico(I_MORE, 17.0, text2()))
+        .frame_when_inactive(false)
+        .min_size(vec2(28.0, 28.0));
+    menu(ui, Feel::Icon, b, tip, add)
+}
+
+/// Button that says what is chosen and opens a menu.
+pub fn choice_menu(ui: &mut Ui, label: &str, tip: &str, add: impl FnOnce(&mut Ui)) -> Response {
+    // The arrow is a text of its own, so that it can dip by itself.
+    let b = egui::Button::new((txt(label, 13.0, text()), ico(I_CHEVRON_DOWN, 14.0, text3())))
+        .gap(6.0)
+        .min_size(vec2(0.0, CONTROL_H));
+    menu(ui, Feel::Chevron, b, tip, add)
+}
+
+fn menu(
+    ui: &mut Ui,
+    kind: Feel,
+    b: egui::Button,
+    tip: &str,
+    add: impl FnOnce(&mut Ui),
+) -> Response {
+    let (r, _) = feel(ui, kind, |ui| {
+        egui::containers::menu::MenuButton::from_button(b)
+            .ui(ui, |ui| {
+                menu_space(ui);
+                add(ui);
+            })
+            .0
+    });
+    let r = hand(r);
+    if tip.is_empty() || egui::Popup::is_any_open(ui.ctx()) {
+        r
+    } else {
+        r.on_hover_text(tip)
+    }
+}
+
+/// Menus are as wide as their longest line, and at least this wide.
+pub fn menu_space(ui: &mut Ui) {
+    ui.set_max_width(176.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+}
+
+/// A line of a menu; `code` 0 leaves the symbol's place empty.
+pub fn menu_item(ui: &mut Ui, code: char, label: &str) -> Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), plain(13.0), text());
+    let w = ui.available_width().max(g.size().x + 52.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(rect, 5, hover());
+    }
+    if code != '\0' {
+        p.text(
+            rect.left_center() + vec2(18.0, 0.0),
+            Align2::CENTER_CENTER,
+            code,
+            FontId::new(16.0, icons()),
+            text2(),
+        );
+    }
+    p.galley(
+        egui::pos2(rect.left() + 36.0, rect.center().y - g.size().y / 2.0),
+        g,
+        text(),
+    );
+    hand(resp)
+}
+
+pub fn menu_line(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::hover());
+    ui.painter().hline(
+        rect.x_range().shrink(8.0),
+        rect.center().y,
+        Stroke::new(1.0, border()),
+    );
+}
+
+// ---------------------------------------------------------------- inputs
+
+/// Outlined text field.
+pub fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.bg_stroke = Stroke::new(1.0, border_strong());
+        w.hovered.bg_stroke = Stroke::new(1.0, text3());
+        ui.add(edit.margin(Margin::symmetric(10, 7)))
+    })
+    .inner
+}
+
+pub fn line_edit<'t>(value: &'t mut String, id: &str, hint: &str) -> egui::TextEdit<'t> {
+    egui::TextEdit::singleline(value)
+        .id(Id::new(id))
+        .hint_text(txt(hint, 13.0, text3()))
+        .desired_width(f32::INFINITY)
+}
+
+/// A number that can be typed or dragged, outlined like the other fields.
+pub fn number(ui: &mut Ui, drag: egui::DragValue<'_>) -> Response {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets.inactive;
+        (w.bg_stroke, w.weak_bg_fill) = (Stroke::new(1.0, border_strong()), field_bg());
+        ui.spacing_mut().interact_size = vec2(76.0, CONTROL_H);
+        ui.add(drag)
+    })
+    .inner
+}
+
+/// A speed limit in KB/s, kept in bytes; 0 = none.
+pub fn limit_number(ui: &mut Ui, bytes: &mut u64, none: &'static str) -> Response {
+    let mut kb = *bytes / 1024;
+    let r = number(
+        ui,
+        egui::DragValue::new(&mut kb)
+            .range(0..=4_000_000)
+            .speed(16)
+            .custom_formatter(move |n, _| {
+                if n < 1.0 {
+                    none.to_string()
+                } else {
+                    format!("{n:.0} KB/s")
+                }
+            })
+            .custom_parser(|s| {
+                let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let unit = s[digits.len()..].trim().to_ascii_lowercase();
+                let n = digits.parse::<f64>().ok().or(Some(0.0))?;
+                Some(if unit.starts_with('m') { n * 1024.0 } else { n })
+            }),
+    );
+    if r.changed() {
+        *bytes = kb * 1024;
+    }
+    r
+}
+
+pub fn switch(ui: &mut Ui, on: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
+    let k = if motion::on() {
+        ui.ctx().animate_bool_responsive(resp.id, on)
+    } else {
+        f32::from(on)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 10, if on { accent_fill() } else { raised() });
+    if !on {
+        p.rect_stroke(rect, 10, Stroke::new(1.0, outline()), StrokeKind::Inside);
+    }
+    // WinUI's knob: 12 at rest, 14 under the pointer, stretched to 17 × 14 while pushed.
+    let (w, h) = if resp.is_pointer_button_down_on() {
+        (17.0, 14.0)
+    } else if resp.hovered() {
+        (14.0, 14.0)
+    } else {
+        (12.0, 12.0)
+    };
+    let secs = motion::secs(0.083);
+    let w = ui.ctx().animate_value_with_time(resp.id.with("w"), w, secs);
+    let h = ui.ctx().animate_value_with_time(resp.id.with("h"), h, secs);
+    let inset = 10.0 + (w - h) / 2.0;
+    let x = egui::lerp(rect.left() + inset..=rect.right() - inset, k);
+    let knob = if on { on_accent() } else { text3() };
+    p.rect_filled(
+        Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(w, h)),
+        h / 2.0,
+        knob,
+    );
+    if resp.has_focus() {
+        p.rect_stroke(
+            rect.expand(2.0),
+            12,
+            Stroke::new(1.5, accent()),
+            StrokeKind::Inside,
+        );
+    }
+    hand(resp)
+}
+
+/// A check box and its label, all of it clickable.
+pub fn check(ui: &mut Ui, label: &str, on: bool) -> Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), plain(13.0), text2());
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 24.0, 28.0), Sense::click());
+    let p = ui.painter();
+    let b = Rect::from_center_size(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        vec2(16.0, 16.0),
+    );
+    if on {
+        p.rect_filled(b, 4, accent_fill());
+        p.text(
+            b.center(),
+            Align2::CENTER_CENTER,
+            I_CHECK,
+            FontId::new(14.0, icons()),
+            on_accent(),
+        );
+    } else {
+        let line = if resp.hovered() { text2() } else { outline() };
+        p.rect_filled(b, 4, field_bg());
+        p.rect_stroke(b, 4, Stroke::new(1.0, line), StrokeKind::Inside);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(
+            b.expand(2.0),
+            5,
+            Stroke::new(1.5, accent()),
+            StrokeKind::Inside,
+        );
+    }
+    p.galley(
+        egui::pos2(rect.left() + 24.0, rect.center().y - g.size().y / 2.0),
+        g,
+        text2(),
+    );
+    hand(resp)
+}
+
+/// One of a few choices. Returns the newly picked one.
+pub fn segmented(ui: &mut Ui, items: &[&str], sel: usize) -> Option<usize> {
+    let gs: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let (family, color) = if i == sel {
+                (semibold(), text())
+            } else {
+                (FontFamily::Proportional, text2())
+            };
+            let font = FontId::new(12.0, family);
+            let g = ui.painter().layout_no_wrap((*s).to_owned(), font, color);
+            let w = g.size().x + 26.0;
+            (g, w)
+        })
+        .collect();
+    let total = gs.iter().map(|g| g.1).sum::<f32>() + 4.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(total, 30.0), Sense::hover());
+    ui.painter().rect_filled(rect, 7, raised());
+    let base = ui.id().with(("segmented", items[0], items.len()));
+    // The thumb slides to the new choice, under the labels.
+    if let Some(s) = gs.get(sel) {
+        let l = 2.0 + gs[..sel].iter().map(|g| g.1).sum::<f32>();
+        let [a, b] = glide(ui.ctx(), base.with("thumb"), [l, l + s.1], 0.2, false);
+        let r = Rect::from_min_max(
+            egui::pos2(rect.left() + a, rect.top() + 2.0),
+            egui::pos2(rect.left() + b, rect.top() + 28.0),
+        );
+        if !is_dark() {
+            ui.painter().add(shadow(1, 3, 30, 0).as_shape(r, 6));
+        }
+        ui.painter().rect_filled(r, 6, c(0xFFFFFF, 0x434D49));
+    }
+    let (mut x, mut hit) = (rect.left() + 2.0, None);
+    for (i, (g, w)) in gs.into_iter().enumerate() {
+        let r = Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), vec2(w, 26.0));
+        x += w;
+        let resp = hand(ui.interact(r, base.with(i), Sense::click()));
+        let p = ui.painter();
+        if i != sel && resp.hovered() {
+            p.rect_filled(r, 6, btn_hover());
+        }
+        if resp.has_focus() {
+            p.rect_stroke(r, 6, Stroke::new(2.0, accent()), StrokeKind::Inside);
+        }
+        p.galley(r.center() - g.size() / 2.0, g, text());
+        if resp.clicked() && i != sel {
+            hit = Some(i);
+        }
+    }
+    hit
+}
+
+// ---------------------------------------------------------------- marks
+
+/// A short state on a tinted plate: its symbol and its words.
+pub fn pill(ui: &mut Ui, icon: char, label: &str, tone: Tone) {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), plain(12.0), tone.fg());
+    let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 32.0, 22.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, 5, tone.bg());
+    let at = r.left_center() + vec2(14.0, 0.0);
+    let font = FontId::new(14.0, icons());
+    p.text(at, Align2::CENTER_CENTER, icon, font, tone.fg());
+    let at = egui::pos2(r.left() + 24.0, r.center().y - g.size().y / 2.0);
+    p.galley(at, g, tone.fg());
+}
+
+/// Something is going on. Ten frames a second are enough for that.
+pub fn busy_mark(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+    let n = (ui.input(|i| i.time) * 10.0) as i32 % 8;
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::TAU / 8.0;
+        let age = (n - k).rem_euclid(8) as f32 / 8.0;
+        ui.painter().circle_filled(
+            r.center() + vec2(a.sin(), -a.cos()) * 5.0,
+            1.2,
+            text2().gamma_multiply(1.0 - age * 0.85),
+        );
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(100));
+}
+
+pub fn progress_bar(p: &egui::Painter, rect: Rect, fraction: f32, fill: Color32) {
+    let r = rect.height() / 2.0;
+    p.rect_filled(rect, r, track());
+    let w = rect.width() * fraction.clamp(0.0, 1.0);
+    if w > 0.5 {
+        let bar = Rect::from_min_size(rect.min, vec2(w.max(rect.height()), rect.height()));
+        p.rect_filled(bar, r, fill);
+    }
+}
+
+/// The symbol of a file's kind on a soft tile.
+pub fn file_tile(p: &egui::Painter, rect: Rect, category: sluice_core::Category) {
+    let (icon, color, back) = category_icon(category);
+    p.rect_filled(rect, rect.width() * 0.22, back);
+    let font = FontId::new((rect.width() * 0.6).round(), icons());
+    p.text(rect.center(), Align2::CENTER_CENTER, icon, font, color);
+}

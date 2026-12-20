@@ -1,0 +1,63 @@
+# Sluice
+
+English | [简体中文](README.zh-CN.md)
+
+A download manager for Windows, written in Rust. It downloads over several connections, picks up where it left off, and saves m3u8 video from web pages.
+
+![Main window](docs/images/main-en.png)
+
+- **Several connections.** HTTP, HTTPS and FTP, with up to 32 connections per download. Before resuming it checks that the file on the server is still the same. Unfinished files are only ever called `.part`, and existing files are never overwritten.
+- **m3u8 video.** Choose the quality; the parts are joined into one file, and turned into MP4 if ffmpeg is installed. Plain AES-128 works. DRM does not.
+- **Browser downloads.** Ask first, start right away, or leave them to the browser. Works with the Neat Download Manager extension for Chrome, and comes with an extension of its own.
+- **Expired links.** Replace the link, or click the download in the browser again; what is already there is kept.
+- **Proxy.** Off, the one set in Windows, or a manual one. When a proxy on this PC isn't running, Sluice can go direct or refuse to.
+- **Light.** The service and the window are separate programs, so a closed window uses no graphics memory.
+- **Updates.** Sluice looks for a new version at every start. It can install updates by itself or leave that to you. If a new version doesn't start, the one before it comes back.
+
+The interface is available in English and Simplified Chinese. Notifications and the tray menu are in Chinese only for now.
+
+## Install
+
+Requires 64-bit Windows 10 or 11.
+
+1. Download `Sluice-<version>-windows-x64.zip` from the [latest release](https://github.com/WaziXuan/sluice/releases/latest) and extract it.
+2. Open PowerShell in the extracted folder and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+It installs to `%LOCALAPPDATA%\Programs\Sluice` and needs no administrator rights. The script makes Sluice start when you sign in (add `-NoAutostart` if you don't want that) and puts a shortcut in the Start menu. To uninstall, find Sluice under Installed apps in Windows settings.
+
+The programs aren't code-signed, so Windows may warn about an unknown publisher if you open an exe directly.
+
+## Connect the browser
+
+- **With the Neat Download Manager extension:** it works as it is, with nothing to set up. Neat Download Manager itself can't run at the same time, because both use the same port.
+- **With Sluice's own extension:** open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the `extension` folder from the release. One of the two extensions is enough.
+
+## Command line
+
+```
+sluicectl add <link>      add a download
+sluicectl list            show downloads
+sluicectl --help          all commands
+sluicectl mcp             run as an MCP server (stdio)
+```
+
+## Build from source
+
+Requires the Rust MSVC toolchain, 1.94 or newer.
+
+```powershell
+cargo build --release
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
+
+The design and its rules are in [docs/DESIGN.md](docs/DESIGN.md) (in Chinese).
+
+## License
+
+[MIT](LICENSE). Third-party components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Neat Download Manager is a product of its author and is not connected to this project. Sluice contains none of its code or artwork.

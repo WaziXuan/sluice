@@ -1,0 +1,797 @@
+//! Pure task-list logic: filtering, ordering, selection, state wording and errors.
+//! Everything here is independent of egui so it can be tested directly.
+
+use std::collections::BTreeSet;
+
+use sluice_core::{Category, Error, ErrorKind, TaskId, TaskState, TaskView};
+
+use crate::i18n::Lang;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Filter {
+    All,
+    Active,
+    Done,
+    Failed,
+    Kind(Category),
+}
+
+impl Filter {
+    pub const STATES: [Self; 4] = [Self::All, Self::Active, Self::Done, Self::Failed];
+
+    pub fn matches(self, view: &TaskView) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Active => !view.state.is_finished(),
+            Filter::Done => matches!(view.state, TaskState::Done),
+            Filter::Failed => matches!(view.state, TaskState::Failed { .. }),
+            Filter::Kind(category) => category_of(view) == category,
+        }
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Filter::All => lang.all(),
+            Filter::Active => lang.active(),
+            Filter::Done => lang.done(),
+            Filter::Failed => lang.failed(),
+            Filter::Kind(category) => match category {
+                Category::Video => lang.video(),
+                Category::Audio => lang.audio(),
+                Category::Image => lang.image(),
+                Category::Document => lang.document(),
+                Category::Archive => lang.archive(),
+                Category::Program => lang.program(),
+                Category::Other => lang.other(),
+            },
+        }
+    }
+}
+
+pub fn category_of(view: &TaskView) -> Category {
+    Category::of(&view.file_name, view.kind)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Sort {
+    #[default]
+    Added,
+    Name,
+    Size,
+    Status,
+}
+
+impl Sort {
+    pub const ALL: [Self; 4] = [Self::Added, Self::Name, Self::Size, Self::Status];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Sort::Added => lang.sort_added(),
+            Sort::Name => lang.sort_name(),
+            Sort::Size => lang.sort_size(),
+            Sort::Status => lang.sort_status(),
+        }
+    }
+}
+
+/// Every word of the search occurs in the name or the address.
+fn found(view: &TaskView, words: &[String]) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let text = format!("{} {}", view.file_name, view.url).to_lowercase();
+    words.iter().all(|word| text.contains(word))
+}
+
+/// The tasks shown, in order; equal ones newest first.
+pub fn arrange(tasks: &[TaskView], filter: Filter, search: &str, sort: Sort) -> Vec<TaskId> {
+    let words: Vec<String> = search
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let mut out: Vec<&TaskView> = tasks
+        .iter()
+        .filter(|t| filter.matches(t) && found(t, &words))
+        .collect();
+    out.sort_by_key(|t| std::cmp::Reverse((t.created_unix, t.id)));
+    match sort {
+        Sort::Added => {}
+        Sort::Name => out.sort_by_cached_key(|t| t.file_name.to_lowercase()),
+        Sort::Size => out.sort_by_key(|t| std::cmp::Reverse(t.total.unwrap_or(t.done))),
+        Sort::Status => out.sort_by_key(|t| status_of(&t.state) as u8),
+    }
+    out.iter().map(|t| t.id).collect()
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+}
+
+/// Multi-selection of task ids with an anchor for Shift+click ranges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    ids: BTreeSet<TaskId>,
+    anchor: Option<TaskId>,
+}
+
+impl Selection {
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn contains(&self, id: TaskId) -> bool {
+        self.ids.contains(&id)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = TaskId> + '_ {
+        self.ids.iter().copied()
+    }
+
+    pub fn clear(&mut self) {
+        self.ids.clear();
+        self.anchor = None;
+    }
+
+    pub fn select_only(&mut self, id: TaskId) {
+        self.ids.clear();
+        self.ids.insert(id);
+        self.anchor = Some(id);
+    }
+
+    /// A click on a row: Shift = range from the anchor, Ctrl = toggle, otherwise only this one.
+    pub fn click(&mut self, id: TaskId, visible: &[TaskId], mods: Mods) {
+        if mods.shift
+            && let Some(anchor) = self.anchor
+            && let (Some(a), Some(b)) = (
+                visible.iter().position(|x| *x == anchor),
+                visible.iter().position(|x| *x == id),
+            )
+        {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            self.ids = visible[lo..=hi].iter().copied().collect();
+            return;
+        }
+        if mods.ctrl {
+            if !self.ids.remove(&id) {
+                self.ids.insert(id);
+            }
+            self.anchor = Some(id);
+            return;
+        }
+        self.select_only(id);
+    }
+
+    pub fn select_all(&mut self, visible: &[TaskId]) {
+        self.ids = visible.iter().copied().collect();
+        self.anchor = visible.first().copied();
+    }
+
+    /// Drop ids that no longer exist (or are hidden by the filter).
+    pub fn retain(&mut self, existing: &BTreeSet<TaskId>) {
+        self.ids.retain(|id| existing.contains(id));
+        if self.anchor.is_some_and(|a| !existing.contains(&a)) {
+            self.anchor = self.ids.iter().next().copied();
+        }
+    }
+
+    /// The task whose details are shown: the anchor when it is still selected.
+    pub fn primary(&self) -> Option<TaskId> {
+        self.anchor
+            .filter(|a| self.ids.contains(a))
+            .or_else(|| self.ids.iter().next().copied())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Awaiting,
+    Running,
+    Merging,
+    Probing,
+    Queued,
+    Paused,
+    Failed,
+    Done,
+}
+
+pub fn status_of(state: &TaskState) -> Status {
+    match state {
+        TaskState::AwaitingConfirm => Status::Awaiting,
+        TaskState::Queued => Status::Queued,
+        TaskState::Probing => Status::Probing,
+        TaskState::Running => Status::Running,
+        TaskState::Merging => Status::Merging,
+        TaskState::Paused => Status::Paused,
+        TaskState::Done => Status::Done,
+        TaskState::Failed { .. } => Status::Failed,
+    }
+}
+
+impl Status {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Status::Awaiting => lang.t("等待确认", "Waiting for you"),
+            Status::Queued => lang.t("排队中", "Queued"),
+            Status::Probing => lang.t("正在获取信息", "Getting details"),
+            Status::Running => lang.t("下载中", "Downloading"),
+            Status::Merging => lang.t("正在合并", "Finishing"),
+            Status::Paused => lang.t("已暂停", "Paused"),
+            Status::Done => lang.t("已完成", "Completed"),
+            Status::Failed => lang.t("失败", "Failed"),
+        }
+    }
+}
+
+pub fn can_pause(state: &TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Queued | TaskState::Probing | TaskState::Running | TaskState::Merging
+    )
+}
+
+pub fn can_resume(state: &TaskState) -> bool {
+    matches!(state, TaskState::Paused | TaskState::Failed { .. })
+}
+
+pub fn link_expired(state: &TaskState) -> bool {
+    matches!(state, TaskState::Failed { error } if error.kind == ErrorKind::LinkExpired)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    Pause,
+    Resume,
+}
+
+/// Space key: pause everything that can be paused if anything can; otherwise resume.
+pub fn space_ops(selected: &[(TaskId, &TaskState)]) -> Vec<(TaskId, Op)> {
+    let any_pause = selected.iter().any(|(_, s)| can_pause(s));
+    selected
+        .iter()
+        .filter_map(|(id, s)| {
+            if any_pause {
+                can_pause(s).then_some((*id, Op::Pause))
+            } else {
+                can_resume(s).then_some((*id, Op::Resume))
+            }
+        })
+        .collect()
+}
+
+/// User-facing error sentence, after the window's own wording rules (Chinese starts with 无法).
+pub fn error_text(lang: Lang, err: &Error) -> String {
+    let (zh, en) = match err.kind {
+        ErrorKind::Network | ErrorKind::Timeout if err.message.starts_with("无法连接代理") => {
+            (
+                "无法连接代理：请确认代理程序已启动",
+                "Couldn't reach the proxy. Check that it is running.",
+            )
+        }
+        ErrorKind::InvalidInput if err.message.contains("FTP 不能经过代理") => (
+            "无法下载：FTP 不能经过代理，而设置不允许直连",
+            "Couldn't download: FTP can't use a proxy, and settings don't allow going direct",
+        ),
+        ErrorKind::Network => ("无法连接：网络出错", "Couldn't connect: network error"),
+        ErrorKind::Timeout => ("无法连接：等待超时", "Couldn't connect: timed out"),
+        // Older daemons and non-HTTP sources share this kind. Only surface known
+        // status codes, never a raw backend message that might include a URL.
+        ErrorKind::LinkExpired => match err
+            .message
+            .strip_prefix("无法下载：HTTP ")
+            .and_then(|s| s.get(..3))
+        {
+            Some("401") => (
+                "无法下载：HTTP 401，需要登录或重新验证身份",
+                "Couldn't download (HTTP 401). Sign in again.",
+            ),
+            Some("403") => (
+                "无法下载：HTTP 403，服务器拒绝访问，请检查权限或换用其他镜像",
+                "Couldn't download (HTTP 403). Check access or try another mirror.",
+            ),
+            Some("410") => (
+                "无法下载：HTTP 410，资源已移除，请更换链接",
+                "Couldn't download (HTTP 410). The resource is gone. Paste a new link.",
+            ),
+            _ => (
+                "无法下载：请检查登录状态或更换链接",
+                "Couldn't download. Check your sign-in or paste a new link.",
+            ),
+        },
+        ErrorKind::HttpStatus => (
+            "无法下载：服务器返回了错误",
+            "Couldn't download: the server returned an error",
+        ),
+        ErrorKind::RemoteChanged => (
+            "无法继续：服务器上的文件已经变了",
+            "Couldn't continue: the file on the server changed",
+        ),
+        ErrorKind::DiskFull => ("无法保存：磁盘空间不足", "Couldn't save: the disk is full"),
+        ErrorKind::Io => ("无法读写文件", "Couldn't read or write the file"),
+        ErrorKind::Protected => (
+            "无法下载：不支持这种加密或受保护的内容",
+            "Couldn't download: this encryption or protection isn't supported",
+        ),
+        ErrorKind::InvalidInput => (
+            "无法下载：链接或设置无效",
+            "Couldn't download: the link or setting is invalid",
+        ),
+        ErrorKind::NotFound => ("无法找到任务", "Couldn't find the task"),
+        ErrorKind::Cancelled => ("已取消", "Cancelled"),
+        ErrorKind::Internal => ("无法完成：内部错误", "Couldn't finish: internal error"),
+    };
+    lang.t(zh, en).to_string()
+}
+
+/// Checked before anything is sent to the daemon.
+pub fn looks_like_url(input: &str) -> bool {
+    let s = input.trim();
+    let rest = ["https://", "http://", "ftp://"].iter().find_map(|scheme| {
+        s.get(..scheme.len())
+            .filter(|head| head.eq_ignore_ascii_case(scheme))
+            .map(|head| &s[head.len()..])
+    });
+    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/') && !r.contains(char::is_whitespace))
+}
+
+/// The links in a pasted text, each once; `None` when something else is in it too.
+pub fn links_in(text: &str) -> Option<Vec<String>> {
+    let mut links: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        if !looks_like_url(word) {
+            return None;
+        }
+        if !links.iter().any(|link| link == word) {
+            links.push(word.to_string());
+        }
+    }
+    (!links.is_empty()).then_some(links)
+}
+
+/// Puts a sign-in into an address as `user:password@`; special characters are escaped.
+pub fn with_sign_in(url: &str, user: &str, password: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://").filter(|_| !user.is_empty()) else {
+        return url.to_string();
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let start = rest[..host_end].rfind('@').map_or(0, |at| at + 1);
+    let password = if password.is_empty() {
+        String::new()
+    } else {
+        format!(":{}", escape(password))
+    };
+    format!("{scheme}://{}{password}@{}", escape(user), &rest[start..])
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(bytes[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A proxy as the settings page edits it: address, user name and password.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxyForm {
+    pub address: String,
+    pub user: String,
+    pub password: String,
+}
+
+impl ProxyForm {
+    pub fn parse(url: &str) -> Self {
+        let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+        let (sign_in, host) = rest.rsplit_once('@').unwrap_or(("", rest));
+        let (user, password) = sign_in.split_once(':').unwrap_or((sign_in, ""));
+        ProxyForm {
+            address: if scheme == "http" || host.is_empty() {
+                host.to_string()
+            } else {
+                format!("{scheme}://{host}")
+            },
+            user: unescape(user),
+            password: unescape(password),
+        }
+    }
+
+    /// The whole address, or `None` while it isn't one. Without a scheme it is an HTTP proxy.
+    pub fn url(&self) -> Option<String> {
+        let address = self.address.trim().trim_end_matches('/');
+        let (scheme, host) = match address.split_once("://") {
+            Some((scheme, host)) => (scheme.to_ascii_lowercase(), host),
+            None => ("http".to_string(), address),
+        };
+        let (name, port) = host.rsplit_once(':')?;
+        let fine = ["http", "https", "socks5", "socks5h"].contains(&scheme.as_str())
+            && !name.is_empty()
+            && !name.contains(|c: char| c.is_whitespace() || "/@?#".contains(c))
+            && port.parse::<u16>().is_ok_and(|p| p > 0);
+        fine.then(|| with_sign_in(&format!("{scheme}://{host}"), &self.user, &self.password))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sluice_core::TaskKind;
+    use std::path::PathBuf;
+
+    fn task(id: u64, created: u64, state: TaskState) -> TaskView {
+        TaskView {
+            id: TaskId(id),
+            kind: TaskKind::Http,
+            url: format!("https://example.test/file{id}"),
+            dir: PathBuf::from(r"C:\Downloads"),
+            file_name: format!("file{id}.bin"),
+            state,
+            total: Some(100),
+            done: 0,
+            pieces_done: None,
+            bytes_per_sec: 0,
+            eta_secs: None,
+            connections: 4,
+            speed_limit: 0,
+            resumable: true,
+            pieces: Vec::new(),
+            variants: Vec::new(),
+            created_unix: created,
+            finished_unix: None,
+        }
+    }
+
+    fn sample() -> Vec<TaskView> {
+        vec![
+            task(1, 100, TaskState::Running),
+            task(2, 300, TaskState::Done),
+            task(
+                3,
+                200,
+                TaskState::Failed {
+                    error: Error::new(ErrorKind::LinkExpired, "expired"),
+                },
+            ),
+            task(4, 400, TaskState::Paused),
+            task(5, 500, TaskState::AwaitingConfirm),
+            task(
+                6,
+                600,
+                TaskState::Failed {
+                    error: Error::new(ErrorKind::Network, "gone"),
+                },
+            ),
+        ]
+    }
+
+    fn ids(tasks: &[TaskView], filter: Filter, search: &str, sort: Sort) -> Vec<u64> {
+        arrange(tasks, filter, search, sort)
+            .iter()
+            .map(|id| id.0)
+            .collect()
+    }
+
+    #[test]
+    fn filters_show_the_newest_first() {
+        let tasks = sample();
+        let show = |filter| ids(&tasks, filter, "", Sort::Added);
+        assert_eq!(show(Filter::All), vec![6, 5, 4, 2, 3, 1]);
+        assert_eq!(show(Filter::Active), vec![5, 4, 1]);
+        assert_eq!(show(Filter::Done), vec![2]);
+        assert_eq!(show(Filter::Failed), vec![6, 3]);
+    }
+
+    #[test]
+    fn kinds_follow_the_extension() {
+        let mut tasks = sample();
+        tasks[0].file_name = "a.MKV".into();
+        tasks[1].kind = TaskKind::Hls;
+        let show = |category| ids(&tasks, Filter::Kind(category), "", Sort::Added);
+        assert_eq!(show(Category::Video), vec![2, 1]);
+        assert_eq!(show(Category::Audio), Vec::<u64>::new());
+        assert_eq!(show(Category::Other), vec![6, 5, 4, 3]);
+    }
+
+    #[test]
+    fn search_needs_every_word_in_name_or_address() {
+        let mut tasks = sample();
+        tasks[0].file_name = "Lecture 07 网络.mp4".into();
+        let find = |s| ids(&tasks, Filter::All, s, Sort::Added);
+        assert_eq!(find("lecture 网络"), vec![1]);
+        assert_eq!(find("lecture missing"), Vec::<u64>::new());
+        assert_eq!(find("example.test/FILE2"), vec![2]);
+        assert_eq!(find("  ").len(), 6);
+    }
+
+    #[test]
+    fn sorting_keeps_equal_ones_newest_first() {
+        let mut tasks = sample();
+        tasks[3].file_name = "AAA.bin".into();
+        tasks[1].total = Some(900);
+        tasks[0].total = None;
+        assert_eq!(ids(&tasks, Filter::All, "", Sort::Name)[0], 4);
+        let by_size = ids(&tasks, Filter::All, "", Sort::Size);
+        assert_eq!(by_size, vec![2, 6, 5, 4, 3, 1]);
+        let by_status = ids(&tasks, Filter::All, "", Sort::Status);
+        assert_eq!(by_status, vec![5, 1, 4, 6, 3, 2]);
+    }
+
+    #[test]
+    fn plain_click_selects_one() {
+        let mut s = Selection::default();
+        s.click(
+            TaskId(2),
+            &[TaskId(1), TaskId(2), TaskId(3)],
+            Mods::default(),
+        );
+        assert!(s.contains(TaskId(2)));
+        assert_eq!(s.len(), 1);
+        s.click(
+            TaskId(3),
+            &[TaskId(1), TaskId(2), TaskId(3)],
+            Mods::default(),
+        );
+        assert_eq!(s.ids().collect::<Vec<_>>(), vec![TaskId(3)]);
+    }
+
+    #[test]
+    fn ctrl_click_toggles() {
+        let visible = [TaskId(1), TaskId(2), TaskId(3)];
+        let mut s = Selection::default();
+        s.click(TaskId(1), &visible, Mods::default());
+        s.click(
+            TaskId(3),
+            &visible,
+            Mods {
+                ctrl: true,
+                shift: false,
+            },
+        );
+        assert_eq!(s.ids().collect::<Vec<_>>(), vec![TaskId(1), TaskId(3)]);
+        s.click(
+            TaskId(1),
+            &visible,
+            Mods {
+                ctrl: true,
+                shift: false,
+            },
+        );
+        assert_eq!(s.ids().collect::<Vec<_>>(), vec![TaskId(3)]);
+    }
+
+    #[test]
+    fn shift_click_selects_range_from_anchor() {
+        let visible = [TaskId(1), TaskId(2), TaskId(3), TaskId(4)];
+        let mut s = Selection::default();
+        s.click(TaskId(2), &visible, Mods::default());
+        s.click(
+            TaskId(4),
+            &visible,
+            Mods {
+                ctrl: false,
+                shift: true,
+            },
+        );
+        assert_eq!(
+            s.ids().collect::<Vec<_>>(),
+            vec![TaskId(2), TaskId(3), TaskId(4)]
+        );
+        // Anchor stays at 2, so a second Shift+click goes back up.
+        s.click(
+            TaskId(1),
+            &visible,
+            Mods {
+                ctrl: false,
+                shift: true,
+            },
+        );
+        assert_eq!(s.ids().collect::<Vec<_>>(), vec![TaskId(1), TaskId(2)]);
+        assert_eq!(s.primary(), Some(TaskId(2)));
+    }
+
+    #[test]
+    fn shift_without_anchor_selects_one() {
+        let visible = [TaskId(1), TaskId(2)];
+        let mut s = Selection::default();
+        s.click(
+            TaskId(2),
+            &visible,
+            Mods {
+                ctrl: false,
+                shift: true,
+            },
+        );
+        assert_eq!(s.ids().collect::<Vec<_>>(), vec![TaskId(2)]);
+    }
+
+    #[test]
+    fn select_all_and_retain() {
+        let visible = [TaskId(1), TaskId(2), TaskId(3)];
+        let mut s = Selection::default();
+        s.select_all(&visible);
+        assert_eq!(s.len(), 3);
+        let existing: BTreeSet<TaskId> = [TaskId(1), TaskId(3)].into_iter().collect();
+        s.retain(&existing);
+        assert_eq!(s.ids().collect::<Vec<_>>(), vec![TaskId(1), TaskId(3)]);
+        // Anchor 1 is still there.
+        assert_eq!(s.primary(), Some(TaskId(1)));
+        s.retain(&[TaskId(3)].into_iter().collect());
+        assert_eq!(s.ids().collect::<Vec<_>>(), vec![TaskId(3)]);
+        assert_eq!(s.primary(), Some(TaskId(3)));
+    }
+
+    #[test]
+    fn space_pauses_when_anything_can_pause() {
+        let running = TaskState::Running;
+        let paused = TaskState::Paused;
+        let done = TaskState::Done;
+        let ops = space_ops(&[
+            (TaskId(1), &running),
+            (TaskId(2), &paused),
+            (TaskId(3), &done),
+        ]);
+        assert_eq!(ops, vec![(TaskId(1), Op::Pause)]);
+
+        let ops = space_ops(&[
+            (TaskId(1), &paused),
+            (
+                TaskId(2),
+                &TaskState::Failed {
+                    error: Error::new(ErrorKind::Network, "x"),
+                },
+            ),
+            (TaskId(3), &done),
+        ]);
+        assert_eq!(ops, vec![(TaskId(1), Op::Resume), (TaskId(2), Op::Resume)]);
+
+        let ops = space_ops(&[(TaskId(1), &TaskState::AwaitingConfirm), (TaskId(2), &done)]);
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn access_errors_keep_http_status_without_showing_server_text() {
+        for status in [401, 403, 410] {
+            let e = Error::new(
+                ErrorKind::LinkExpired,
+                format!("无法下载：HTTP {status} private-detail"),
+            );
+            for language in [Lang::Zh, Lang::En] {
+                let label = error_text(language, &e);
+                assert!(label.contains(&status.to_string()), "{label}");
+                assert!(!label.contains("private-detail"));
+                if status == 403 {
+                    assert!(!label.contains("过期") && !label.contains("expired"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn error_text_follows_wording_rules() {
+        for kind in [
+            ErrorKind::Network,
+            ErrorKind::Timeout,
+            ErrorKind::LinkExpired,
+            ErrorKind::HttpStatus,
+            ErrorKind::RemoteChanged,
+            ErrorKind::DiskFull,
+            ErrorKind::Io,
+            ErrorKind::Protected,
+            ErrorKind::InvalidInput,
+            ErrorKind::NotFound,
+            ErrorKind::Internal,
+        ] {
+            let e = Error::new(kind, "detail");
+            let zh = error_text(Lang::Zh, &e);
+            assert!(zh.starts_with("无法"), "{kind:?}: {zh}");
+            assert!(!zh.contains('！') && !zh.contains('!'), "{zh}");
+            let en = error_text(Lang::En, &e);
+            assert!(en.starts_with("Couldn't"), "{kind:?}: {en}");
+        }
+        assert_eq!(
+            error_text(Lang::Zh, &Error::new(ErrorKind::Cancelled, "x")),
+            "已取消"
+        );
+    }
+
+    #[test]
+    fn status_labels_and_actions() {
+        let expired = TaskState::Failed {
+            error: Error::new(ErrorKind::LinkExpired, "expired"),
+        };
+        let other = TaskState::Failed {
+            error: Error::new(ErrorKind::Network, "x"),
+        };
+        assert!(link_expired(&expired));
+        assert!(!link_expired(&other));
+        assert!(can_resume(&expired));
+        assert!(!can_pause(&expired));
+        assert!(can_pause(&TaskState::Queued));
+        assert!(can_pause(&TaskState::Merging));
+        assert!(!can_pause(&TaskState::Done));
+        assert_eq!(status_of(&expired), Status::Failed);
+        assert_eq!(Status::Failed.label(Lang::Zh), "失败");
+        assert_eq!(Status::Awaiting.label(Lang::En), "Waiting for you");
+        assert_eq!(Filter::Active.label(Lang::Zh), "下载中");
+    }
+
+    #[test]
+    fn url_check() {
+        assert!(looks_like_url("https://example.test/a.bin"));
+        assert!(looks_like_url("  HTTP://example.test/x "));
+        assert!(!looks_like_url("example.test/a.bin"));
+        assert!(looks_like_url("ftp://example.test/a"));
+        assert!(!looks_like_url("javascript://example.test/a"));
+        assert!(!looks_like_url("链接https://example.test/a"));
+        assert!(!looks_like_url("https://"));
+        assert!(!looks_like_url("https:///path"));
+        assert!(!looks_like_url("https://example.test/a b"));
+    }
+
+    #[test]
+    fn several_links_can_be_pasted() {
+        let two = links_in("https://a.test/1\r\n  https://a.test/2\nhttps://a.test/1\n");
+        assert_eq!(two.unwrap(), ["https://a.test/1", "https://a.test/2"]);
+        assert_eq!(links_in("see https://a.test/1"), None);
+        assert_eq!(links_in(" "), None);
+    }
+
+    #[test]
+    fn a_sign_in_goes_into_the_address_escaped() {
+        assert_eq!(
+            with_sign_in("https://a.test:8080/x@y?q=1", "me@home", "p:/ä"),
+            "https://me%40home:p%3A%2F%C3%A4@a.test:8080/x@y?q=1"
+        );
+        assert_eq!(
+            with_sign_in("ftp://old:x@a.test", "me", ""),
+            "ftp://me@a.test"
+        );
+        assert_eq!(with_sign_in("https://a.test/", "", "x"), "https://a.test/");
+    }
+
+    #[test]
+    fn a_proxy_address_survives_the_form() {
+        let form = ProxyForm {
+            address: "127.0.0.1:2048".into(),
+            user: "a b".into(),
+            password: "%:@".into(),
+        };
+        let url = form.url().unwrap();
+        assert_eq!(url, "http://a%20b:%25%3A%40@127.0.0.1:2048");
+        assert_eq!(ProxyForm::parse(&url), form);
+        let socks = ProxyForm::parse("socks5://127.0.0.1:1080");
+        assert_eq!(socks.address, "socks5://127.0.0.1:1080");
+        assert_eq!(socks.url().unwrap(), "socks5://127.0.0.1:1080");
+        for bad in ["", "127.0.0.1", "ftp://a:1", "a:0", "a b:80", "http://:80"] {
+            let form = ProxyForm {
+                address: bad.into(),
+                ..Default::default()
+            };
+            assert_eq!(form.url(), None, "{bad}");
+        }
+    }
+}

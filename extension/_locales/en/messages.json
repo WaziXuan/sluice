@@ -1,0 +1,20 @@
+{
+  "extName": { "message": "Sluice Download Helper" },
+  "extDescription": { "message": "Hand browser downloads and page video or audio to Sluice." },
+  "actionTitle": { "message": "Sluice" },
+  "typeHls": { "message": "HLS" },
+  "typeVideo": { "message": "Video" },
+  "typeAudio": { "message": "Audio" },
+  "download": { "message": "Download" },
+  "downloadWith": { "message": "Download with Sluice" },
+  "protected": { "message": "Protected" },
+  "protectedHint": { "message": "This content is DRM protected and cannot be downloaded" },
+  "qualityLabel": { "message": "Quality" },
+  "empty": { "message": "No downloadable media found on this page" },
+  "sendOk": { "message": "Sent to Sluice" },
+  "sendFail": { "message": "Could not hand over to Sluice; the download may not have started" },
+  "hostMissing": { "message": "Could not reach Sluice. Check that the background app is running" },
+  "panelLabel": { "message": "Sluice" },
+  "panelHide": { "message": "Hide button" },
+  "showButton": { "message": "Show page button" }
+}

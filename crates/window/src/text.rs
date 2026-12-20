@@ -1,0 +1,404 @@
+//! Every UI string in both languages, so all wording lives in one place and one test
+//! checks the rules: buttons are verbs, errors start with 无法, no exclamation marks.
+
+use crate::i18n::Lang;
+
+macro_rules! texts {
+    ($($name:ident: $zh:literal, $en:literal;)*) => {
+        impl Lang {
+            $(pub fn $name(self) -> &'static str { self.t($zh, $en) })*
+        }
+        #[cfg(test)]
+        const ALL: &[(&str, &str, &str)] = &[$((stringify!($name), $zh, $en)),*];
+    };
+}
+
+texts! {
+    tagline: "下载管理器", "Download manager";
+    // Pages and filters
+    all: "全部", "All";
+    active: "下载中", "Downloading";
+    done: "已完成", "Completed";
+    failed: "失败", "Failed";
+    kinds: "类型", "Types";
+    video: "视频", "Video";
+    audio: "音乐", "Audio";
+    image: "图片", "Images";
+    document: "文档", "Documents";
+    archive: "压缩包", "Archives";
+    program: "程序", "Programs";
+    other: "其他", "Other";
+    settings: "设置", "Settings";
+    // Buttons and menus
+    act_new: "新建下载", "New download";
+    act_download: "下载", "Download";
+    act_later: "稍后下载", "Download later";
+    act_cancel: "取消", "Cancel";
+    act_close: "关闭", "Close";
+    act_pause: "暂停", "Pause";
+    act_resume: "继续", "Resume";
+    act_retry: "重试", "Try again";
+    act_again: "重新下载", "Download again";
+    act_remove: "移除", "Remove";
+    act_remove_file: "移除并删除文件…", "Remove and delete file…";
+    act_delete_file: "删除文件", "Delete file";
+    act_open: "打开", "Open";
+    act_open_folder: "打开文件夹", "Show in folder";
+    act_copy_link: "复制链接", "Copy link";
+    act_relink: "更换链接…", "Replace link…";
+    act_replace: "更换", "Replace";
+    act_start: "启动", "Start";
+    act_reconnect: "重新连接", "Reconnect";
+    act_undo: "撤销", "Undo";
+    act_choose: "选择…", "Browse…";
+    act_show_all: "查看全部", "Show all";
+    act_pause_all: "全部暂停", "Pause all";
+    act_resume_all: "全部继续", "Resume all";
+    act_clear_done: "清除已完成", "Clear completed";
+    act_from_browser: "从浏览器获取", "Get it from the browser";
+    act_check_update: "检查更新", "Check now";
+    act_update: "更新", "Update";
+    act_open_releases: "打开下载页", "Open the download page";
+    act_stop_waiting: "停止等待", "Stop waiting";
+    more: "更多", "More";
+    more_options: "更多选项", "More options";
+    search: "搜索", "Search";
+    sort_added: "最近添加", "Recently added";
+    sort_name: "按名称", "Name";
+    sort_size: "按大小", "Size";
+    sort_status: "按状态", "Status";
+    sort_tip: "排序方式", "Sort by";
+    // List
+    col_name: "名称", "Name";
+    col_progress: "进度", "Progress";
+    col_speed: "速度", "Speed";
+    col_eta: "剩余时间", "Time left";
+    col_size: "大小", "Size";
+    empty_all: "没有下载任务", "No downloads yet";
+    empty_all_body: "复制链接后按 Ctrl+V，或者新建下载。", "Copy a link and press Ctrl+V, or add one with New download.";
+    empty_active: "没有正在进行的任务", "Nothing is downloading";
+    empty_active_body: "新的下载会出现在这里。", "New downloads appear here.";
+    empty_done: "还没有完成的下载", "No completed downloads yet";
+    empty_done_body: "下载完成的文件会出现在这里。", "Finished files appear here.";
+    empty_failed: "没有失败的任务", "No failed downloads";
+    empty_failed_body: "下载出错时，可以在这里查看原因并重试。", "If a download fails, you can see why and try again here.";
+    empty_kind: "没有这类文件", "No files of this type";
+    empty_kind_body: "下载的文件会按类型归到这里。", "Downloads are grouped here by type.";
+    empty_search: "没有找到匹配的任务", "No matching downloads";
+    empty_search_body: "换一个文件名或网址试试。", "Try another file name or address.";
+    offline_title: "后台没有运行", "The background service isn't running";
+    offline_body: "下载由后台完成，启动后即可继续。", "Downloads run in the background service. Start it to continue.";
+    connecting: "正在连接后台…", "Connecting to the background service…";
+    daemon_missing: "没有找到 sluice.exe，请重新安装 Sluice。", "sluice.exe is missing. Reinstall Sluice.";
+    idle: "没有下载", "Nothing downloading";
+    no_limit: "不限速", "No limit";
+    // Details
+    connections: "连接数", "Connections";
+    speed_limit: "限速", "Speed limit";
+    zero_no_limit: "0 表示不限速", "0 means no limit";
+    resumable: "支持续传", "Can be resumed";
+    not_resumable: "不支持续传", "Can't be resumed";
+    segments: "片段", "Segments";
+    link: "链接", "Link";
+    saved_to: "保存位置", "Saved to";
+    added_at: "添加时间", "Added";
+    finished_at: "完成时间", "Completed";
+    quality: "清晰度", "Quality";
+    expand: "显示详细信息", "Show details";
+    collapse: "隐藏详细信息", "Hide details";
+    // New download
+    link_hint: "粘贴一个或多个链接", "Paste one or more links";
+    link_kinds: "支持 http、https、ftp 和 m3u8 视频。", "Works with http, https, ftp and m3u8 video.";
+    link_invalid: "无法添加：链接需要以 http、https 或 ftp 开头", "Couldn't add: links must start with http, https or ftp";
+    file_name: "文件名", "File name";
+    auto_name: "自动", "Automatic";
+    save_to: "保存到", "Save to";
+    by_kind: "按类型自动选择", "Chosen by file type";
+    probing: "正在获取文件信息…", "Getting file details…";
+    best_quality: "最佳画质", "Best quality";
+    user: "用户名", "User name";
+    password: "密码", "Password";
+    referer: "来源网页", "Web page";
+    optional: "可不填", "Optional";
+    sign_in_note: "只有网站要求登录时才需要填写。", "Only needed when the site asks you to sign in.";
+    hls_video: "m3u8 视频", "m3u8 video";
+    size_unknown: "大小未知", "Unknown size";
+    // Confirm and done windows
+    always_start: "以后直接开始下载", "Start right away from now on";
+    gone: "这个任务已经不在了。", "This download is no longer there.";
+    done_title: "下载完成", "Download complete";
+    act_hide: "转到后台", "Hide";
+    act_cancel_download: "取消下载", "Cancel download";
+    act_cancel_sure: "确认取消", "Really cancel";
+    act_show_main: "打开主窗口", "Open Sluice";
+    // Relink
+    relink_title: "更换链接", "Replace link";
+    relink_body: "已经下载的部分会保留，文件相同时接着下载。", "What's already downloaded is kept, and continues if it's the same file.";
+    relink_browser: "在浏览器里重新点一次下载，新链接会自动用到这个任务上。", "Click the download in your browser again. Its new link goes to this task.";
+    relink_waiting: "正在等待浏览器，请在网页上重新点击下载…", "Waiting for the browser. Click the download on the page again…";
+    relink_checking: "正在检查新链接…", "Checking the new link…";
+    new_link: "新链接", "New link";
+    // Delete
+    delete_title: "删除文件？", "Delete the file?";
+    // Notes
+    added: "已添加下载", "Download added";
+    added_later: "已添加，等你开始", "Added. Start it whenever you like";
+    link_replaced: "已更换链接，继续下载", "Link replaced. Download continues";
+    link_copied: "已复制链接", "Link copied";
+    nothing_to_clear: "没有已完成的任务", "No completed downloads";
+    // Errors of the window itself
+    err_save: "无法保存设置", "Couldn't save the settings";
+    err_open: "无法打开文件：文件已被移动或删除", "Couldn't open the file: it was moved or deleted";
+    err_remove: "无法移除任务", "Couldn't remove the download";
+    err_confirm: "无法开始下载", "Couldn't start the download";
+    err_relink: "无法更换链接", "Couldn't replace the link";
+    err_add: "无法添加下载", "Couldn't add the download";
+    err_refused: "无法获取文件信息：网站拒绝访问，可能需要登录", "Couldn't get the file details: the site refused. It may need a sign-in";
+    err_tune: "无法更改任务", "Couldn't change the download";
+    // Settings
+    sec_downloads: "下载", "Downloads";
+    sec_browser: "浏览器", "Browser";
+    sec_network: "网络", "Network";
+    pill_idle: "未连接", "Not connected";
+    pill_busy: "端口被占用", "Port in use";
+    sec_done: "下载完成后", "When done";
+    sec_look: "界面", "Appearance";
+    sec_update: "更新", "Updates";
+    set_dir: "下载文件夹", "Download folder";
+    set_kinds: "按类型分文件夹", "Sort into folders by type";
+    set_kinds_note: "保存到下载文件夹里的“视频”“音乐”等子文件夹", "Saves into Video, Audio and other folders inside the download folder";
+    set_connections: "每个任务的连接数", "Connections per download";
+    set_connections_note: "新任务使用，单个任务可以另外调整", "For new downloads. Each one can be changed separately";
+    set_max_active: "同时下载的任务数", "Downloads at the same time";
+    set_max_active_note: "其余任务排队等待", "The rest wait in line";
+    set_limit: "总限速", "Overall speed limit";
+    set_capture: "接管浏览器下载", "Browser downloads";
+    capture_ask: "先询问", "Ask first";
+    capture_direct: "直接下载", "Start right away";
+    capture_off: "不接管", "Leave to the browser";
+    capture_ask_note: "先确认文件名和保存位置", "Confirm the name and folder first";
+    capture_direct_note: "点击后直接开始，保存到下载文件夹", "Starts at once and saves to the download folder";
+    capture_off_note: "浏览器自己下载，仍可手动发送链接", "The browser downloads by itself. You can still send links";
+    set_min: "最小文件大小", "Smallest file size";
+    set_min_note: "更小的文件留给浏览器", "Smaller files stay in the browser";
+    set_skip: "不接管的扩展名", "Extensions to leave alone";
+    set_skip_note: "用逗号分隔，例如 exe, msi", "Separate with commas, for example exe, msi";
+    set_ndm: "支持 Neat Download Manager 扩展", "Work with the Neat Download Manager extension";
+    ndm_off: "已关闭", "Off";
+    ndm_busy: "无法连接扩展：请先退出 Neat Download Manager", "Couldn't connect: exit Neat Download Manager first";
+    ndm_ready: "已就绪，等待浏览器连接", "Ready for the browser to connect";
+    set_panel: "在网页视频上显示下载按钮", "Show a download button on web videos";
+    set_panel_note: "由 Neat Download Manager 扩展显示", "Shown by the Neat Download Manager extension";
+    set_proxy: "代理", "Proxy";
+    proxy_none: "不使用", "Off";
+    proxy_system: "跟随系统", "Follow Windows";
+    proxy_manual: "手动设置", "Manual";
+    proxy_address: "代理地址", "Proxy address";
+    proxy_hint: "例如 127.0.0.1:2048 或 socks5://127.0.0.1:1080", "For example 127.0.0.1:2048 or socks5://127.0.0.1:1080";
+    proxy_fallback: "代理没开时直连", "Go direct when the proxy is off";
+    proxy_fallback_on: "只对本机的代理有效，例如 Clash", "Only for a proxy on this PC, such as Clash";
+    proxy_fallback_off: "代理没开时下载会失败；FTP 不经过代理，也不能下载", "Downloads fail while the proxy is off. FTP can't use a proxy, so it is off too";
+    proxy_sign_in: "代理登录", "Proxy sign-in";
+    proxy_invalid: "无法保存：请填写代理的地址和端口", "Couldn't save: enter the proxy's address and port";
+    set_agent: "用户代理", "User agent";
+    set_agent_note: "浏览器没有提供时使用，留空则使用默认值", "Used when the browser doesn't send one. Leave empty for the default";
+    set_notify: "显示系统通知", "Show a notification";
+    set_progress: "显示进度小窗", "Show a progress window";
+    set_progress_note: "从浏览器下载时弹出，下载完后可以直接打开文件", "Opens for downloads from the browser and offers the file at the end";
+    set_window: "显示完成窗口", "Show a window";
+    set_window_note: "可以直接打开文件或文件夹", "Lets you open the file or its folder";
+    set_remux: "把 m3u8 视频转成 MP4", "Turn m3u8 video into MP4";
+    set_remux_note: "播放器里可以正常拖动进度", "So players can jump to any point";
+    set_auto_update: "安装更新", "Install updates";
+    update_auto: "自动", "Automatically";
+    update_manual: "手动", "Manually";
+    update_auto_note: "每次启动时检查，没有下载任务、也没有打开的窗口时自动安装", "Checked at every start. Installed when nothing downloads and no window is open";
+    update_manual_note: "每次启动时检查，有新版本时通知你", "Checked at every start. You get a notification when there is one";
+    update_ready: "有新版本", "Update available";
+    update_checking: "正在检查…", "Checking…";
+    update_preparing: "正在准备更新…", "Getting ready to update…";
+    update_restarting: "正在更新，Sluice 会重新启动", "Updating. Sluice will restart";
+    update_never: "还没有检查过更新", "Not checked yet";
+    update_pauses: "更新时会暂停下载，之后自动继续", "Downloads pause during the update and go on afterwards";
+    err_update_unreachable: "无法更新：连接不到 GitHub", "Couldn't update: GitHub can't be reached";
+    err_update_proxy: "无法更新：代理没有启动，而设置不允许直连", "Couldn't update: the proxy is off, and the settings don't allow a direct connection";
+    err_update_file: "无法更新：下载的文件没有通过校验，请重试", "Couldn't update: the downloaded file didn't pass its check. Try again";
+    err_update_replace: "无法更新：程序文件替换不了，当前版本没有变化", "Couldn't update: the program files couldn't be replaced. Nothing was changed";
+    err_update_start: "无法更新：新版本没有正常启动，已恢复到当前版本", "Couldn't update: the new version didn't start, so this one was restored";
+    set_language: "语言", "Language";
+    lang_system: "跟随系统", "Follow Windows";
+    lang_zh: "中文", "中文";
+    lang_en: "English", "English";
+}
+
+impl Lang {
+    pub fn selected(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("已选择 {n} 个任务"),
+            Lang::En => format!("{n} downloads selected"),
+        }
+    }
+
+    pub fn removed(self, n: usize) -> String {
+        match (self, n) {
+            (Lang::Zh, 1) => "已移除任务".into(),
+            (Lang::Zh, n) => format!("已移除 {n} 个任务"),
+            (Lang::En, 1) => "Download removed".into(),
+            (Lang::En, n) => format!("{n} downloads removed"),
+        }
+    }
+
+    pub fn added_many(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("已添加 {n} 个下载"),
+            Lang::En => format!("{n} downloads added"),
+        }
+    }
+
+    pub fn download_many(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("下载 {n} 个文件"),
+            Lang::En => format!("Download {n} files"),
+        }
+    }
+
+    pub fn many_links(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("{n} 个链接，文件名自动获取。"),
+            Lang::En => format!("{n} links. File names are found automatically."),
+        }
+    }
+
+    pub fn update_offer(self, version: &str) -> String {
+        match self {
+            Lang::Zh => format!("有新版本 {version}"),
+            Lang::En => format!("Version {version} is available"),
+        }
+    }
+
+    pub fn update_waiting(self, version: &str) -> String {
+        match self {
+            Lang::Zh => format!("新版本 {version} 会在没有下载任务、关闭窗口后自动安装"),
+            Lang::En => format!(
+                "Version {version} installs by itself once nothing downloads and the window is closed"
+            ),
+        }
+    }
+
+    pub fn update_loading(self, percent: u64) -> String {
+        match self {
+            Lang::Zh => format!("正在下载新版本 {percent}%"),
+            Lang::En => format!("Downloading the new version, {percent}%"),
+        }
+    }
+
+    pub fn update_latest(self, unix: u64) -> String {
+        let when = self.moment(unix);
+        match self {
+            Lang::Zh => format!("已是最新版本，上次检查：{when}"),
+            Lang::En => format!("Up to date. Last checked: {when}"),
+        }
+    }
+
+    pub fn update_news(self, version: &str) -> String {
+        match self {
+            Lang::Zh => format!("{version} 的更新内容"),
+            Lang::En => format!("What's new in {version}"),
+        }
+    }
+
+    pub fn updated(self, version: &str) -> String {
+        match self {
+            Lang::Zh => format!("已更新到 {version}"),
+            Lang::En => format!("Updated to {version}"),
+        }
+    }
+
+    pub fn running(self, n: usize) -> String {
+        match (self, n) {
+            (Lang::Zh, n) => format!("{n} 个任务正在下载"),
+            (Lang::En, 1) => "1 download running".into(),
+            (Lang::En, n) => format!("{n} downloads running"),
+        }
+    }
+
+    pub fn capped(self, speed: &str) -> String {
+        match self {
+            Lang::Zh => format!("限速 {speed}"),
+            Lang::En => format!("Limited to {speed}"),
+        }
+    }
+
+    pub fn ndm_connected(self, n: u32) -> String {
+        match (self, n) {
+            (Lang::Zh, 1) => "浏览器已连接".into(),
+            (Lang::Zh, n) => format!("{n} 个浏览器已连接"),
+            (Lang::En, 1) => "Browser connected".into(),
+            (Lang::En, n) => format!("{n} browsers connected"),
+        }
+    }
+
+    pub fn probe_failed(self, reason: &str) -> String {
+        match self {
+            Lang::Zh => format!("{reason}。仍然可以尝试下载。"),
+            Lang::En => format!("{reason}. You can still try to download."),
+        }
+    }
+
+    pub fn delete_body(self, n: usize) -> String {
+        match (self, n) {
+            (Lang::Zh, 1) => "会移除这个任务，并删除已下载的文件。删除后无法恢复。".into(),
+            (Lang::Zh, n) => format!("会移除 {n} 个任务，并删除已下载的文件。删除后无法恢复。"),
+            (Lang::En, 1) => {
+                "This removes the download and deletes its file. The file can't be recovered."
+                    .into()
+            }
+            (Lang::En, n) => format!(
+                "This removes {n} downloads and deletes their files. The files can't be recovered."
+            ),
+        }
+    }
+
+    /// A moment as people say it: today at 14:20, 12-18 09:05, 2025-01-02.
+    pub fn moment(self, unix: u64) -> String {
+        let (at, now) = (crate::win::local_time(unix), crate::win::now());
+        let time = format!("{:02}:{:02}", at[3], at[4]);
+        if at[..3] == now[..3] {
+            format!("{} {time}", self.t("今天", "Today"))
+        } else if at[0] == now[0] {
+            format!("{:02}-{:02} {time}", at[1], at[2])
+        } else {
+            format!("{}-{:02}-{:02}", at[0], at[1], at[2])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wording_rules() {
+        for (name, zh, en) in ALL {
+            assert!(
+                !zh.contains(['！', '!']) && !en.contains('!'),
+                "{name}: exclamation mark"
+            );
+            assert!(!zh.is_empty() && !en.is_empty(), "{name}: empty");
+            let error = name.starts_with("err_") || name.ends_with("_invalid");
+            if error {
+                assert!(zh.starts_with("无法"), "{name}: {zh}");
+                assert!(en.starts_with("Couldn't"), "{name}: {en}");
+            }
+            if name.starts_with("act_") || error {
+                assert!(
+                    !zh.ends_with('。') && !en.ends_with('.'),
+                    "{name}: full stop"
+                );
+            }
+            if name.starts_with("act_") {
+                assert!(zh.chars().count() <= 8, "{name}: {zh}");
+            }
+        }
+    }
+}

@@ -1,0 +1,63 @@
+# Sluice
+
+[English](README.md) | 简体中文
+
+Windows 下载管理器，用 Rust 写成。多连接下载，断了接着下，也能下载网页里的 m3u8 视频。
+
+![主窗口](docs/images/main-zh.png)
+
+- **多连接下载**：HTTP、HTTPS 和 FTP，每个任务最多 32 个连接。续传前核对文件有没有变，没下完的文件只叫 `.part`，从不覆盖已有文件。
+- **m3u8 视频**：选清晰度，下载并合成一个文件；装了 ffmpeg 时转成 MP4。支持普通 AES-128 加密，不支持 DRM。
+- **接管浏览器下载**：可以先询问、直接下载，或不接管。能直接使用 Neat Download Manager 的 Chrome 扩展，也带有自己的扩展。
+- **链接过期也能接着下**：更换链接，或在浏览器里重新点一次下载，已经下好的部分会保留。
+- **代理**：不使用、跟随系统或手动设置。本机代理没开时可以直连，也可以设成绝不直连。
+- **轻**：后台和窗口是两个程序，关掉窗口就不占显存。
+- **自动更新**：每次启动时检查新版本，可以选择自动安装，或由你决定何时安装。新版本启动不了时会自动换回旧版本。
+
+界面有简体中文和英文。
+
+## 安装
+
+需要 64 位 Windows 10 或 11。
+
+1. 在[发布页](https://github.com/WaziXuan/sluice/releases/latest)下载 `Sluice-<版本>-windows-x64.zip` 并解压。
+2. 在解压出的文件夹里打开 PowerShell，运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+程序装到 `%LOCALAPPDATA%\Programs\Sluice`，不需要管理员权限。脚本会设置开机启动（加 `-NoAutostart` 则不设置），并在开始菜单放一个快捷方式。卸载：在 Windows 的“已安装的应用”里找到 Sluice。
+
+程序没有代码签名，直接双击 exe 时 Windows 可能会提示来源未知。
+
+## 连接浏览器
+
+- **用 Neat Download Manager 的扩展**：装好扩展即可，不用设置。Neat Download Manager 本身不能同时运行，因为两者使用同一个端口。
+- **用 Sluice 自己的扩展**：打开 `chrome://extensions`，开启“开发者模式”，点“加载已解压的扩展程序”，选择发布包里的 `extension` 文件夹。两个扩展用一个就够。
+
+## 命令行
+
+```
+sluicectl add <链接>      添加下载
+sluicectl list            查看任务
+sluicectl --help          全部命令
+sluicectl mcp             作为 MCP 服务器（stdio）
+```
+
+## 从源码构建
+
+需要 Rust 1.94 或更新的 MSVC 工具链。
+
+```powershell
+cargo build --release
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
+
+设计和规则见 [docs/DESIGN.md](docs/DESIGN.md)。
+
+## 许可
+
+[MIT](LICENSE)。使用的第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+Neat Download Manager 是其作者的产品，与本项目无关；Sluice 不包含它的代码和素材。

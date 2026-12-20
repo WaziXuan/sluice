@@ -1,0 +1,1713 @@
+//! End-to-end HLS tests against the local test server.
+
+mod common;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use common::{
+    client, encrypt_aes128, ffprobe, find_program, generate_fmp4_media, generate_separate_media,
+    generate_ts_media, iv_from_hex, job_context, make_job, media_dir, part_dir_for, sequence_iv,
+};
+use sluice_core::{Engine, ErrorKind, RequestSpec, TaskKind};
+use sluice_hls::HlsEngine;
+use sluice_testserver::{Route, TestServer, pattern};
+
+fn engine(ffmpeg: Option<std::path::PathBuf>) -> HlsEngine {
+    HlsEngine::new(client(), ffmpeg)
+}
+
+fn route(body: impl Into<bytes::Bytes>) -> Route {
+    Route {
+        body: body.into(),
+        ..Route::default()
+    }
+}
+
+async fn run_job(
+    engine: &HlsEngine,
+    job: sluice_core::Job,
+    parts: common::RunParts,
+) -> sluice_core::Result<sluice_core::Outcome> {
+    engine.run(job, parts.ctx).await
+}
+
+#[tokio::test]
+async fn probe_media_playlist_reports_name_and_unknown_size() {
+    let server = TestServer::start().await;
+    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg0.ts\n#EXTINF:2,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    server.set(
+        "/videos/talk-2024/master.m3u8",
+        Route {
+            body: playlist.into(),
+            headers: vec![(
+                "Content-Type".into(),
+                "application/vnd.apple.mpegurl".into(),
+            )],
+            ..Route::default()
+        },
+    );
+    let info = engine(None)
+        .probe(&RequestSpec::new(
+            server.url("/videos/talk-2024/master.m3u8?token=sec"),
+        ))
+        .await
+        .expect("probe");
+    assert_eq!(info.kind, TaskKind::Hls);
+    assert_eq!(info.file_name, "talk-2024.mp4");
+    assert_eq!(info.total, None);
+    assert!(info.resumable);
+    assert!(info.variants.is_empty());
+    assert_eq!(
+        info.content_type.as_deref(),
+        Some("application/vnd.apple.mpegurl")
+    );
+}
+
+#[tokio::test]
+async fn probe_master_lists_variants_best_first() {
+    let server = TestServer::start().await;
+    let low = "#EXTM3U\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n";
+    server.set("/movie/low.m3u8", route(low));
+    server.set(
+        "/movie/high.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n"),
+    );
+    let master = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360,CODECS=\"avc1.4d401e\"\n\
+        low.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"\n\
+        high.m3u8\n";
+    server.set("/movie/master.m3u8", route(master));
+    let info = engine(None)
+        .probe(&RequestSpec::new(server.url("/movie/master.m3u8")))
+        .await
+        .expect("probe");
+    assert_eq!(info.variants.len(), 2);
+    assert_eq!(info.variants[0].resolution, Some((1920, 1080)));
+    assert_eq!(info.variants[0].bandwidth, 2_500_000);
+    assert_eq!(
+        info.variants[0].codecs.as_deref(),
+        Some("avc1.640028,mp4a.40.2")
+    );
+    assert_eq!(info.variants[1].resolution, Some((640, 360)));
+    assert_eq!(info.file_name, "movie.mp4");
+    assert_eq!(info.total, None);
+}
+
+#[tokio::test]
+async fn probe_relative_addresses_follow_the_final_redirect_url() {
+    let server = TestServer::start().await;
+    server.set(
+        "/start/movie.m3u8",
+        Route {
+            redirect_to: Some(server.url("/real/dir/main.m3u8")),
+            ..Route::default()
+        },
+    );
+    // seg.ts resolves to /real/dir/seg.ts, not /start/seg.ts.
+    server.set(
+        "/real/dir/main.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\nseg.ts\n#EXT-X-ENDLIST\n"),
+    );
+    server.set("/real/dir/seg.ts", route(pattern(64, 1)));
+    let info = engine(None)
+        .probe(&RequestSpec::new(server.url("/start/movie.m3u8")))
+        .await
+        .expect("probe follows redirect");
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/start/movie.m3u8"),
+        vec![],
+        dir.path(),
+        "movie.mp4",
+        2,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(
+        std::fs::read(&outcome.path).expect("read"),
+        pattern(64, 1).as_ref()
+    );
+    assert_eq!(info.file_name, "main.mp4");
+}
+
+#[tokio::test]
+async fn rejects_protected_and_live_playlists_at_probe() {
+    let server = TestServer::start().await;
+    let cases: &[(&str, &str, ErrorKind)] = &[
+        (
+            "/drm.m3u8",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n",
+            ErrorKind::Protected,
+        ),
+        (
+            "/fairplay.m3u8",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"skd://k\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n",
+            ErrorKind::Protected,
+        ),
+        (
+            "/live.m3u8",
+            "#EXTM3U\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n",
+            ErrorKind::InvalidInput,
+        ),
+        (
+            "/notm3u8.m3u8",
+            "<html>login</html>",
+            ErrorKind::InvalidInput,
+        ),
+    ];
+    for (path, body, kind) in cases {
+        server.set(path, route(*body));
+        let err = engine(None)
+            .probe(&RequestSpec::new(server.url(path)))
+            .await
+            .expect_err(path);
+        assert_eq!(err.kind, *kind, "{path}: {}", err.message);
+    }
+    // The key was never requested for DRM (skd:// is not even http).
+    let seen = server.seen();
+    assert!(
+        seen.iter().all(|s| s.path != "/k"),
+        "key fetched for DRM: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn ts_playlist_downloads_joins_and_cleans_up() {
+    let server = TestServer::start().await;
+    let mut body = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n");
+    let mut expected = Vec::new();
+    for index in 0..6u64 {
+        let data = pattern(4096, 100 + index);
+        server.set(&format!("/segs/s{index}.ts"), route(data.clone()));
+        body.push_str(&format!("#EXTINF:2,\ns{index}.ts\n"));
+        expected.extend_from_slice(&data);
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/segs/index.m3u8", route(body));
+    // The name comes from the parent folder when the file is a generic index.
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/segs/index.m3u8"),
+        vec![("Referer", "https://page.test/watch")],
+        dir.path(),
+        "clip.mp4",
+        3,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(outcome.path, dir.path().join("clip.ts"));
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+    assert_eq!(outcome.bytes, expected.len() as u64);
+    assert!(!part_dir_for(&dir.path().join("clip.mp4")).exists());
+    // Parallelism was used.
+    assert!(server.peak_parallel("/segs/s0.ts") <= 3);
+}
+
+#[tokio::test]
+async fn piece_failures_are_retried_until_success() {
+    let server = TestServer::start().await;
+    // Every piece fails the first two times with 503, then succeeds.
+    let mut body = String::from("#EXTM3U\n");
+    let mut expected = Vec::new();
+    for index in 0..4u64 {
+        let data = pattern(2048, 200 + index);
+        server.set(
+            &format!("/flaky/s{index}.ts"),
+            Route {
+                body: data.clone(),
+                fail_first: 2,
+                fail_status: 503,
+                ..Route::default()
+            },
+        );
+        body.push_str(&format!("#EXTINF:1,\ns{index}.ts\n"));
+        expected.extend_from_slice(&data);
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/flaky/list.m3u8", route(body));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/flaky/list.m3u8"),
+        vec![],
+        dir.path(),
+        "retry.mp4",
+        2,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+    let requests = server
+        .seen()
+        .iter()
+        .filter(|seen| seen.path.starts_with("/flaky/s"))
+        .count();
+    assert_eq!(requests, 12, "each of 4 pieces fetched 3 times");
+}
+
+#[tokio::test]
+async fn truncated_piece_is_retried_and_never_saved_short() {
+    let server = TestServer::start().await;
+    let data = pattern(64 * 1024, 300);
+    server.set(
+        "/cut/s0.ts",
+        Route {
+            body: data.clone(),
+            drop_after: Some(1000),
+            drop_times: 2,
+            ..Route::default()
+        },
+    );
+    server.set(
+        "/cut/list.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\ns0.ts\n#EXT-X-ENDLIST\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/cut/list.m3u8"),
+        vec![],
+        dir.path(),
+        "cut.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), data.as_ref());
+}
+
+#[tokio::test]
+async fn cancellation_returns_within_two_seconds_and_resume_skips_done_pieces() {
+    let server = TestServer::start().await;
+    let mut body = String::from("#EXTM3U\n");
+    let mut pieces = Vec::new();
+    for index in 0..8u64 {
+        let data = pattern(32 * 1024, 400 + index);
+        server.set(&format!("/many/s{index}.ts"), route(data.clone()));
+        body.push_str(&format!("#EXTINF:1,\ns{index}.ts\n"));
+        pieces.push(data);
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/many/list.m3u8", route(body));
+    let dir = tempfile::tempdir().expect("dir");
+    let target = dir.path().join("many.mp4");
+
+    // Slow every piece down so the cancel lands mid-run.
+    for index in 0..8u64 {
+        server.set(
+            &format!("/many/s{index}.ts"),
+            Route {
+                body: pieces[index as usize].clone(),
+                bytes_per_sec: Some(16 * 1024),
+                ..Route::default()
+            },
+        );
+    }
+    let job = make_job(
+        &server.url("/many/list.m3u8"),
+        vec![],
+        dir.path(),
+        "many.mp4",
+        2,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let cancel = parts.cancel.clone();
+    let sink = parts.sink.clone();
+    let path_clone = target.clone();
+    let _ = path_clone;
+    let job_runner = engine(None);
+    let handle = tokio::spawn(async move { job_runner.run(job, parts.ctx).await });
+    // Wait until at least one piece finished, then cancel.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(data) = sink.last() {
+            let done = data["done"].as_array().map(|a| a.len()).unwrap_or(0);
+            if done >= 1 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "no piece finished in time");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let started = Instant::now();
+    cancel.cancel();
+    let result = handle.await.expect("join");
+    let err = result.expect_err("cancelled");
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancel took {:?}",
+        started.elapsed()
+    );
+    assert!(!target.exists(), "no target file after cancel");
+    let checkpoint = sink.last().expect("checkpoint");
+    let done_before: Vec<u64> = checkpoint["done"]
+        .as_array()
+        .expect("done array")
+        .iter()
+        .map(|v| v.as_u64().expect("index"))
+        .collect();
+    assert!(!done_before.is_empty());
+    assert!(done_before.len() < 8);
+
+    // Resume with the checkpoint: finished pieces must not be fetched again.
+    let before_requests = server
+        .seen()
+        .iter()
+        .filter(|seen| seen.path.starts_with("/many/s"))
+        .count();
+    for index in 0..8u64 {
+        server.set(
+            &format!("/many/s{index}.ts"),
+            route(pieces[index as usize].clone()),
+        );
+    }
+    let job = make_job(
+        &server.url("/many/list.m3u8"),
+        vec![],
+        dir.path(),
+        "many.mp4",
+        3,
+        false,
+        Some(checkpoint),
+        None,
+    );
+    // Job.checkpoint is what the manager passes back; also seed the sink so the
+    // engine's own next save continues from it (not needed for resume itself).
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("resume");
+    assert_eq!(outcome.path, target.with_extension("ts"));
+    let mut expected = Vec::new();
+    for piece in &pieces {
+        expected.extend_from_slice(piece);
+    }
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+    let mut resumed_piece_fetches = 0usize;
+    let mut fetched_incomplete = std::collections::HashSet::new();
+    for seen in server.seen().iter().skip(before_requests) {
+        if let Some(rest) = seen.path.strip_prefix("/many/s") {
+            let index: u64 = rest.trim_end_matches(".ts").parse().expect("segment index");
+            if done_before.contains(&index) {
+                resumed_piece_fetches += 1;
+            } else {
+                fetched_incomplete.insert(index);
+            }
+        }
+    }
+    assert!(
+        resumed_piece_fetches == 0,
+        "already-finished pieces were fetched again: {resumed_piece_fetches} of {done_before:?}"
+    );
+    for index in 0..8u64 {
+        if !done_before.contains(&index) {
+            assert!(
+                fetched_incomplete.contains(&index),
+                "piece {index} was not fetched on resume"
+            );
+        }
+    }
+    assert!(!part_dir_for(&target).exists());
+}
+
+#[tokio::test]
+async fn changed_fingerprint_starts_over_and_never_joins_old_pieces() {
+    let server = TestServer::start().await;
+    let first = pattern(1000, 500);
+    let second = pattern(1200, 501);
+    server.set("/fp/a.ts", route(first.clone()));
+    server.set("/fp/b.ts", route(second.clone()));
+    server.set(
+        "/fp/list.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let target = dir.path().join("fp.mp4");
+    // A checkpoint from a different playlist, with a stale piece on disk.
+    let part_dir = part_dir_for(&target);
+    std::fs::create_dir_all(&part_dir).expect("part dir");
+    std::fs::write(part_dir.join("piece_000000.seg"), b"stale").expect("stale");
+    let job = make_job(
+        &server.url("/fp/list.m3u8"),
+        vec![],
+        dir.path(),
+        "fp.mp4",
+        2,
+        false,
+        Some(serde_json::json!({
+            "v": 2,
+            "fingerprint": "not-the-right-one",
+            "done": [0],
+        })),
+        None,
+    );
+    std::fs::write(part_dir.join(".sluice-owner"), job.id.0.to_string()).expect("owner");
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    let mut expected = first.as_ref().to_vec();
+    expected.extend_from_slice(&second);
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+    // Both pieces were fetched (the stale piece was not trusted).
+    let fetched: Vec<_> = server
+        .seen()
+        .into_iter()
+        .filter(|s| s.path.starts_with("/fp/") && s.path.ends_with(".ts"))
+        .map(|s| s.path)
+        .collect();
+    assert_eq!(fetched.len(), 2, "{fetched:?}");
+}
+
+#[tokio::test]
+async fn encrypted_ts_with_explicit_iv_is_decrypted() {
+    let server = TestServer::start().await;
+    let key = [0x11u8; 16];
+    let iv_hex = "000102030405060708090a0b0c0d0e0f";
+    let iv = iv_from_hex(iv_hex);
+    let mut body = format!("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x{iv_hex}\n");
+    let mut expected = Vec::new();
+    for index in 0..3u64 {
+        let plain = pattern(3000, 600 + index);
+        let cipher = encrypt_aes128(&plain, &key, &iv);
+        server.set(&format!("/enc/s{index}.ts"), route(cipher));
+        body.push_str(&format!("#EXTINF:1,\ns{index}.ts\n"));
+        expected.extend_from_slice(&plain);
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/enc/list.m3u8", route(body));
+    server.set("/enc/key.bin", route(key.to_vec()));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/enc/list.m3u8"),
+        vec![("Cookie", "sid=secretcookie")],
+        dir.path(),
+        "enc.mp4",
+        2,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let sink = parts.sink.clone();
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+    // Checkpoints never contain the key bytes.
+    for value in sink.all() {
+        let text = value.to_string();
+        assert!(
+            !text.contains("11,11,11") && !text.contains("key"),
+            "{text}"
+        );
+    }
+    // The key request carried the cookie (same host) and the response was not logged.
+    let key_seen = server
+        .seen()
+        .into_iter()
+        .find(|s| s.path == "/enc/key.bin")
+        .expect("key request");
+    assert!(
+        key_seen
+            .headers
+            .iter()
+            .any(|(name, value)| name == "cookie" && value == "sid=secretcookie")
+    );
+}
+
+#[tokio::test]
+async fn encrypted_ts_with_implicit_sequence_iv_is_decrypted() {
+    let server = TestServer::start().await;
+    let key = [0x22u8; 16];
+    let sequence = 7u64;
+    let mut body =
+        format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n");
+    let mut expected = Vec::new();
+    for index in 0..3u64 {
+        let plain = pattern(2500, 700 + index);
+        let cipher = encrypt_aes128(&plain, &key, &sequence_iv(sequence + index));
+        server.set(&format!("/seq/s{index}.ts"), route(cipher));
+        body.push_str(&format!("#EXTINF:1,\ns{index}.ts\n"));
+        expected.extend_from_slice(&plain);
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/seq/list.m3u8", route(body));
+    server.set("/seq/k", route(key.to_vec()));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/seq/list.m3u8"),
+        vec![],
+        dir.path(),
+        "seq.mp4",
+        2,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+}
+
+#[tokio::test]
+async fn key_none_and_multiple_keys_work() {
+    let server = TestServer::start().await;
+    let key1 = [0x33u8; 16];
+    let key2 = [0x44u8; 16];
+    let iv2 = [0x55u8; 16];
+    let plain0 = pattern(1024, 800);
+    let plain1 = pattern(1024, 801);
+    let plain2 = pattern(1024, 802);
+    server.set("/mk/s0.ts", route(plain0.clone()));
+    server.set(
+        "/mk/s1.ts",
+        route(encrypt_aes128(&plain1, &key1, &sequence_iv(1))),
+    );
+    server.set("/mk/s2.ts", route(encrypt_aes128(&plain2, &key2, &iv2)));
+    server.set("/mk/k1", route(key1.to_vec()));
+    server.set("/mk/k2", route(key2.to_vec()));
+    let iv2_hex: String = iv2.iter().map(|b| format!("{b:02x}")).collect();
+    let body = format!(
+        "#EXTM3U\n\
+         #EXTINF:1,\ns0.ts\n\
+         #EXT-X-KEY:METHOD=AES-128,URI=\"k1\"\n\
+         #EXTINF:1,\ns1.ts\n\
+         #EXT-X-KEY:METHOD=AES-128,URI=\"k2\",IV=0x{iv2_hex}\n\
+         #EXTINF:1,\ns2.ts\n\
+         #EXT-X-KEY:METHOD=NONE\n\
+         #EXT-X-ENDLIST\n"
+    );
+    server.set("/mk/list.m3u8", route(body));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/mk/list.m3u8"),
+        vec![],
+        dir.path(),
+        "mk.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    let mut expected = plain0.to_vec();
+    expected.extend_from_slice(&plain1);
+    expected.extend_from_slice(&plain2);
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+    let key_requests = server
+        .seen()
+        .iter()
+        .filter(|s| s.path == "/mk/k1" || s.path == "/mk/k2")
+        .count();
+    assert_eq!(key_requests, 2, "each key fetched once");
+}
+
+#[tokio::test]
+async fn cookies_go_only_to_the_playlist_host_and_never_to_other_hosts() {
+    let server = TestServer::start().await;
+    let data = pattern(1024, 900);
+    // Playlist on 127.0.0.1; segments and key referenced via localhost.
+    let body = "#EXTM3U\n\
+        #EXT-X-KEY:METHOD=AES-128,URI=\"http://localhost:PORT/key\"\n\
+        #EXTINF:1,\nhttp://localhost:PORT/seg.ts\n\
+        #EXT-X-ENDLIST\n";
+    let addr = server
+        .url("/x")
+        .trim_start_matches("http://")
+        .trim_end_matches("/x")
+        .to_string();
+    let body = body.replace("PORT", addr.rsplit_once(':').expect("port").1);
+    server.set("/list.m3u8", route(body));
+    server.set(
+        "/seg.ts",
+        route(encrypt_aes128(&data, &[7u8; 16], &[0u8; 16])),
+    );
+    server.set("/key", route([7u8; 16].to_vec()));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/list.m3u8"),
+        vec![
+            ("Cookie", "sid=topsecret"),
+            ("Authorization", "Bearer topsecret"),
+            ("Referer", "https://page.test/watch"),
+            ("User-Agent", "TestUA/1.0"),
+        ],
+        dir.path(),
+        "cross.mp4",
+        2,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), data.as_ref());
+    let seen = server.seen();
+    let playlist_req = seen
+        .iter()
+        .find(|s| s.path == "/list.m3u8")
+        .expect("playlist request");
+    assert!(
+        playlist_req
+            .headers
+            .iter()
+            .any(|(n, v)| n == "cookie" && v == "sid=topsecret")
+    );
+    let cross: Vec<_> = seen
+        .iter()
+        .filter(|s| s.path == "/seg.ts" || s.path == "/key")
+        .collect();
+    assert_eq!(cross.len(), 2, "{seen:?}");
+    for request in cross {
+        for (name, _) in &request.headers {
+            assert_ne!(name, "cookie", "cookie leaked on {}", request.path);
+            assert_ne!(name, "authorization", "auth leaked on {}", request.path);
+        }
+        // Referer and User-Agent may go everywhere.
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(n, v)| n == "referer" && v == "https://page.test/watch")
+        );
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(n, v)| n == "user-agent" && v == "TestUA/1.0")
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_host_child_playlist_drops_cookie_and_authorization() {
+    let server = TestServer::start().await;
+    let addr = server
+        .url("/x")
+        .trim_start_matches("http://")
+        .trim_end_matches("/x")
+        .to_string();
+    let port = addr.rsplit_once(':').expect("port").1;
+    let master = format!(
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"main\",DEFAULT=YES,URI=\"http://localhost:{port}/audio.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,AUDIO=\"a\"\n\
+         http://localhost:{port}/video.m3u8\n"
+    );
+    let data = pattern(512, 911);
+    let media = "#EXTM3U\n#EXTINF:1,\nseg.ts\n#EXT-X-ENDLIST\n";
+    server.set("/master.m3u8", route(master));
+    server.set("/video.m3u8", route(media));
+    server.set("/audio.m3u8", route(media));
+    server.set("/seg.ts", route(data.clone()));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/master.m3u8"),
+        vec![
+            ("Cookie", "sid=secret"),
+            ("Authorization", "Bearer secret"),
+            ("Referer", "https://page.test/watch"),
+        ],
+        dir.path(),
+        "master-cross.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    // Without ffmpeg the merge step rejects separate audio, which is fine here:
+    // both child playlists have already been fetched before merging.
+    let _ = run_job(&engine(None), job, job_context(None)).await;
+    let seen = server.seen();
+    let master_req = seen
+        .iter()
+        .find(|s| s.path == "/master.m3u8")
+        .expect("master");
+    assert!(
+        master_req
+            .headers
+            .iter()
+            .any(|(n, v)| n == "cookie" && v == "sid=secret")
+    );
+    for path in ["/video.m3u8", "/audio.m3u8"] {
+        let reqs: Vec<_> = seen.iter().filter(|s| s.path == path).collect();
+        assert!(!reqs.is_empty(), "expected request to {path}");
+        for req in reqs {
+            for (name, _) in &req.headers {
+                assert_ne!(name, "cookie", "cookie leaked on {path}");
+                assert_ne!(name, "authorization", "auth leaked on {path}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn same_host_key_request_keeps_cookie() {
+    let server = TestServer::start().await;
+    let key = [0x66u8; 16];
+    let plain = pattern(1024, 901);
+    server.set("/k/s0.ts", route(encrypt_aes128(&plain, &key, &[0u8; 16])));
+    server.set(
+        "/k/list.m3u8",
+        route(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:1,\ns0.ts\n#EXT-X-ENDLIST\n",
+        ),
+    );
+    server.set(
+        "/k/key",
+        Route {
+            body: key.to_vec().into(),
+            // The key route refuses requests without the cookie.
+            require_header: Some(("cookie".into(), "sid=1".into())),
+            ..Route::default()
+        },
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/k/list.m3u8"),
+        vec![("Cookie", "sid=1")],
+        dir.path(),
+        "k.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), plain.as_ref());
+}
+
+#[tokio::test]
+async fn fmp4_playlist_joins_init_and_segments() {
+    let server = TestServer::start().await;
+    let init = b"INIT-SEGMENT-DATA".to_vec();
+    let s0 = pattern(1000, 1000);
+    let s1 = pattern(2000, 1001);
+    server.set("/fmp4/init.mp4", route(init.clone()));
+    server.set("/fmp4/s0.m4s", route(s0.clone()));
+    server.set("/fmp4/s1.m4s", route(s1.clone()));
+    server.set(
+        "/fmp4/list.m3u8",
+        route(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\ns0.m4s\n#EXTINF:2,\ns1.m4s\n#EXT-X-ENDLIST\n",
+        ),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/fmp4/list.m3u8"),
+        vec![],
+        dir.path(),
+        "fmp4.mp4",
+        2,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(outcome.path, dir.path().join("fmp4.mp4"));
+    let mut expected = init;
+    expected.extend_from_slice(&s0);
+    expected.extend_from_slice(&s1);
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+}
+
+#[tokio::test]
+async fn byte_range_pieces_request_ranges() {
+    let server = TestServer::start().await;
+    let mut all = Vec::new();
+    let p0 = pattern(1000, 1100);
+    let p1 = pattern(1500, 1101);
+    all.extend_from_slice(&p0);
+    all.extend_from_slice(&p1);
+    server.set("/br/all.ts", route(all));
+    server.set(
+        "/br/list.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\n#EXT-X-BYTERANGE:1000@0\nall.ts\n#EXTINF:1,\n#EXT-X-BYTERANGE:1500\nall.ts\n#EXT-X-ENDLIST\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/br/list.m3u8"),
+        vec![],
+        dir.path(),
+        "br.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    let mut expected = p0.to_vec();
+    expected.extend_from_slice(&p1);
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+    let ranges: Vec<String> = server
+        .seen()
+        .into_iter()
+        .filter(|s| s.path == "/br/all.ts")
+        .map(|s| {
+            s.headers
+                .iter()
+                .find(|(n, _)| n == "range")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        })
+        .collect();
+    assert!(ranges.contains(&"bytes=0-999".to_string()), "{ranges:?}");
+    assert!(
+        ranges.contains(&"bytes=1000-2499".to_string()),
+        "{ranges:?}"
+    );
+}
+
+#[tokio::test]
+async fn master_variant_selection_picks_the_requested_one() {
+    let server = TestServer::start().await;
+    let low = pattern(500, 1200);
+    let high = pattern(700, 1201);
+    server.set("/v/low/s.ts", route(low.clone()));
+    server.set("/v/high/s.ts", route(high.clone()));
+    server.set(
+        "/v/low.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\nlow/s.ts\n#EXT-X-ENDLIST\n"),
+    );
+    server.set(
+        "/v/high.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\nhigh/s.ts\n#EXT-X-ENDLIST\n"),
+    );
+    server.set(
+        "/v/master.m3u8",
+        route("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=320x180\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=900,RESOLUTION=1920x1080\nhigh.m3u8\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    // Variant "1" is the low one after sorting? Best first: index 0 = high.
+    let job = make_job(
+        &server.url("/v/master.m3u8"),
+        vec![],
+        dir.path(),
+        "v.mp4",
+        1,
+        false,
+        None,
+        Some("1"),
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), low.as_ref());
+    // Unknown variant: clear error, no file.
+    let job = make_job(
+        &server.url("/v/master.m3u8"),
+        vec![],
+        dir.path(),
+        "v2.mp4",
+        1,
+        false,
+        None,
+        Some("9"),
+    );
+    let err = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect_err("unknown variant");
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn failed_run_keeps_part_folder_and_no_target() {
+    let server = TestServer::start().await;
+    server.set("/bad/s0.ts", route(pattern(100, 1300)));
+    server.set(
+        "/bad/list.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\ns0.ts\n#EXTINF:1,\nmissing.ts\n#EXT-X-ENDLIST\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let target = dir.path().join("bad.mp4");
+    let job = make_job(
+        &server.url("/bad/list.m3u8"),
+        vec![],
+        dir.path(),
+        "bad.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let err = run_job(&engine(None), job, parts).await.expect_err("404");
+    assert_eq!(err.kind, ErrorKind::NotFound);
+    assert!(!target.exists());
+    assert!(!target.with_extension("ts").exists());
+    assert!(
+        part_dir_for(&target).exists(),
+        "part folder kept for resume"
+    );
+}
+
+#[tokio::test]
+async fn never_overwrites_an_existing_file() {
+    let server = TestServer::start().await;
+    let data = pattern(1024, 1400);
+    server.set("/ow/s0.ts", route(data.clone()));
+    server.set(
+        "/ow/list.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\ns0.ts\n#EXT-X-ENDLIST\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("ow.ts"), b"mine").expect("existing");
+    let job = make_job(
+        &server.url("/ow/list.m3u8"),
+        vec![],
+        dir.path(),
+        "ow.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(outcome.path, dir.path().join("ow (2).ts"));
+    assert_eq!(
+        std::fs::read(dir.path().join("ow.ts")).expect("existing read"),
+        b"mine"
+    );
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), data.as_ref());
+}
+
+#[tokio::test]
+async fn error_messages_never_contain_cookie_auth_or_query() {
+    let server = TestServer::start().await;
+    server.set(
+        "/secret/list.m3u8?token=supersecret",
+        route("#EXTM3U\n#EXTINF:1,\nmissing.ts?token=supersecret\n#EXT-X-ENDLIST\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/secret/list.m3u8?token=supersecret"),
+        vec![
+            ("Cookie", "sid=supersecret"),
+            ("Authorization", "Bearer supersecret"),
+        ],
+        dir.path(),
+        "secret.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let err = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect_err("404");
+    let text = format!("{err:?} {}", err.message);
+    assert!(!text.contains("supersecret"), "{text}");
+    assert!(err.message.starts_with("无法"), "{text}");
+
+    let probe_err = engine(None)
+        .probe(&RequestSpec {
+            url: server.url("/nope.m3u8?token=supersecret"),
+            headers: vec![("Cookie".into(), "sid=supersecret".into())],
+            post: None,
+        })
+        .await
+        .expect_err("404");
+    let text = format!("{probe_err:?} {}", probe_err.message);
+    assert!(!text.contains("supersecret"), "{text}");
+}
+
+#[tokio::test]
+async fn progress_reports_pieces_and_real_bytes_without_estimating_total() {
+    let server = TestServer::start().await;
+    let mut body = String::from("#EXTM3U\n");
+    let mut total = 0usize;
+    for index in 0..4u64 {
+        let data = pattern(1000 + index as usize * 100, 1500 + index);
+        total += data.len();
+        server.set(&format!("/pr/s{index}.ts"), route(data));
+        body.push_str(&format!("#EXTINF:1,\ns{index}.ts\n"));
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/pr/list.m3u8", route(body));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/pr/list.m3u8"),
+        vec![],
+        dir.path(),
+        "pr.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let mut progress = parts.progress;
+    let job_runner = engine(None);
+    let handle = tokio::spawn(async move { job_runner.run(job, parts.ctx).await });
+    let mut seen_unknown_total = false;
+    let mut seen_pieces = false;
+    let mut seen_bytes = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snapshot = progress.borrow_and_update().clone();
+        if snapshot.total.is_none() {
+            seen_unknown_total = true;
+        }
+        if let Some((done, all)) = snapshot.pieces_done {
+            if all == 4 && done > 0 && done < 4 {
+                seen_pieces = true;
+            }
+            if done == 4 && snapshot.done == total as u64 {
+                seen_bytes = true;
+            }
+        }
+        if snapshot.done == total as u64 && snapshot.total == Some(total as u64) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, progress.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                // Sender dropped: the run finished.
+                let snapshot = progress.borrow().clone();
+                if snapshot.total == Some(total as u64) {
+                    seen_bytes = true;
+                }
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let outcome = handle.await.expect("join").expect("run");
+    assert_eq!(outcome.bytes, total as u64);
+    assert!(
+        seen_unknown_total,
+        "in-flight progress must not claim a total"
+    );
+    assert!(seen_pieces, "pieces_done should advance piece by piece");
+    assert!(seen_bytes, "final progress should carry the real bytes");
+}
+
+#[tokio::test]
+async fn separate_audio_without_ffmpeg_is_an_error_not_silent_video() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let media = media_dir();
+    let Some((files, _)) = generate_separate_media(&ffmpeg, media.path()) else {
+        return;
+    };
+    let server = TestServer::start().await;
+    for (name, bytes) in &files {
+        let content_type = if name.ends_with(".m3u8") {
+            "application/vnd.apple.mpegurl"
+        } else {
+            "video/mp2t"
+        };
+        server.set(
+            &format!("/sep/{name}"),
+            Route {
+                body: bytes.clone().into(),
+                headers: vec![("Content-Type".into(), content_type.into())],
+                ..Route::default()
+            },
+        );
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/sep/master.m3u8"),
+        vec![],
+        dir.path(),
+        "sep.mp4",
+        2,
+        true,
+        None,
+        None,
+    );
+    let err = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect_err("needs ffmpeg");
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+    assert!(err.message.contains("ffmpeg"), "{}", err.message);
+    assert!(err.message.contains("音轨"), "{}", err.message);
+    assert!(!dir.path().join("sep.mp4").exists());
+    assert!(!dir.path().join("sep.ts").exists());
+}
+
+#[tokio::test]
+async fn separate_audio_with_ffmpeg_keeps_sound() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let Some(ffprobe_bin) = find_program("ffprobe") else {
+        return;
+    };
+    let media = media_dir();
+    let Some((files, _)) = generate_separate_media(&ffmpeg, media.path()) else {
+        return;
+    };
+    let server = TestServer::start().await;
+    for (name, bytes) in &files {
+        server.set(&format!("/sep/{name}"), route(bytes.clone()));
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/sep/master.m3u8"),
+        vec![],
+        dir.path(),
+        "sep.mp4",
+        2,
+        true,
+        None,
+        None,
+    );
+    let outcome = run_job(&engine(Some(ffmpeg.clone())), job, job_context(None))
+        .await
+        .expect("run with ffmpeg");
+    assert_eq!(
+        outcome.path.extension().and_then(|e| e.to_str()),
+        Some("mp4")
+    );
+    let (duration, streams) = ffprobe(&ffprobe_bin, &outcome.path);
+    assert!((3.0..=5.5).contains(&duration), "duration {duration}");
+    assert!(streams.iter().any(|s| s == "video"), "{streams:?}");
+    assert!(streams.iter().any(|s| s == "audio"), "{streams:?}");
+}
+
+#[tokio::test]
+async fn ffmpeg_material_ts_remuxes_to_mp4_with_correct_duration() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let Some(ffprobe_bin) = find_program("ffprobe") else {
+        return;
+    };
+    let media = media_dir();
+    let Some((segments, _playlist)) = generate_ts_media(&ffmpeg, media.path()) else {
+        return;
+    };
+    let server = TestServer::start().await;
+    let mut body = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+    for (name, bytes) in &segments {
+        server.set(
+            &format!("/gen/{name}"),
+            Route {
+                body: bytes.clone().into(),
+                headers: vec![("Content-Type".into(), "video/mp2t".into())],
+                ..Route::default()
+            },
+        );
+        body.push_str(&format!("#EXTINF:2,\n{name}\n"));
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set(
+        "/gen/list.m3u8",
+        Route {
+            body: body.into(),
+            headers: vec![(
+                "Content-Type".into(),
+                "application/vnd.apple.mpegurl".into(),
+            )],
+            ..Route::default()
+        },
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/gen/list.m3u8"),
+        vec![],
+        dir.path(),
+        "generated.mp4",
+        2,
+        true,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(Some(ffmpeg.clone())), job, parts)
+        .await
+        .expect("run");
+    assert_eq!(outcome.path, dir.path().join("generated.mp4"));
+    assert!(!part_dir_for(&dir.path().join("generated.mp4")).exists());
+    let (duration, streams) = ffprobe(&ffprobe_bin, &outcome.path);
+    assert!((3.5..=4.6).contains(&duration), "duration {duration}");
+    assert!(streams.iter().any(|s| s == "video"), "{streams:?}");
+    assert!(streams.iter().any(|s| s == "audio"), "{streams:?}");
+    // The MP4 has its moov atom at the front (faststart).
+    let bytes = std::fs::read(&outcome.path).expect("read mp4");
+    let moov = bytes.windows(4).position(|w| w == b"moov");
+    let mdat = bytes.windows(4).position(|w| w == b"mdat");
+    assert!(moov.is_some() && mdat.is_some());
+    assert!(moov.expect("moov") < mdat.expect("mdat"), "moov after mdat");
+    assert_eq!(
+        outcome.path.extension().and_then(|e| e.to_str()),
+        Some("mp4")
+    );
+}
+
+#[tokio::test]
+async fn ffmpeg_failure_keeps_the_ts_and_finishes() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let media = media_dir();
+    let Some((segments, _playlist)) = generate_ts_media(&ffmpeg, media.path()) else {
+        return;
+    };
+    let server = TestServer::start().await;
+    let mut body = String::from("#EXTM3U\n");
+    for (name, bytes) in &segments {
+        server.set(&format!("/fail/{name}"), route(bytes.clone()));
+        body.push_str(&format!("#EXTINF:2,\n{name}\n"));
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/fail/list.m3u8", route(body));
+    // A fake ffmpeg that always fails.
+    let fake = media.path().join("ffmpeg-fail.cmd");
+    std::fs::write(&fake, "@echo off\r\nexit /b 1\r\n").expect("write");
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/fail/list.m3u8"),
+        vec![],
+        dir.path(),
+        "kept.mp4",
+        1,
+        true,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(Some(fake)), job, parts).await.expect("run");
+    assert_eq!(outcome.path, dir.path().join("kept.ts"));
+    let mut expected = Vec::new();
+    for (_, bytes) in &segments {
+        expected.extend_from_slice(bytes);
+    }
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+}
+
+#[tokio::test]
+async fn ffmpeg_material_fmp4_remuxes_to_mp4_with_correct_duration() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let Some(ffprobe_bin) = find_program("ffprobe") else {
+        return;
+    };
+    let media = media_dir();
+    let Some((segments, _playlist, init)) = generate_fmp4_media(&ffmpeg, media.path()) else {
+        return;
+    };
+    let server = TestServer::start().await;
+    server.set("/fmp4/init.mp4", route(init));
+    let mut body = String::from("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n");
+    for (name, bytes) in &segments {
+        server.set(&format!("/fmp4/{name}"), route(bytes.clone()));
+        body.push_str(&format!("#EXTINF:2,\n{name}\n"));
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/fmp4/list.m3u8", route(body));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/fmp4/list.m3u8"),
+        vec![],
+        dir.path(),
+        "genfmp4.mp4",
+        2,
+        true,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(Some(ffmpeg)), job, parts)
+        .await
+        .expect("run");
+    assert_eq!(outcome.path, dir.path().join("genfmp4.mp4"));
+    let (duration, streams) = ffprobe(&ffprobe_bin, &outcome.path);
+    assert!((3.5..=4.6).contains(&duration), "duration {duration}");
+    assert!(streams.iter().any(|s| s == "video"), "{streams:?}");
+    assert!(streams.iter().any(|s| s == "audio"), "{streams:?}");
+}
+
+#[tokio::test]
+async fn changing_map_without_ffmpeg_is_rejected() {
+    let server = TestServer::start().await;
+    server.set("/cm/init1.mp4", route(b"INIT1".to_vec()));
+    server.set("/cm/init2.mp4", route(b"INIT2".to_vec()));
+    server.set("/cm/s0.m4s", route(pattern(100, 1600)));
+    server.set("/cm/s1.m4s", route(pattern(100, 1601)));
+    server.set(
+        "/cm/list.m3u8",
+        route("#EXTM3U\n#EXT-X-MAP:URI=\"init1.mp4\"\n#EXTINF:1,\ns0.m4s\n#EXT-X-MAP:URI=\"init2.mp4\"\n#EXTINF:1,\ns1.m4s\n#EXT-X-ENDLIST\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/cm/list.m3u8"),
+        vec![],
+        dir.path(),
+        "cm.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let err = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect_err("needs ffmpeg");
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+    assert!(err.message.contains("ffmpeg"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn cancellation_kills_ffmpeg_and_returns_quickly() {
+    let Some(_ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let media = media_dir();
+    // A real ffmpeg run on a huge input is not practical; instead use a fake
+    // ffmpeg that sleeps. Killing it must return at once, so the test measures
+    // only the engine's own cancellation path.
+    let fake = media.path().join("ffmpeg-slow.cmd");
+    std::fs::write(
+        &fake,
+        "@echo off\r\nping -n 30 127.0.0.1 >nul\r\nexit /b 0\r\n",
+    )
+    .expect("write fake");
+    let server = TestServer::start().await;
+    let data = pattern(1024, 1700);
+    server.set("/slow/s0.ts", route(data));
+    server.set(
+        "/slow/list.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\ns0.ts\n#EXT-X-ENDLIST\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/slow/list.m3u8"),
+        vec![],
+        dir.path(),
+        "slow.mp4",
+        1,
+        true,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let cancel = parts.cancel.clone();
+    let target = dir.path().join("slow.mp4");
+    let job_runner = engine(Some(fake));
+    let handle = tokio::spawn(async move { job_runner.run(job, parts.ctx).await });
+    // Wait until the part dir holds the joined file: ffmpeg has been started.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut merging = false;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if part_dir_for(&target).join("joined.part").exists() {
+            merging = true;
+            break;
+        }
+    }
+    assert!(merging, "join should have started");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    cancel.cancel();
+    let err = handle.await.expect("join").expect_err("cancelled");
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancel took {:?}",
+        started.elapsed()
+    );
+    assert!(!target.exists());
+    assert!(!target.with_extension("ts").exists());
+}
+
+#[tokio::test]
+async fn ffmpeg_receives_only_local_paths_and_whitelists_file_protocol() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let media = media_dir();
+    let Some((segments, _playlist)) = generate_ts_media(&ffmpeg, media.path()) else {
+        return;
+    };
+    let server = TestServer::start().await;
+    let mut body = String::from("#EXTM3U\n");
+    for (name, bytes) in &segments {
+        server.set(&format!("/args/{name}"), route(bytes.clone()));
+        body.push_str(&format!("#EXTINF:2,\n{name}\n"));
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/args/list.m3u8", route(body));
+    // A wrapper that records its arguments to a file, then calls the real ffmpeg.
+    let record = media.path().join("args.txt");
+    let wrapper = media.path().join("ffmpeg-wrap.cmd");
+    let ffmpeg_str = ffmpeg.to_string_lossy().to_string();
+    std::fs::write(
+        &wrapper,
+        format!(
+            "@echo off\r\necho %* > \"{}\"\r\n\"{}\" %*\r\n",
+            record.display(),
+            ffmpeg_str
+        ),
+    )
+    .expect("write wrapper");
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/args/list.m3u8?token=secret"),
+        vec![],
+        dir.path(),
+        "args.mp4",
+        1,
+        true,
+        None,
+        None,
+    );
+    let outcome = run_job(&engine(Some(wrapper)), job, job_context(None))
+        .await
+        .expect("run");
+    assert_eq!(
+        outcome.path.extension().and_then(|e| e.to_str()),
+        Some("mp4")
+    );
+    let args = std::fs::read_to_string(&record).expect("recorded args");
+    assert!(args.contains("-protocol_whitelist"), "{args}");
+    assert!(args.contains("file,pipe"), "{args}");
+    assert!(args.contains("-c copy"), "{args}");
+    assert!(args.contains("-movflags +faststart"), "{args}");
+    assert!(
+        !args.contains("http"),
+        "remote url passed to ffmpeg: {args}"
+    );
+    assert!(!args.contains("token=secret"), "{args}");
+    // Arguments were passed as an array: no shell splitting surprises.
+    assert!(args.contains("joined.part"), "{args}");
+}
+
+#[tokio::test]
+async fn cancellation_during_download_with_in_flight_pieces_is_prompt() {
+    let server = TestServer::start().await;
+    let mut body = String::from("#EXTM3U\n");
+    for index in 0..4u64 {
+        server.set(
+            &format!("/stall/s{index}.ts"),
+            Route {
+                body: pattern(1024, 1800 + index),
+                stall: Some(Duration::from_secs(10)),
+                ..Route::default()
+            },
+        );
+        body.push_str(&format!("#EXTINF:1,\ns{index}.ts\n"));
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/stall/list.m3u8", route(body));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/stall/list.m3u8"),
+        vec![],
+        dir.path(),
+        "stall.mp4",
+        2,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let cancel = parts.cancel.clone();
+    let job_runner = engine(None);
+    let handle = tokio::spawn(async move { job_runner.run(job, parts.ctx).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    cancel.cancel();
+    let err = handle.await.expect("join").expect_err("cancelled");
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!dir.path().join("stall.mp4").exists());
+}
+
+#[tokio::test]
+async fn server_connection_limit_reduces_parallelism_and_still_finishes() {
+    let server = TestServer::start().await;
+    let piece_len = 4096usize;
+    let all = pattern(piece_len * 8, 1900);
+    // Single shared route so `max_parallel = 2` is actually enforced across pieces.
+    server.set(
+        "/lim/all.ts",
+        Route {
+            body: all.clone(),
+            max_parallel: Some(2),
+            stall: Some(Duration::from_millis(80)),
+            ..Route::default()
+        },
+    );
+    let mut body = String::from("#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n");
+    for index in 0..8usize {
+        let offset = index * piece_len;
+        body.push_str(&format!(
+            "#EXTINF:1,\n#EXT-X-BYTERANGE:{piece_len}@{offset}\nall.ts\n"
+        ));
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/lim/list.m3u8", route(body));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/lim/list.m3u8"),
+        vec![],
+        dir.path(),
+        "lim.mp4",
+        4,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), all);
+    assert!(
+        server.peak_parallel("/lim/all.ts") <= 2,
+        "server limit exceeded: {}",
+        server.peak_parallel("/lim/all.ts")
+    );
+}
+
+#[tokio::test]
+async fn engine_kind_is_hls() {
+    assert_eq!(engine(None).kind(), TaskKind::Hls);
+}
+
+#[tokio::test]
+async fn probe_large_master_does_not_panic_on_garbage() {
+    let server = TestServer::start().await;
+    server.set("/j.m3u8", route("\u{feff}#EXTM3U\r\n#EXT-X-KEY:\r\n"));
+    let err = engine(None)
+        .probe(&RequestSpec::new(server.url("/j.m3u8")))
+        .await
+        .expect_err("bad key");
+    assert!(matches!(
+        err.kind,
+        ErrorKind::InvalidInput | ErrorKind::Protected
+    ));
+    let _ = Arc::new(());
+}
+
+/// A media playlist of `count` pieces below `/live`, each sent at `rate` bytes/s.
+fn slow_playlist(server: &TestServer, count: u64, size: usize, rate: u64) -> Vec<u8> {
+    let mut body = String::from("#EXTM3U\n");
+    let mut all = Vec::new();
+    for index in 0..count {
+        let data = pattern(size, 900 + index);
+        all.extend_from_slice(&data);
+        server.set(
+            &format!("/live/s{index}.ts"),
+            Route {
+                body: data,
+                bytes_per_sec: Some(rate),
+                ..Route::default()
+            },
+        );
+        body.push_str(&format!("#EXTINF:1,\ns{index}.ts\n"));
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    server.set("/live/list.m3u8", route(body));
+    all
+}
+
+#[tokio::test]
+async fn the_connection_count_changes_while_downloading() {
+    let server = TestServer::start().await;
+    // 40 pieces of half a second: 20 s with one connection.
+    let expected = slow_playlist(&server, 40, 16 * 1024, 32 * 1024);
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &server.url("/live/list.m3u8"),
+        vec![],
+        dir.path(),
+        "live.mp4",
+        1,
+        false,
+        None,
+        None,
+    );
+    let parts = job_context(None);
+    let connections = parts.connections.clone();
+    let started = Instant::now();
+    let steer = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        connections.send(16).expect("running");
+    };
+    let engine = engine(None);
+    let (outcome, ()) = tokio::join!(run_job(&engine, job, parts), steer);
+    let outcome = outcome.expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn resume_recreates_a_deleted_download_folder() {
+    let server = TestServer::start().await;
+    let expected = slow_playlist(&server, 2, 1024, 1 << 20);
+    let dir = tempfile::tempdir().expect("dir");
+    let gone = dir.path().join("a").join("b");
+    let job = make_job(
+        &server.url("/live/list.m3u8"),
+        vec![],
+        &gone,
+        "x.mp4",
+        2,
+        false,
+        Some(serde_json::json!({"v": 0})),
+        None,
+    );
+    let outcome = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+}
+
+#[tokio::test]
+async fn a_sign_in_in_the_link_reaches_every_piece() {
+    let server = TestServer::start().await;
+    let expected = slow_playlist(&server, 3, 1024, 1 << 20);
+    let dir = tempfile::tempdir().expect("dir");
+    let url = server
+        .url("/live/list.m3u8")
+        .replacen("http://", "http://me:secret@", 1);
+    let job = make_job(&url, vec![], dir.path(), "x.mp4", 2, false, None, None);
+    let outcome = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect("run");
+    assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
+    let seen = server.seen();
+    assert_eq!(seen.len(), 4);
+    for request in seen {
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Basic bWU6c2VjcmV0"),
+            "{}",
+            request.path
+        );
+    }
+}

@@ -1,0 +1,245 @@
+//! Chrome native messaging framing and command forwarding for `sluice-host`.
+
+use std::io::{self, Read};
+
+use serde_json::Value;
+use sluice_core::protocol::{Capture, Command, Envelope, PROTOCOL_VERSION, Reply};
+use sluice_core::{Error, ErrorKind, TaskId};
+use sluice_ipc::Client;
+
+use crate::backend;
+use crate::ids::EXTENSION_ID;
+use crate::native::Disposition;
+use crate::output;
+
+/// Largest message we send to Chrome.
+pub const MAX_OUTGOING: usize = 1024 * 1024;
+/// Largest message we accept from Chrome.
+pub const MAX_INCOMING: usize = 4 * 1024 * 1024;
+
+/// Reads one native-messaging frame from stdin:
+/// 4 native-endian length bytes followed by that many UTF-8 JSON bytes.
+/// Returns `None` at end of stream, on a truncated frame, or when the
+/// declared length exceeds `MAX_INCOMING`.
+pub fn read_frame() -> Option<Vec<u8>> {
+    read_frame_from(&mut io::stdin().lock())
+}
+
+pub fn read_frame_from<R: Read>(reader: &mut R) -> Option<Vec<u8>> {
+    let mut header = [0u8; 4];
+    if !read_exact_or_eof(reader, &mut header) {
+        return None;
+    }
+    let len = u32::from_ne_bytes(header) as usize;
+    if len == 0 || len > MAX_INCOMING {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    if !read_exact_or_eof(reader, &mut body) {
+        return None;
+    }
+    Some(body)
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> bool {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => return false,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Writes one frame; refuses anything above `MAX_OUTGOING`.
+pub fn write_frame<W: io::Write>(writer: &mut W, body: &[u8]) -> io::Result<()> {
+    if body.is_empty() || body.len() > MAX_OUTGOING {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message exceeds the 1 MiB limit",
+        ));
+    }
+    writer.write_all(&(body.len() as u32).to_ne_bytes())?;
+    writer.write_all(body)
+}
+
+/// Frames `value` as JSON; `None` if serialization fails or the body would
+/// exceed `MAX_OUTGOING`.
+pub fn encode_json<T: serde::Serialize>(value: &T) -> Option<Vec<u8>> {
+    let body = serde_json::to_vec(value).ok()?;
+    if body.is_empty() || body.len() > MAX_OUTGOING {
+        return None;
+    }
+    Some(body)
+}
+
+/// True when the first command-line argument names our extension:
+/// `chrome-extension://<ID>/` or the bare `<ID>`.
+pub fn origin_allowed(origin: &str) -> bool {
+    if let Some(rest) = origin.strip_prefix("chrome-extension://") {
+        let id = rest.strip_suffix('/').unwrap_or(rest);
+        return id == EXTENSION_ID && !id.contains('/');
+    }
+    origin == EXTENSION_ID
+}
+
+fn reply_error(seq: u64, error: Error) -> Value {
+    let envelope = Envelope {
+        seq,
+        body: Reply::Error { error },
+    };
+    serde_json::to_value(envelope).unwrap_or(Value::Null)
+}
+
+fn rejected(seq: u64, message: &str) -> Value {
+    reply_error(
+        seq,
+        Error::new(ErrorKind::InvalidInput, format!("拒绝执行：{message}")),
+    )
+}
+
+/// True for an `http(s)://host...` address without spaces or control characters.
+pub fn safe_http_url(url: &str) -> bool {
+    let rest = strip_scheme(url, "https://").or_else(|| strip_scheme(url, "http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    !rest[..host_end].is_empty() && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn strip_scheme<'a>(url: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = url.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &url[prefix.len()..])
+}
+
+/// One native-messaging session: parses frames, enforces the command
+/// whitelist and forwards allowed commands to one handshaken `ipc::Client`.
+pub struct Host {
+    client: Option<Client>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Host {
+    pub fn new() -> Self {
+        Self { client: None }
+    }
+
+    async fn connected(&mut self) -> Result<&Client, Error> {
+        if self.client.is_none() {
+            let client = backend::connect_direct().await?;
+            self.client = Some(client);
+        }
+        match self.client.as_ref() {
+            Some(client) => Ok(client),
+            None => Err(backend::not_running_error()),
+        }
+    }
+
+    async fn forward(&mut self, command: Command) -> Result<Reply, Error> {
+        let result = match self.connected().await {
+            Ok(client) => client.request(command).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &result
+            && error.kind == ErrorKind::Io
+        {
+            self.client = None;
+        }
+        result
+    }
+
+    /// Handles one frame received from Chrome. Never panics on bad input.
+    pub async fn handle_frame(&mut self, frame: &[u8]) -> Disposition {
+        let Ok(text) = std::str::from_utf8(frame) else {
+            return Disposition::Silent;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            return Disposition::Silent;
+        };
+        let Some(object) = value.as_object() else {
+            return Disposition::Silent;
+        };
+        let seq = object.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        let Some(cmd) = object.get("cmd").and_then(Value::as_str) else {
+            return encode_disposition(&rejected(seq, "缺少命令类型"));
+        };
+        let result: Result<Reply, Error> = match cmd {
+            "hello" => {
+                let version = object.get("version").and_then(Value::as_u64).unwrap_or(0);
+                if version != u64::from(PROTOCOL_VERSION) {
+                    return encode_error(
+                        seq,
+                        Error::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "无法连接：协议版本 {version} 不受支持，需要 {PROTOCOL_VERSION}"
+                            ),
+                        ),
+                    );
+                }
+                self.forward(Command::Hello {
+                    version: PROTOCOL_VERSION,
+                })
+                .await
+            }
+            "capture" => match serde_json::from_value::<Capture>(
+                object.get("capture").cloned().unwrap_or(Value::Null),
+            ) {
+                Ok(capture) if safe_http_url(&capture.request.url) => {
+                    self.forward(Command::Capture { capture }).await
+                }
+                Ok(_) => Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "无法使用这个链接：只支持 http 和 https 的完整地址",
+                )),
+                Err(_) => Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "无法执行：capture 格式不正确",
+                )),
+            },
+            "get" => match object.get("id").and_then(Value::as_u64) {
+                Some(id) => self.forward(Command::Get { id: TaskId(id) }).await,
+                None => Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "无法执行：缺少任务编号",
+                )),
+            },
+            "show_window" => self.forward(Command::ShowWindow).await,
+            other => {
+                return encode_disposition(&rejected(seq, &format!("不支持的命令 {other}")));
+            }
+        };
+        match result {
+            Ok(reply) => encode_reply(seq, output::sanitize_reply(reply)),
+            Err(error) => encode_error(seq, error),
+        }
+    }
+}
+
+fn encode_reply(seq: u64, reply: Reply) -> Disposition {
+    match serde_json::to_value(Envelope { seq, body: reply }) {
+        Ok(value) => encode_disposition(&value),
+        Err(_) => Disposition::Silent,
+    }
+}
+
+fn encode_error(seq: u64, error: Error) -> Disposition {
+    encode_disposition(&reply_error(seq, error))
+}
+
+fn encode_disposition(value: &Value) -> Disposition {
+    match encode_json(value) {
+        Some(bytes) => Disposition::Reply(bytes),
+        None => Disposition::Fatal("回复超过 1 MiB，无法发送".to_string()),
+    }
+}
