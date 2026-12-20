@@ -450,6 +450,17 @@ impl App {
                 }
             });
         });
+        ui.collapsing(
+            lang.t("Google Sans 字体许可", "Google Sans font license"),
+            |ui| {
+                wrap_label(
+                    ui,
+                    include_str!("../fonts/GoogleSans-OFL.txt"),
+                    12.,
+                    text2(),
+                );
+            },
+        );
     }
 }
 

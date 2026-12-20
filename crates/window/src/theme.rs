@@ -231,61 +231,52 @@ pub fn shadow(y: i8, blur: u8, light: u8, dark: u8) -> egui::epaint::Shadow {
     }
 }
 
-/// Load system fonts (Segoe UI, Microsoft YaHei, Consolas) mapped from disk, so Chinese
-/// and English look like native Windows apps without bundling fonts.
+/// The same stacks serve the main window, dialogs and small task windows.
 pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+}
+
+fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let dir = crate::win::system_fonts_dir();
-    let mut mapped: std::collections::HashMap<&'static str, &'static [u8]> = Default::default();
-    let mut reg =
-        |fonts: &mut egui::FontDefinitions, key: &str, file: &'static str, index: u32| -> bool {
-            let bytes = match mapped.get(file) {
-                Some(b) => *b,
-                None => match crate::win::map_file(&dir.join(file)) {
-                    Some(b) => {
-                        mapped.insert(file, b);
-                        b
-                    }
-                    None => return false,
-                },
-            };
+    let mut prop = Vec::new();
+    let mut bold = Vec::new();
+    let mut mono = Vec::new();
+    // Both weights share one variable font file. Keep hinting off at fractional DPI
+    // so fine strokes do not jump to full pixels at small sizes.
+    let mut add = |name: &str, bytes: &'static [u8], weight: f32, stack: &mut Vec<String>| {
+        let mut fd = egui::FontData::from_static(bytes);
+        fd.tweak.coords.push(b"wght", weight);
+        fd.tweak.hinting = Some(false);
+        fonts.font_data.insert(name.into(), fd.into());
+        stack.push(name.to_owned());
+    };
+    let latin = include_bytes!("../fonts/GoogleSans.ttf");
+    add("google", latin, 400., &mut prop);
+    add("google_medium", latin, 550., &mut bold);
+    if let Some(bytes) = crate::win::map_file(&dir.join("NotoSansSC-VF.ttf")) {
+        add("noto_sc", bytes, 400., &mut prop);
+        add("noto_sc_medium", bytes, 500., &mut bold);
+        mono.push("noto_sc".into());
+    }
+    if let Some(bytes) = crate::win::map_file(&dir.join("consola.ttf")) {
+        let mut fd = egui::FontData::from_static(bytes);
+        fd.tweak.y_offset_factor = 0.12;
+        fonts.font_data.insert("consolas".into(), fd.into());
+        mono.insert(0, "consolas".into());
+    }
+    // Prefer regular YaHei to its heavy bold face when Noto is absent.
+    for (name, file, index) in [("yahei", "msyh.ttc", 1), ("simsun", "simsun.ttc", 0)] {
+        if let Some(bytes) = crate::win::map_file(&dir.join(file)) {
             let mut fd = egui::FontData::from_static(bytes);
             fd.index = index;
-            if key == "consolas" {
-                // Consolas sits higher in its line than Segoe UI; level them.
-                fd.tweak.y_offset_factor = 0.12;
+            fd.tweak.hinting = Some(false);
+            fonts.font_data.insert(name.into(), fd.into());
+            for stack in [&mut prop, &mut bold, &mut mono] {
+                stack.push(name.into());
             }
-            fonts.font_data.insert(key.into(), std::sync::Arc::new(fd));
-            true
-        };
-    let mut prop = Vec::new();
-    let mut mono = Vec::new();
-    let mut bold = Vec::new();
-    if reg(&mut fonts, "segoe", "segoeui.ttf", 0) {
-        prop.push("segoe".to_string());
-    }
-    if reg(&mut fonts, "segoe_sb", "seguisb.ttf", 0) {
-        bold.push("segoe_sb".to_string());
-    }
-    if reg(&mut fonts, "consolas", "consola.ttf", 0) {
-        mono.push("consolas".to_string());
-    }
-    let cjk = if reg(&mut fonts, "yahei", "msyh.ttc", 1) || reg(&mut fonts, "yahei", "msyh.ttc", 0)
-    {
-        Some("yahei")
-    } else if reg(&mut fonts, "simsun", "simsun.ttc", 0) {
-        Some("simsun")
-    } else {
-        None
-    };
-    if let Some(k) = cjk {
-        prop.push(k.to_string());
-        mono.push(k.to_string());
-    }
-    if reg(&mut fonts, "yahei_b", "msyhbd.ttc", 1) {
-        bold.push("yahei_b".to_string());
-    } else if let Some(k) = cjk {
-        bold.push(k.to_string());
+            break;
+        }
     }
     let defaults = fonts
         .families
@@ -305,7 +296,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     let symbols = egui::FontData::from_static(include_bytes!("../icons/icons.ttf"));
     fonts.font_data.insert("icons".into(), symbols.into());
     fonts.families.insert(icons(), vec!["icons".into()]);
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 /// Both themes are installed once; the palette follows the active egui theme.
@@ -409,4 +400,49 @@ fn style_for(ctx: &egui::Context, dark: bool) {
 
 pub fn modal_shadow() -> egui::epaint::Shadow {
     shadow(12, 32, 38, 130)
+}
+
+#[cfg(test)]
+mod typography_tests {
+    use super::*;
+    #[test]
+    fn mixed_text_fits_the_controls_at_common_scales() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            ctx.set_pixels_per_point(scale);
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                ui.fonts_mut(|fonts| {
+                    for family in [FontFamily::Proportional, semibold()] {
+                        let id = FontId::new(13., family);
+                        assert!(fonts.has_glyphs(&id, "Sluice 0.1.3 / 12.5 MB/s"));
+                        if cfg!(windows)
+                            && crate::win::system_fonts_dir().join("msyh.ttc").is_file()
+                        {
+                            assert!(fonts.has_glyphs(&id, "新建下载已完成简体繁體中文，。"));
+                        }
+                        assert!(fonts.row_height(&id) <= 22.);
+                    }
+                    assert!(fonts.has_glyph(&FontId::new(16., icons()), I_ADD));
+                });
+            });
+        }
+    }
+    #[test]
+    fn both_text_styles_start_with_google_sans() {
+        let fonts = font_definitions();
+        for (family, name, weight) in [
+            (FontFamily::Proportional, "google", 400.),
+            (semibold(), "google_medium", 550.),
+        ] {
+            assert_eq!(fonts.families[&family][0], name);
+            let data = &fonts.font_data[name];
+            assert_eq!(data.tweak.coords.as_ref()[0].1, weight);
+            assert!(
+                data.variation_axes()
+                    .iter()
+                    .any(|a| a.tag == "wght" && a.range.contains(weight))
+            );
+        }
+    }
 }
