@@ -472,3 +472,13 @@ async fn the_example_lists_a_release() {
         "https://api.github.com/repos/o/r/releases/tags/v1/a.zip"
     );
 }
+
+#[tokio::test]
+async fn names_that_published_plugins_rely_on_exist() {
+    let out = texts(
+        "global.__gopeed_setFingerprint('chrome');
+         out.push(global === globalThis && self === global, typeof global.fetch)",
+    )
+    .await;
+    assert_eq!(out, ["true", "function"]);
+}

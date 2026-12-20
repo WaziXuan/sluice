@@ -618,6 +618,7 @@
   }
   def("MessageError", MessageError);
   def("self", G);
+  def("global", G);
   const show = (v) => {
     if (typeof v === "string") return v;
     if (v instanceof Error) return `${v.name}: ${v.message}\n${v.stack || ""}`;
@@ -631,6 +632,10 @@
     send({ t: "log", level, message: parts.map(show).join(" ").slice(0, 8192) });
   def("console", { log: log("info"), info: log("info"), debug: log("debug"), warn: log("warn"),
     error: log("error") });
+
+  // Gopeed can imitate a browser's TLS handshake. Sluice does not, and says so in the log.
+  def("__gopeed_setFingerprint", (name) =>
+    log("debug")(`TLS fingerprint "${name}" is ignored`));
 
   const handlers = {};
   const on = (event) => (fn) => {

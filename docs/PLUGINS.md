@@ -15,7 +15,7 @@
 
 **已支持**：`onResolve`、`gopeed.settings`、`gopeed.storage`、`gopeed.logger`、`gopeed.info`、`MessageError`、`fetch`、`XMLHttpRequest`、`FormData`、`Blob`、`URL`、`URLSearchParams`、`AbortController`、定时器、`TextEncoder`、`TextDecoder`（仅 UTF-8）、`atob`、`btoa`。
 
-**还没有**：`onStart`、`onError`、`onDone`、`gopeed.runtime.webview`、`gopeed.runtime.ffmpeg`、磁力链接。用到这些的插件，安装前会提示。
+**还没有**：`onStart`、`onError`、`onDone`、`gopeed.runtime.webview`、`gopeed.runtime.ffmpeg`、磁力链接。用到这些的插件，安装前会提示。模仿浏览器 TLS 指纹的设置会被忽略，所以检查指纹的网站可能拒绝访问。
 
 **调试**：`cargo run -p sluice-plugin --bin try-plugin -- <文件夹> <链接> [--site 网站] [--set 名称=值]` 会打印日志和结果。日志里可能有登录信息。
 
@@ -34,6 +34,6 @@ A plugin turns the link of a page into files that can be downloaded. The format 
 
 **Supported**: `onResolve`, `gopeed.settings`, `gopeed.storage`, `gopeed.logger`, `gopeed.info`, `MessageError`, `fetch`, `XMLHttpRequest`, `FormData`, `Blob`, `URL`, `URLSearchParams`, `AbortController`, timers, `TextEncoder`, `TextDecoder` (UTF-8 only), `atob`, `btoa`.
 
-**Not yet**: `onStart`, `onError`, `onDone`, `gopeed.runtime.webview`, `gopeed.runtime.ffmpeg`, magnet links. A plugin that uses them says so before it is installed.
+**Not yet**: `onStart`, `onError`, `onDone`, `gopeed.runtime.webview`, `gopeed.runtime.ffmpeg`, magnet links. A plugin that uses them says so before it is installed. Requests to imitate a browser's TLS fingerprint are ignored, so a site that checks it may refuse.
 
 **Trying one out**: `cargo run -p sluice-plugin --bin try-plugin -- <folder> <link> [--site host] [--set name=value]` prints its log and result. The log can contain sign-ins.
