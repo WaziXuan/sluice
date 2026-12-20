@@ -39,11 +39,11 @@ The programs aren't code-signed, so Windows may warn about an unknown publisher 
 
 ## Link rules and MCP
 
-In Settings → Plugins, load the GitHub example, review the URLs and approve it. Paste `https://github.com/WaziXuan/sluice/blob/master/README.md` into New download and apply the suggested raw file link. The original URL is still probed as usual. Only single new downloads receive suggestions.
+Open Plugins → Discover in the lower left. Choose View permissions on the Sluice card, review the URLs and approve installation. Paste `https://github.com/WaziXuan/sluice/blob/master/README.md` into New download and apply the suggested raw file link. The original URL is still probed as usual. Only single new downloads receive suggestions.
 
 Each JSON rule contains id, from and to. Both prefixes must be HTTPS URLs ending in /. Path segments accept ASCII letters, digits, periods, underscores and hyphens. Escapes and relative segments are unsupported. The longest enabled prefix wins. Applying sends the remaining path to the target, dropping queries, fragments, sign-in and referrer. Replacements require approval and preserve disabled status.
 
-Copy the configuration in Settings → MCP into a client supporting mcpServers. It starts sluicectl mcp locally on demand. Use trusted clients only. They can read and manage tasks, including deleting files.
+Copy the configuration from Plugins → MCP or Settings → MCP into a client supporting mcpServers. It starts sluicectl mcp locally on demand. Use trusted clients only. They can read and manage tasks, including deleting files.
 
 ## Command line
 
