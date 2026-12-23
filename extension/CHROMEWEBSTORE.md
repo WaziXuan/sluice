@@ -55,6 +55,8 @@ Provide a tested Windows installer link matching the store ID. Install the compa
 
 0.1.0 · Initial draft. No upload or approval recorded here. Increase the extension manifest version for subsequent package updates.
 
+0.3.0 · Add a separate sound to a video, save only the sound, and the download button for players embedded in a page.
+
 0.2.1 · Per-site "Start directly" and "Ask first", and a choice of how a new download is announced.
 
 0.2.0 · Tasks and connection status in the popup, grouped videos with quality choice, per-site rules, and resuming expired links.

@@ -92,6 +92,20 @@ test('R3-aria: media.js renders current first, collapses others in <details>, se
   const protBtn = details.children[2].children[1];
   assert.equal(protBtn.disabled, true);
 
+  // Sound: a second button, and a choice only when the page has one to add.
+  const picked = [];
+  const withSound = el('div');
+  const mates = [{ id: 'a1', label: 'a.m4a · 3 MB' }];
+  renderGroupedList(withSound, { docGen: '1', current: [{ ...cur, kind: 'video', soundOnly: true, sounds: mates }], others: [] },
+    { msg, onDownload: (group, choice, action, sound) => picked.push(sound) });
+  const [meta, actions] = withSound.children[1].children;
+  const sound = meta.children[1].children.find((n) => n.getAttribute?.('aria-label')?.startsWith(zh.soundLabel.message));
+  assert.deepEqual(sound.children.map((o) => o.textContent), ['不另加声音', '+ a.m4a · 3 MB']);
+  assert.deepEqual(actions.children.map((b) => b.textContent), ['下载', '仅音频']);
+  sound.value = 'a1';
+  for (const button of actions.children) button.listeners.click();
+  assert.deepEqual(picked, ['a1', 'only']);
+
   // Unconfirmed fallback renders directly (not collapsed) with plain uncertainty label.
   const fallback = el('div');
   renderGroupedList(fallback, { docGen: '1', current: [], others: [aud] }, { msg });

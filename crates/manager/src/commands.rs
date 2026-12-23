@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use sluice_core::protocol::{Capture, Command, Event, QueuePriorityEntry, QueueTier, Reply};
 use sluice_core::{
-    Error, ErrorKind, NewTask, ProbeInfo, ProxySetting, RequestSpec, Result, Settings, TaskId,
-    TaskKind, TaskRecord, TaskState, TaskView, Wish,
+    Error, ErrorKind, NewTask, ProbeInfo, ProxySetting, RequestSpec, Result, Settings, Sound,
+    TaskId, TaskKind, TaskRecord, TaskState, TaskView, Wish,
 };
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -356,6 +356,9 @@ impl Actor {
             request
                 .headers
                 .push(("User-Agent".into(), agent.to_string()));
+        }
+        if let Some(Sound::From(link)) = &mut request.sound {
+            **link = self.with_user_agent((**link).clone());
         }
         request
     }
@@ -886,6 +889,7 @@ impl Actor {
         }
 
         // Step 3: short 2-second CAPTURE_DEDUPE_WINDOW (separate from strong identity).
+        let incoming = Self::incoming_identity(&pending.request);
         let dedupe_key = capture::dedupe_key(&pending.request.capture.request).to_string();
         let short_cache_hit = match self.recent_captures.get(&dedupe_key).copied() {
             Some((task_id, at)) => {
@@ -894,6 +898,7 @@ impl Actor {
                     && let Some(task) = self.tasks.get(&task_id)
                     && task.record.variant == pending.request.variant
                     && task.track == pending.request.track
+                    && task.identity().sound == incoming.sound
                     && matches!(
                         task.state(),
                         TaskState::AwaitingConfirm
@@ -916,7 +921,6 @@ impl Actor {
             None => None,
         };
 
-        let incoming = Self::incoming_identity(&pending.request);
         let candidates = self.candidate_snapshots(now, &pending.checked);
 
         // Step 4: check if any matching Done candidate needs an async disk check outside the actor.

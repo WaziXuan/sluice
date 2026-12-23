@@ -122,7 +122,18 @@ impl Actor {
     /// the name is finalized and the run is spawned; `AwaitingConfirm` and
     /// `Queued` tasks keep the probe for when they start.
     pub(crate) fn apply_probe_result(&mut self, id: TaskId, info: ProbeInfo) -> Result<()> {
-        let (dir, auto_dir, state, needs_name, requested, is_title, url, old_probe, has_progress) = {
+        let (
+            dir,
+            auto_dir,
+            state,
+            needs_name,
+            requested,
+            is_title,
+            url,
+            sound_only,
+            old_probe,
+            has_progress,
+        ) = {
             let Some(task) = self.tasks.get(&id) else {
                 return Err(not_found(id));
             };
@@ -134,6 +145,7 @@ impl Actor {
                 task.requested_name.clone(),
                 task.name_is_title,
                 task.record.request.url.clone(),
+                task.record.request.sound_only(),
                 task.record.probe.clone(),
                 task.record.view.done > 0
                     || task.record.checkpoint.is_some()
@@ -152,7 +164,11 @@ impl Actor {
             ));
         }
         let chosen = if needs_name {
-            let base = name::suggested_name(requested.as_deref(), is_title, &info.file_name, &url);
+            let mut base =
+                name::suggested_name(requested.as_deref(), is_title, &info.file_name, &url);
+            if sound_only {
+                base = name::sound_name(&base);
+            }
             let dir = if auto_dir {
                 self.auto_dir(&base, info.kind)
             } else {
@@ -540,6 +556,18 @@ impl Actor {
             view.done = outcome.bytes;
             view.total = Some(outcome.bytes);
             task.finished_path = Some(outcome.path.clone());
+            // Files put together here have no date of their own on the server.
+            if self.settings.server_date
+                && view.kind == TaskKind::Http
+                && task.record.request.sound.is_none()
+                && let Some(date) = task
+                    .record
+                    .probe
+                    .as_ref()
+                    .and_then(|p| p.last_modified.as_deref())
+            {
+                crate::date::apply(&outcome.path, date);
+            }
             task.speed = SpeedWindow::new();
             // Even if Pause/Shutdown raced ahead of completion, the file is complete on disk.
             if matches!(

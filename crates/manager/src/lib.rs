@@ -19,6 +19,7 @@ mod capture;
 mod choose;
 mod cleanup;
 mod commands;
+mod date;
 pub mod identity;
 mod lifecycle;
 mod name;

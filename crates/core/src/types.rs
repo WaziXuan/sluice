@@ -24,6 +24,19 @@ pub struct RequestSpec {
     /// Form data of a POST download; `None` = GET.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post: Option<Vec<u8>>,
+    /// `None` = the file as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<Sound>,
+}
+
+/// What else to do about the sound of a video.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sound {
+    /// It is a file of its own, to be put into the video.
+    From(Box<RequestSpec>),
+    /// Keep nothing but the sound.
+    Only,
 }
 
 impl RequestSpec {
@@ -32,7 +45,18 @@ impl RequestSpec {
             url: url.into(),
             headers: Vec::new(),
             post: None,
+            sound: None,
         }
+    }
+    /// The second link, when the sound comes from one.
+    pub fn sound_link(&self) -> Option<&RequestSpec> {
+        match &self.sound {
+            Some(Sound::From(link)) => Some(link),
+            _ => None,
+        }
+    }
+    pub fn sound_only(&self) -> bool {
+        self.sound == Some(Sound::Only)
     }
     /// URL without sign-in, query or fragment, safe for logs and error messages.
     pub fn safe_url(&self) -> String {
@@ -65,6 +89,7 @@ impl fmt::Debug for RequestSpec {
             .field("url", &self.safe_url())
             .field("header_names", &names)
             .field("post_bytes", &self.post.as_ref().map(Vec::len))
+            .field("sound", &self.sound)
             .finish()
     }
 }
@@ -284,6 +309,8 @@ pub struct Settings {
     pub done_window: bool,
     /// Sort downloads without a chosen folder into 视频, 音乐, ... below `download_dir`.
     pub category_folders: bool,
+    /// Finished files get the date the server has for them, not the time of the download.
+    pub server_date: bool,
     /// Sent when the browser gave none; empty = the built-in one.
     pub user_agent: String,
     /// Listen on 127.0.0.1:10007 for the Neat Download Manager browser extension.
@@ -322,6 +349,7 @@ impl Default for Settings {
             progress_window: true,
             done_window: false,
             category_folders: false,
+            server_date: false,
             user_agent: String::new(),
             ndm_bridge: true,
             ndm_panel: true,
@@ -450,6 +478,7 @@ mod tests {
             s.ndm_bridge
                 && s.ndm_panel
                 && !s.category_folders
+                && !s.server_date
                 && !s.done_window
                 && s.progress_window
         );

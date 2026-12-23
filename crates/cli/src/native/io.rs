@@ -213,7 +213,13 @@ impl Host {
             "capture" => match serde_json::from_value::<Capture>(
                 object.get("capture").cloned().unwrap_or(Value::Null),
             ) {
-                Ok(capture) if safe_http_url(&capture.request.url) => {
+                Ok(capture)
+                    if safe_http_url(&capture.request.url)
+                        && capture
+                            .request
+                            .sound_link()
+                            .is_none_or(|link| safe_http_url(&link.url)) =>
+                {
                     self.forward(Command::Capture { capture }).await
                 }
                 Ok(_) => Err(Error::new(

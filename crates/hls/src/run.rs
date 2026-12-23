@@ -160,39 +160,10 @@ impl Shared {
     }
 }
 
-pub async fn run(
-    client: &reqwest::Client,
-    ffmpeg: Option<&Path>,
-    job: Job,
-    ctx: JobContext,
-) -> Result<Outcome> {
-    let cancel = ctx.cancel.clone();
-    if cancel.is_cancelled() {
-        return Err(cancelled_error());
-    }
-
-    let ResolvedPlaylist {
-        video,
-        audio,
-        scope,
-        audio_only,
-        initial,
-        spec_headers,
-    } = resolve_playlist(client, &job.request, job.variant.as_deref(), &cancel).await?;
-
-    let fingerprint = playlist_fingerprint(&video, audio.as_ref(), scope.as_deref());
-    let checkpoint = load_checkpoint(job.checkpoint.as_ref(), &fingerprint);
-    let strict_relink = job
-        .checkpoint
-        .as_ref()
-        .and_then(|checkpoint| checkpoint.get("relink_verified"))
-        .is_some_and(|flag| flag != false);
-    if strict_relink && checkpoint.is_none() {
-        return Err(relink_identity_changed());
-    }
-    let part_dir = part_path(&job.target);
+/// Makes the `.part` folder of a task, or takes it up again when it is its own.
+pub(crate) async fn claim_part_dir(part_dir: &Path, id: TaskId) -> Result<()> {
     let owner_file = part_dir.join(".sluice-owner");
-    let expected_owner = job.id.0.to_string();
+    let expected_owner = id.0.to_string();
     // The download folder may have been deleted since the last run.
     if let Some(parent) = part_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent)
@@ -201,10 +172,10 @@ pub async fn run(
     }
     // Atomically claim a fresh `.part` directory, or reuse it only when our own
     // owner marker proves that an earlier run of this task created it.
-    match tokio::fs::create_dir(&part_dir).await {
+    match tokio::fs::create_dir(part_dir).await {
         Ok(()) => {
             if let Err(e) = tokio::fs::write(&owner_file, expected_owner.as_bytes()).await {
-                let _ = tokio::fs::remove_dir_all(&part_dir).await;
+                let _ = tokio::fs::remove_dir_all(part_dir).await;
                 return Err(Error::new(
                     ErrorKind::Io,
                     format!("无法写入临时目录归属标记：{e}"),
@@ -227,6 +198,47 @@ pub async fn run(
             ));
         }
     }
+    Ok(())
+}
+
+pub async fn run(
+    client: &reqwest::Client,
+    ffmpeg: Option<&Path>,
+    job: Job,
+    ctx: JobContext,
+) -> Result<Outcome> {
+    let cancel = ctx.cancel.clone();
+    if cancel.is_cancelled() {
+        return Err(cancelled_error());
+    }
+
+    let ResolvedPlaylist {
+        video,
+        audio,
+        scope,
+        audio_only,
+        initial,
+        spec_headers,
+    } = resolve_playlist(client, &job.request, job.variant.as_deref(), &cancel).await?;
+
+    // Taken out of the joined file at the end; better to say now that it cannot be.
+    let extract = job.request.sound_only() && !audio_only;
+    if extract && ffmpeg.is_none() {
+        return Err(crate::sound::needs_ffmpeg());
+    }
+
+    let fingerprint = playlist_fingerprint(&video, audio.as_ref(), scope.as_deref());
+    let checkpoint = load_checkpoint(job.checkpoint.as_ref(), &fingerprint);
+    let strict_relink = job
+        .checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.get("relink_verified"))
+        .is_some_and(|flag| flag != false);
+    if strict_relink && checkpoint.is_none() {
+        return Err(relink_identity_changed());
+    }
+    let part_dir = part_path(&job.target);
+    claim_part_dir(&part_dir, job.id).await?;
 
     let connections = job.connections.clamp(1, 32) as usize;
     let total_keys = video.keys.len();
@@ -284,10 +296,16 @@ pub async fn run(
             video_files,
             audio_files,
             ffmpeg,
-            job.remux_mp4,
+            job.remux_mp4 && !extract,
             &cancel,
         )
         .await?
+    };
+    let produced = match ffmpeg {
+        Some(ffmpeg) if extract => {
+            join::take_sound(ffmpeg, &produced.file, &part_dir, &cancel).await?
+        }
+        _ => produced,
     };
 
     let final_path = publish_unique(&produced.file, &job.target, produced.ext).await?;
@@ -351,10 +369,10 @@ async fn resolve_playlist(
                 .filter(|id| id.starts_with("v1:"))
                 .map(|_| crate::tracks::master_version(&final_url, &fetched.body));
             let selection = crate::tracks::select(&master, variant, version.as_deref())?;
-            let audio_only = selection.audio_only;
-            let (video, audio, scope) = resolve_master(
+            let (video, audio, scope, audio_only) = resolve_master(
                 client,
                 selection,
+                request.sound_only(),
                 &final_url,
                 &initial,
                 &spec_headers,
@@ -414,31 +432,34 @@ fn playlist_fingerprint(
 async fn resolve_master(
     client: &reqwest::Client,
     selection: crate::tracks::Selection<'_>,
+    sound_only: bool,
     master_url: &Url,
     origin: &Url,
     spec_headers: &[(String, String)],
     cancel: &CancellationToken,
-) -> Result<(MediaPlaylist, Option<MediaPlaylist>, String)> {
+) -> Result<(MediaPlaylist, Option<MediaPlaylist>, String, bool)> {
     use crate::tracks::{checkpoint_scope, external_audio};
 
     let chosen = selection.variant;
     let audio_url = external_audio(selection.track, chosen)?;
+    // Without a track of its own the sound is inside the video.
+    let audio_only = selection.audio_only || (sound_only && audio_url.is_some());
     let mut scope = checkpoint_scope(master_url, selection.index, chosen, selection.track);
     if selection.explicit
         && (audio_url.is_some_and(|url| url.origin() != master_url.origin())
-            || (!selection.audio_only && chosen.uri.origin() != master_url.origin()))
+            || (!audio_only && chosen.uri.origin() != master_url.origin()))
     {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "无法选择：子播放列表与主播放列表不同源",
         ));
     }
-    if selection.audio_only {
+    if audio_only {
         scope.push_str(":audio-only");
         let url = audio_url.ok_or_else(crate::tracks::stale_selection)?;
         let headers = build_headers(spec_headers, url, Some(origin), None);
         let audio = fetch_media_playlist(client, url, &headers, Some(cancel)).await?;
-        return Ok((audio, None, scope));
+        return Ok((audio, None, scope, true));
     }
     let video_headers = build_headers(spec_headers, &chosen.uri, Some(origin), None);
     let video = fetch_media_playlist(client, &chosen.uri, &video_headers, Some(cancel)).await?;
@@ -449,7 +470,7 @@ async fn resolve_master(
         }
         None => None,
     };
-    Ok((video, audio, scope))
+    Ok((video, audio, scope, false))
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,7 +1151,7 @@ fn stream_files(shared: &Arc<Shared>, audio: bool) -> Result<StreamFiles> {
     })
 }
 
-fn part_path(target: &Path) -> PathBuf {
+pub(crate) fn part_path(target: &Path) -> PathBuf {
     let mut name = target
         .file_name()
         .map(|name| name.to_os_string())
@@ -1161,7 +1182,7 @@ fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Publishes `src` atomically without overwriting or leaving an empty placeholder.
-async fn publish_unique(src: &Path, target: &Path, ext: &str) -> Result<PathBuf> {
+pub(crate) async fn publish_unique(src: &Path, target: &Path, ext: &str) -> Result<PathBuf> {
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let stem = target

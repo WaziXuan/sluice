@@ -267,6 +267,109 @@ async fn concat_inner(files: &[PathBuf], tmp: &Path, cancel: &CancellationToken)
     Ok(())
 }
 
+/// Formats a downloaded file may turn out to be. Never a playlist: that could name
+/// other files of this computer.
+const FILE_FORMATS: &str = "mov,matroska,webm,mpegts,mpeg,avi,flv,asf,mp3,aac,ogg,flac,wav";
+
+fn file_input(args: &mut Vec<String>, file: &Path) {
+    let limits = [
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        FILE_FORMATS,
+        "-i",
+    ];
+    args.extend(limits.map(String::from));
+    args.push(file.to_string_lossy().into_owned());
+}
+
+/// Copies the first streams chosen by `maps` into the first container of `outputs`
+/// (ffmpeg name, extension) that can hold them.
+async fn copy_streams(
+    ffmpeg: &Path,
+    inputs: &[&Path],
+    maps: &[&str],
+    outputs: &[(&str, &'static str)],
+    part_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<Produced> {
+    let file = part_dir.join("sound.out");
+    let mut problem = String::new();
+    for (format, ext) in outputs {
+        let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+            .map(String::from)
+            .into();
+        for input in inputs {
+            file_input(&mut args, input);
+        }
+        for map in maps {
+            args.extend(["-map".to_string(), map.to_string()]);
+        }
+        args.extend(["-c", "copy"].map(String::from));
+        if matches!(*format, "mp4" | "ipod") {
+            args.extend(["-movflags", "+faststart"].map(String::from));
+        }
+        args.extend(["-f".to_string(), format.to_string()]);
+        args.push(file.to_string_lossy().into_owned());
+        match run_ffmpeg(ffmpeg, &args, part_dir, cancel).await {
+            Ok(()) if output_ready(&file).await => return Ok(Produced { file, ext }),
+            Ok(()) => problem = "没有生成文件".into(),
+            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            Err(e) => problem = e.message,
+        }
+    }
+    Err(Error::new(ErrorKind::Internal, problem))
+}
+
+/// Puts the picture of one file and the sound of another into one.
+pub async fn merge_sound(
+    ffmpeg: &Path,
+    video: &Path,
+    audio: &Path,
+    wanted: &str,
+    part_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<Produced> {
+    let first = match wanted {
+        "webm" => ("webm", "webm"),
+        "mkv" => ("matroska", "mkv"),
+        _ => ("mp4", "mp4"),
+    };
+    let outputs = [first, ("matroska", "mkv")];
+    let maps = ["0:v:0", "1:a:0"];
+    let made = copy_streams(ffmpeg, &[video, audio], &maps, &outputs, part_dir, cancel).await;
+    made.map_err(|e| match e.kind {
+        ErrorKind::Cancelled => e,
+        _ => Error::new(
+            ErrorKind::Internal,
+            format!("无法合并视频和音频：ffmpeg 处理失败（{}）", e.message),
+        ),
+    })
+}
+
+/// Copies the sound out of a file, as it is.
+pub async fn take_sound(
+    ffmpeg: &Path,
+    file: &Path,
+    part_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<Produced> {
+    let outputs = [
+        ("ipod", "m4a"),
+        ("mp3", "mp3"),
+        ("ogg", "ogg"),
+        ("matroska", "mka"),
+    ];
+    let made = copy_streams(ffmpeg, &[file], &["0:a:0"], &outputs, part_dir, cancel).await;
+    made.map_err(|e| match e.kind {
+        ErrorKind::Cancelled => e,
+        _ => Error::new(
+            ErrorKind::Internal,
+            format!("无法取出声音，这个文件里可能没有声音（{}）", e.message),
+        ),
+    })
+}
+
 fn remux_args(input: &Path, output: &Path, format: &str) -> Vec<String> {
     vec![
         "-nostdin".into(),

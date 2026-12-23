@@ -175,6 +175,15 @@ pub(crate) fn suggested_name(
     with_probe_extension(&base, is_title && requested.is_some(), probe_name)
 }
 
+/// The usual ending for sound; the engine gives the file another one when it has to.
+pub(crate) fn sound_name(name: &str) -> String {
+    let sounds = ["m4a", "mp3", "aac", "ogg", "opus", "flac", "wav", "mka"];
+    match split_extension(name) {
+        (_, ext) if sounds.contains(&ext.to_ascii_lowercase().as_str()) => name.to_string(),
+        (stem, _) => format!("{stem}.m4a"),
+    }
+}
+
 /// Last path segment of a URL without query or fragment; never decoded.
 pub(crate) fn url_basename(url: &str) -> String {
     let without_query = url.split(['?', '#']).next().unwrap_or("");

@@ -397,6 +397,15 @@
   "groupMerged": {
     "message": "$1 items"
   },
+  "soundLabel": {
+    "message": "Sound"
+  },
+  "soundNone": {
+    "message": "No extra sound"
+  },
+  "soundAdd": {
+    "message": "+ $1"
+  },
   "groupAudioOnly": {
     "message": "Audio only"
   },

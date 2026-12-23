@@ -2985,6 +2985,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -3017,6 +3018,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sluice-core",
+ "sluice-http",
  "sluice-testserver",
  "tempfile",
  "tokio",
@@ -3064,6 +3066,7 @@ name = "sluice-manager"
 version = "0.3.1"
 dependencies = [
  "futures-util",
+ "httpdate",
  "serde_json",
  "sluice-core",
  "sluice-store",

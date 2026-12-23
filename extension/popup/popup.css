@@ -138,6 +138,9 @@ html, body {
   cursor: pointer;
 }
 
+.actions { flex: none; display: flex; flex-direction: column; gap: 4px; }
+.action-quiet { background: transparent; color: var(--accent); }
+.action-quiet:hover { background: transparent; }
 .action:hover { filter: none; background: var(--accent); opacity: 0.9; }
 .action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .action[disabled] {

@@ -63,6 +63,7 @@ function request(command, timeoutMs, signal, captureIntent) {
         const features = Array.isArray(message.features) ? message.features : [];
         if ((captureIntent.retry && !features.includes('corr'))
           || (captureIntent.selection && !features.includes('track'))
+          || (captureIntent.sound && !features.includes('sound'))
           || (captureIntent.relink && !features.includes('relink'))
           || (captureIntent.saveAnyway && !features.includes('corr'))) {
           finish({ outcome: captureIntent.retry ? 'unknown' : 'unsupported' });
@@ -78,6 +79,7 @@ function request(command, timeoutMs, signal, captureIntent) {
           capture.variant = captureIntent.selection.variant;
           if (captureIntent.selection.track) capture.track = captureIntent.selection.track;
         }
+        if (captureIntent.sound) capture.request = { ...capture.request, sound: captureIntent.sound };
         if (features.includes('site') && captureIntent.site) capture.site = captureIntent.site;
         if (features.includes('site_override') && capture.site && captureIntent.siteMode) {
           capture.site_mode = captureIntent.siteMode;

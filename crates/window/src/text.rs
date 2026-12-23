@@ -197,6 +197,8 @@ texts! {
     set_dir: "下载文件夹", "Download folder";
     set_kinds: "按类型分文件夹", "Sort into folders by type";
     set_kinds_note: "保存到下载文件夹里的“视频”“音乐”等子文件夹", "Saves into Video, Audio and other folders inside the download folder";
+    set_date: "使用服务器上的文件日期", "Use the file date from the server";
+    set_date_note: "关闭时，文件日期是下载完成的时间", "When off, files get the time the download finished";
     set_connections: "每个任务的连接数", "Connections per download";
     set_connections_note: "新任务使用，单个任务可以另外调整", "For new downloads. Each one can be changed separately";
     set_max_active: "同时下载的任务数", "Downloads at the same time";
@@ -253,6 +255,7 @@ texts! {
     err_update_unreachable: "无法更新：连接不到 GitHub", "Couldn't update: GitHub can't be reached";
     err_update_proxy: "无法更新：代理没有启动，而设置不允许直连", "Couldn't update: the proxy is off, and the settings don't allow a direct connection";
     err_update_file: "无法更新：下载的文件没有通过校验，请重试", "Couldn't update: the downloaded file didn't pass its check. Try again";
+    err_update_signature: "无法更新：这个版本没有作者的签名，没有安装", "Couldn't update: this version isn't signed by the author, so it was not installed";
     err_update_replace: "无法更新：程序文件替换不了，当前版本没有变化", "Couldn't update: the program files couldn't be replaced. Nothing was changed";
     err_update_start: "无法更新：新版本没有正常启动，已恢复到当前版本", "Couldn't update: the new version didn't start, so this one was restored";
     set_language: "语言", "Language";

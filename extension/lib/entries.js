@@ -71,6 +71,17 @@ export function isDownloadable(entry) {
   return VALID_KINDS.has(entry.kind);
 }
 
+/**
+ * What can be added as the sound of `entry`: downloadable audio of the same frame, and
+ * the other single-track files there, whose type often does not say which one is sound.
+ */
+export function soundEntries(entries, entry) {
+  if (!isDownloadable(entry) || entry.kind !== 'video' || !Array.isArray(entries)) return [];
+  const mates = entries.filter((e) => isDownloadable(e) && e.url !== entry.url && e.frameId === entry.frameId);
+  return [...mates.filter((e) => e.kind === 'audio'), ...mates.filter((e) => e.kind === 'video' && e.track && entry.track)]
+    .slice(0, 8);
+}
+
 /** The only shape sent to content scripts and the popup: no URL, no query, no headers. */
 export function publicEntry(entry) {
   const size = typeof entry.size === 'number' && Number.isFinite(entry.size) ? entry.size : null;

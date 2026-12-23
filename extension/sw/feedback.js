@@ -385,7 +385,7 @@ export function createFeedbackRouter(options = {}) {
         }
 
         const title = count > 1
-          ? String(getMessage('feedbackAddedCount', 'Added $COUNT$ downloads')).replace('$COUNT$', String(count))
+          ? String(getMessage('feedbackAddedCount', 'Added $COUNT$ downloads')).replace(/\$COUNT\$|\$1/, String(count))
           : labelOf(OUTCOME_TITLES, outcome, getMessage);
         const notice = {
           type: 'feedbackNotice',

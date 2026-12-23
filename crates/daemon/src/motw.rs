@@ -1,7 +1,7 @@
 //! Mark of the Web (`Zone.Identifier` alternate data stream) for finished files,
 //! so Windows' own security checks still apply to what Sluice downloads.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Stream name of the zone marker on NTFS.
@@ -25,7 +25,14 @@ pub fn mark(path: &Path) -> io::Result<()> {
     if !path.is_file() {
         return Ok(());
     }
-    std::fs::write(stream_path(path), CONTENT)
+    // Writing the stream would otherwise count as a change of the file itself.
+    let date = std::fs::metadata(path).and_then(|m| m.modified());
+    let mut stream = std::fs::File::create(stream_path(path))?;
+    stream.write_all(CONTENT.as_bytes())?;
+    if let Ok(date) = date {
+        let _ = stream.set_modified(date);
+    }
+    Ok(())
 }
 
 /// Reads the zone stream back; `None` when it is not there.
@@ -56,8 +63,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let file = dir.path().join("report.pdf");
         std::fs::write(&file, b"payload").expect("write");
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_445_412_480);
+        let open = std::fs::File::options().write(true).open(&file);
+        open.expect("open").set_modified(old).expect("date");
         mark(&file).expect("mark");
         assert_eq!(read(&file).as_deref(), Some(CONTENT));
+        let meta = std::fs::metadata(&file).expect("meta");
+        assert_eq!(meta.modified().expect("date"), old);
         assert_eq!(std::fs::read(&file).expect("read"), b"payload");
     }
 

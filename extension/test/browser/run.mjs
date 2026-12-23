@@ -4,9 +4,9 @@
 // With a sluice.exe the browser's native host is told to use that copy, started here
 // with its own folder and pipe. The host itself is the one registered on this computer.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { browser } from './browser.mjs';
@@ -33,13 +33,28 @@ const server = createServer((req, res) => {
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST\n');
   }
+  if (req.url.startsWith('/clip.mp4')) {
+    res.setHeader('Content-Type', 'video/mp4');
+    return res.end(clip);
+  }
   res.setHeader('Content-Type', 'text/html');
+  if (req.url.startsWith('/outer')) {
+    // Another site as far as Chrome is concerned, so the frame gets a process of its own.
+    return res.end(`<title>Outer</title><iframe id="f" width="500" height="320" src="${site.replace('127.0.0.1', 'localhost')}/inner"></iframe>`);
+  }
+  if (req.url.startsWith('/inner')) {
+    return res.end('<body style="margin:0"><video muted autoplay loop width="480" height="300" src="/clip.mp4"></video>');
+  }
   return res.end('<title>Test page</title><a id="get" href="/file?n=1">get</a>');
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const site = `http://127.0.0.1:${server.address().port}`;
 
 const home = mkdtempSync(join(tmpdir(), 'sluice-e2e-'));
+execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=20:size=480x300:rate=25', '-c:v', 'libx264',
+  '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-b:v', '3M', '-minrate', '3M', '-maxrate', '3M', '-bufsize', '3M',
+  '-movflags', '+faststart', join(home, 'clip.mp4')], { windowsHide: true });
+const clip = readFileSync(join(home, 'clip.mp4'));
 const env = {
   SLUICE_HOME: home, SLUICE_PIPE: `sluice-e2e-${process.pid}`, SLUICE_NO_AUTOSTART: '1', SLUICE_NDM_PORT: '0',
   SLUICE_UPDATE_URL: `${site}/none`,
@@ -99,6 +114,38 @@ try {
     page = await open(`${site}/watch`);
     await b.run(page, `fetch('/list.m3u8?token=1').then((r) => r.text())`);
     await until('entry', () => b.run(worker, `chrome.storage.session.get(null).then((v) => JSON.stringify(v).includes('list.m3u8'))`));
+  });
+
+  await step('a video in an embedded page gets its button, which downloads that video', async () => {
+    await b.run(worker, `chrome.storage.local.set({ floating: true })`);
+    assert.ok(clip.length > 1 << 20, 'clip');
+    page = await open(`${site}/outer`);
+    const inner = await b.attach((await until('frame', async () => (await targets()).find((t) => t.type === 'iframe'))).targetId);
+    await until('playing', () => b.run(inner, `(document.querySelector('video')?.currentTime ?? 0) > 0.2`));
+    await until('button', () => b.run(inner, `document.getElementById('sluice-page-button-host')?.style.display === 'block'`));
+    assert.equal(await b.run(page, `!!document.getElementById('sluice-page-button-host')`), false);
+    // The button lives in a closed shadow root, so it is found and pressed from outside.
+    await b.send('DOM.enable', {}, inner);
+    const press = async (cls) => {
+      const { nodes } = await b.send('DOM.getFlattenedDocument', { depth: -1, pierce: true }, inner);
+      const hit = nodes.find((n) => n.attributes?.[n.attributes.indexOf('class') + 1]?.split(' ').includes(cls) && n.nodeName === 'BUTTON');
+      if (!hit) return false;
+      const { model } = await b.send('DOM.getBoxModel', { nodeId: hit.nodeId }, inner).catch(() => ({}));
+      if (!model) return false;
+      const { object } = await b.send('DOM.resolveNode', { nodeId: hit.nodeId }, inner);
+      await b.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: 'function () { this.click(); }' }, inner);
+      return true;
+    };
+    assert.ok(await press('pill'), 'pill');
+    await until('row', () => press('action'));
+    const place = app ? join(home, 'dl', 'clip.mp4') : join(downloads, 'clip.mp4');
+    await until('video', () => existsSync(place) && statSync(place).size === clip.length);
+  });
+
+  await step('texts with a number in them show it', async () => {
+    const said = await b.run(popup, `Promise.all([import('/sw/tabstate.js')]).then(([m]) =>
+      ['groupUnconfirmed', 'groupOthers', 'groupMerged', 'soundAdd', 'feedbackAddedCount'].map((k) => m.i18n(k)))`);
+    for (const text of said) assert.match(text, /\$1/);
   });
 
   await step(app ? 'a click on a file goes to Sluice and the page says so' : 'without the app the file still arrives in Chrome', async () => {

@@ -397,6 +397,15 @@
   "groupMerged": {
     "message": "$1 项"
   },
+  "soundLabel": {
+    "message": "声音"
+  },
+  "soundNone": {
+    "message": "不另加声音"
+  },
+  "soundAdd": {
+    "message": "+ $1"
+  },
   "groupAudioOnly": {
     "message": "仅音频"
   },

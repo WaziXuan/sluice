@@ -58,6 +58,7 @@ fn line(lang: Lang, status: &UpdateStatus) -> (String, Tone) {
         UpdateProblem::Unreachable => lang.err_update_unreachable(),
         UpdateProblem::ProxyDown => lang.err_update_proxy(),
         UpdateProblem::BadFile => lang.err_update_file(),
+        UpdateProblem::NotSigned => lang.err_update_signature(),
         UpdateProblem::NotReplaced => lang.err_update_replace(),
         UpdateProblem::DidNotStart => lang.err_update_start(),
     });

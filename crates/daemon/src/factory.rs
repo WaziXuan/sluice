@@ -8,9 +8,10 @@ use sluice_core::{
     BoxFuture, Engine, Error, ErrorKind, Job, JobContext, Outcome, ProbeInfo, ProxySetting,
     RequestSpec, Result, Settings, TaskKind,
 };
-use sluice_hls::HlsEngine;
+use sluice_hls::{HlsEngine, SoundEngine};
 use sluice_http::{HttpEngine, LocalProxy};
 use sluice_manager::EngineFactory;
+use tokio_util::sync::CancellationToken;
 
 /// Captures the ffmpeg location once; it does not depend on settings.
 pub fn engine_factory(ffmpeg: Option<PathBuf>) -> EngineFactory {
@@ -18,15 +19,16 @@ pub fn engine_factory(ffmpeg: Option<PathBuf>) -> EngineFactory {
         let client = sluice_http::build_client(&settings.proxy, settings.proxy_fallback)?;
         let http: Arc<dyn Engine> = Arc::new(HttpEngine::new(client.clone()));
         let hls: Arc<dyn Engine> = Arc::new(HlsEngine::new(client, ffmpeg.clone()));
-        Ok(match &settings.proxy {
-            ProxySetting::Manual { url } if !settings.proxy_fallback => [http, hls]
-                .map(|inner| {
-                    let proxy = LocalProxy::new(url);
-                    Arc::new(OnlyProxied { inner, proxy }) as Arc<dyn Engine>
-                })
-                .into(),
-            _ => vec![http, hls],
-        })
+        let [http, hls] = match &settings.proxy {
+            ProxySetting::Manual { url } if !settings.proxy_fallback => [http, hls].map(|inner| {
+                let proxy = LocalProxy::new(url);
+                Arc::new(OnlyProxied { inner, proxy }) as Arc<dyn Engine>
+            }),
+            _ => [http, hls],
+        };
+        // Outside of the check above, which so sees every link.
+        let http = Arc::new(SoundEngine::new(http, ffmpeg.clone()));
+        Ok(vec![http, hls])
     })
 }
 
@@ -35,6 +37,10 @@ struct OnlyProxied {
     inner: Arc<dyn Engine>,
     /// Known when it is on this computer.
     proxy: Option<LocalProxy>,
+}
+
+fn proxy_down(kind: ErrorKind) -> Error {
+    Error::new(kind, "无法连接代理：请确认代理程序已启动")
 }
 
 impl OnlyProxied {
@@ -53,11 +59,7 @@ impl OnlyProxied {
     /// Says so when the proxy is the reason.
     fn explain(&self, e: Error) -> Error {
         let down = e.retryable() && self.proxy.as_ref().is_some_and(|p| !p.is_up());
-        if down {
-            Error::new(e.kind, "无法连接代理：请确认代理程序已启动")
-        } else {
-            e
-        }
+        if down { proxy_down(e.kind) } else { e }
     }
 }
 
@@ -70,6 +72,24 @@ impl Engine for OnlyProxied {
             Self::allowed(request)?;
             let out = self.inner.probe(request).await;
             out.map_err(|e| self.explain(e))
+        })
+    }
+    fn preflight_relink<'a>(
+        &'a self,
+        request: &'a RequestSpec,
+        variant: Option<&'a str>,
+        checkpoint: &'a serde_json::Value,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::allowed(request)?;
+            // Somebody waits for this answer, so it does not try again and again.
+            if self.proxy.as_ref().is_some_and(|p| !p.is_up()) {
+                return Err(proxy_down(ErrorKind::Network));
+            }
+            let inner = &self.inner;
+            let out = inner.preflight_relink(request, variant, checkpoint, cancel);
+            out.await.map_err(|e| self.explain(e))
         })
     }
     fn run(&self, job: Job, ctx: JobContext) -> BoxFuture<'_, Result<Outcome>> {
@@ -137,12 +157,26 @@ mod tests {
 
         settings.proxy_fallback = false;
         let strict = factory(&settings).unwrap();
-        for engine in &strict {
-            assert!(engine.probe(&request).await.is_err());
-        }
+        // Each keeps trying for a while.
+        let (file, list) = tokio::join!(strict[0].probe(&request), strict[1].probe(&request));
+        assert!(list.is_err());
         assert_eq!(server.seen().len(), asked, "the server was asked directly");
-        let e = strict[0].probe(&request).await.unwrap_err();
+        let e = file.unwrap_err();
         assert!(e.message.contains("代理"), "{}", e.message);
+
+        // A new link is explained like any other, not answered with "cannot change it".
+        let (state, cancel) = (serde_json::json!({}), CancellationToken::new());
+        let engine = &strict[1];
+        let e = engine.preflight_relink(&request, None, &state, &cancel);
+        let e = e.await.unwrap_err();
+        assert!(e.message.contains("代理"), "{}", e.message);
+
+        // The link of the sound is held to it too.
+        let mut pair = request.clone();
+        let sound = RequestSpec::new("ftp://127.0.0.1/sound");
+        pair.sound = Some(sluice_core::Sound::From(Box::new(sound)));
+        assert!(strict[0].probe(&pair).await.is_err());
+        assert_eq!(server.seen().len(), asked, "the server was asked directly");
         let ftp = RequestSpec::new("FTP://127.0.0.1:9/x");
         let e = strict[0].probe(&ftp).await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::InvalidInput);

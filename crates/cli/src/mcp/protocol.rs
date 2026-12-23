@@ -129,6 +129,8 @@ pub fn tools() -> Value {
                     "name": {"type": "string", "description": "File name to save as."},
                     "connections": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Number of connections to use."},
                     "speed_limit": {"type": ["integer", "string"], "description": "Speed limit for this task alone: bytes per second, or text such as 500k, 2M or off."},
+                    "audio_url": {"type": "string", "description": "Address of a separate audio file whose sound is merged into the video at url. Needs ffmpeg."},
+                    "audio_only": {"type": "boolean", "default": false, "description": "Keep only the sound of the file at url. Needs ffmpeg."},
                     "paused": {"type": "boolean", "default": false, "description": "Add to the list without starting."}
                 },
                 "required": ["url"],

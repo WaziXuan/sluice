@@ -49,6 +49,24 @@ globalThis.sluiceMedia = (() => {
     return select;
   }
 
+  function soundPicker(group, msg) {
+    if (!group.sounds?.length) return null;
+    const id = 'sound:' + (group.groupId || group.id);
+    const select = node('select', 'quality');
+    select.setAttribute('aria-label', msg('soundLabel') + ' · ' + (group.name || ''));
+    for (const sound of [{ id: '', label: msg('soundNone') }, ...group.sounds]) {
+      const option = node('option', '', sound.id ? msg('soundAdd', '+ $1').replace('$1', () => sound.label) : sound.label);
+      option.value = sound.id;
+      option.selected = selections.get(id) === sound.id;
+      select.appendChild(option);
+    }
+    select.addEventListener('change', () => {
+      if (selections.size >= 50) selections.delete(selections.keys().next().value);
+      selections.set(id, select.value);
+    });
+    return select;
+  }
+
   function selected(id) { return selections.get(id) || ''; }
 
   function visible(enabled, hidden, playing, open, entries) {
@@ -102,6 +120,8 @@ globalThis.sluiceMedia = (() => {
       else if (group.autoOnlyReason === 'externalAudio' && !group.protected) {
         tags.appendChild(node('span', 'badge', msg('qualityAuto', 'Auto')));
       }
+      const sound = group.protected ? null : soundPicker(group, msg);
+      if (sound) tags.appendChild(sound);
       if (group.protected) {
         const prot = node('span', 'badge badge-protected', msg('protected', 'Protected'));
         prot.title = msg('protectedHint', '');
@@ -122,10 +142,20 @@ globalThis.sluiceMedia = (() => {
       } else {
         action.addEventListener('click', () => {
           const choice = quality ? quality.value : '';
-          if (onDownload) onDownload(group, choice, action);
+          if (onDownload) onDownload(group, choice, action, sound ? sound.value : '');
         });
       }
-      row.appendChild(action);
+      if (group.soundOnly && !group.protected) {
+        const only = node('button', 'action action-quiet', msg('groupAudioOnly', 'Audio only'));
+        only.type = 'button';
+        only.addEventListener('click', () => {
+          if (onDownload) onDownload(group, quality ? quality.value : '', only, 'only');
+        });
+        const actions = node('div', 'actions');
+        actions.appendChild(action);
+        actions.appendChild(only);
+        row.appendChild(actions);
+      } else row.appendChild(action);
       target.appendChild(row);
     }
   }

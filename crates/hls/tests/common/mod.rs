@@ -1,5 +1,7 @@
 //! Shared helpers for the HLS engine integration tests.
 
+#![allow(dead_code)]
+
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -124,6 +126,7 @@ pub fn make_job(
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             post: None,
+            sound: None,
         },
         probe: ProbeInfo {
             kind: TaskKind::Hls,

@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use crate::hand_over::{Plan, says_version};
 use crate::launcher::WindowLauncher;
 use crate::logs::Log;
-use crate::release::{Release, fetch, latest, newer};
+use crate::release::{Release, fetch, latest};
 use crate::swap::{self, Settled};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -335,13 +335,18 @@ impl Updater {
     async fn look(&self, source: &str) -> bool {
         self.phase(UpdatePhase::Checking);
         let found = match self.settings().await {
-            Some(settings) => latest(source, &settings).await,
+            Some(settings) => {
+                let key = std::env::var("SLUICE_UPDATE_URL")
+                    .and_then(|_| std::env::var("SLUICE_UPDATE_KEY"))
+                    .ok();
+                latest(source, &settings, VERSION, key.as_deref()).await
+            }
             None => Err(UpdateProblem::Unreachable),
         };
         let mut state = self.state();
         state.status.phase = UpdatePhase::Idle;
         let found = match found {
-            Ok(found) => found.filter(|r| newer(&r.version, VERSION)),
+            Ok(found) => found,
             Err(problem) => {
                 let text = format!("no answer about updates: {problem:?}");
                 self.0.log.info(&text);

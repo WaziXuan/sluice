@@ -8,7 +8,7 @@
 use std::fmt;
 
 use sluice_core::protocol::Capture;
-use sluice_core::{Error, ProbeInfo, RequestSpec, TaskId, TaskKind, TaskState, TaskView};
+use sluice_core::{Error, ProbeInfo, RequestSpec, Sound, TaskId, TaskKind, TaskState, TaskView};
 use url::Url;
 
 use crate::name::clean_file_name;
@@ -234,6 +234,8 @@ pub struct SourceIdentity {
     pub variant: Option<String>,
     /// HLS audio or subtitle track identifier.
     pub track: Option<String>,
+    /// What is done about the sound: only that, or the digest of its own link.
+    pub sound: Option<Digest>,
     /// HLS playlist identity digest.
     pub playlist_digest: Option<Digest>,
 }
@@ -287,6 +289,10 @@ impl SourceIdentity {
             last_modified,
             variant,
             track,
+            sound: request.sound.as_ref().map(|sound| match sound {
+                Sound::Only => Digest::from_bytes(b"only"),
+                Sound::From(link) => Digest::from_bytes(normalize_urls(&link.url).0.as_bytes()),
+            }),
             playlist_digest,
         }
     }
@@ -408,6 +414,9 @@ fn compare_with_mode(
         if existing.track != incoming.track {
             return VersionComparison::different(UncertaintyReason::DifferentTrack);
         }
+    }
+    if existing.sound != incoming.sound {
+        return VersionComparison::different(UncertaintyReason::DifferentTrack);
     }
     if strict_request && existing.final_url_digest != incoming.final_url_digest {
         if existing.base_url_digest == incoming.base_url_digest {
@@ -568,6 +577,10 @@ pub fn request_fingerprint(identity: &SourceIdentity, intent: CaptureIntent) -> 
     };
     push_opt_str(&mut buf, identity.variant.as_deref());
     push_opt_str(&mut buf, identity.track.as_deref());
+    // Only when there is one, so fingerprints saved by older versions stay valid.
+    if identity.sound.is_some() {
+        push_opt_digest(&mut buf, identity.sound.as_ref());
+    }
     Digest::from_bytes(&buf)
 }
 

@@ -15,7 +15,8 @@ const $ = (id) => document.getElementById(id);
 
 function msg(key, fallback = '') {
   try {
-    const value = chrome.i18n.getMessage(key);
+    // Chrome drops a $1 that nothing is given for; the caller fills it in.
+    const value = chrome.i18n.getMessage(key, ['$1']);
     return value || fallback;
   } catch {
     return fallback;
@@ -131,10 +132,9 @@ function render() {
   if (globalThis.sluiceMedia?.renderGroupedList && currentState && (Array.isArray(currentState.current) || Array.isArray(currentState.others))) {
     globalThis.sluiceMedia.renderGroupedList(list, currentState, {
       msg,
-      onDownload: (group, choice, action) => {
+      onDownload: (group, choice, action, sound) => {
         action.disabled = true;
-        action.textContent = msg('download');
-        sendDownload(group.entryId || group.groupId || group.id, choice, group.docGen || currentState.docGen || '');
+        sendDownload(group.entryId || group.groupId || group.id, choice, group.docGen || currentState.docGen || '', false, sound);
       },
     });
     return;
@@ -248,13 +248,14 @@ async function refresh() {
   refreshTasksState();
 }
 
-async function sendDownload(id, choice, docGen = '', saveAnyway = false) {
+async function sendDownload(id, choice, docGen = '', saveAnyway = false, sound = '') {
   const tabId = activeTabId;
   let result = { ok: false, message: msg('sendFail') };
   try {
     const payload = { type: 'popupDownload', tabId, id, choice };
     if (saveAnyway) payload.saveAnyway = true;
     if (docGen) payload.docGen = docGen;
+    if (sound) payload.sound = sound;
     result = await chrome.runtime.sendMessage(payload);
   } catch {
     result = { ok: false, message: msg('sendFail') };
@@ -262,7 +263,7 @@ async function sendDownload(id, choice, docGen = '', saveAnyway = false) {
   if (activeTabId !== tabId) return;
   showNotice(result?.message || msg(result?.ok ? 'sendOk' : 'sendFail'),
     result?.canSaveAnyway && (() => {
-      if (activeTabId === tabId) sendDownload(id, choice, docGen, true);
+      if (activeTabId === tabId) sendDownload(id, choice, docGen, true, sound);
     }));
   refresh();
 }

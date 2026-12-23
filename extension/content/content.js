@@ -6,6 +6,8 @@
 // - All text from the page or the service worker goes in through textContent.
 
 (() => {
+  // An embedded player runs in a page of its own; most frames never play anything.
+  const embedded = !!window.top && window !== window.top;
   const watchedMedia = new WeakSet();
   let host = null;
   let shadow = null;
@@ -29,7 +31,8 @@
   function msg(key, fallback = '') {
     if (!chrome.i18n || typeof chrome.i18n.getMessage !== 'function') return fallback;
     try {
-      const value = chrome.i18n.getMessage(key);
+      // Chrome drops a $1 that nothing is given for; the caller fills it in.
+      const value = chrome.i18n.getMessage(key, ['$1']);
       return value || fallback;
     } catch {
       return fallback;
@@ -65,7 +68,10 @@
     for (const media of root.querySelectorAll('video, audio')) watchMedia(media);
   }
 
+  let observing = false;
   function observeDom() {
+    if (observing) return;
+    observing = true;
     scanMedia(document);
     const mo = new MutationObserver((mutations) => {
       let removed = false;
@@ -113,6 +119,7 @@
   let directEnabled = false;
   let revision = 0;
   function refreshConsent() {
+    if (embedded) return;
     const current = ++revision;
     directEnabled = false;
     clicks.clear();
@@ -125,6 +132,7 @@
       floating = changes.floating.newValue === true;
       if (floating && resizeObserver) scanMedia(document);
       else for (const video of players) untrack(video);
+      if (embedded) refreshState();
       updateVisibility();
     }
     if (area === 'local' && changes.hiddenSites) refreshState();
@@ -274,10 +282,12 @@
 
   function onMediaStateChange({ target }) {
     if (!target.matches?.('video')) return;
+    observeDom();
     if (!target.paused && !target.ended) trackPlayer(target);
     else if (!panelOpen || target !== anchor) untrack(target);
     updateVisibility();
     reportPlayers();
+    if (embedded) refreshState();
   }
 
   function playerPlacement(video) {
@@ -491,6 +501,8 @@
       font-weight: 600;
       cursor: pointer;
     }
+    .actions { flex: none; display: flex; flex-direction: column; gap: 4px; }
+    .action-quiet { background: transparent; color: var(--accent); }
     .action[disabled] {
       background: transparent;
       color: var(--muted);
@@ -617,7 +629,7 @@
     if (globalThis.sluiceMedia?.renderGroupedList && currentGroups && (Array.isArray(currentGroups.current) || Array.isArray(currentGroups.others))) {
       globalThis.sluiceMedia.renderGroupedList(body, currentGroups, {
         msg,
-        onDownload: (group, choice) => {
+        onDownload: (group, choice, _action, sound) => {
           notice.textContent = '';
           if (lockedPlayerId && (!anchor || !anchor.isConnected || playerIdFor(anchor) !== lockedPlayerId)) {
             dismiss();
@@ -629,6 +641,7 @@
             choice,
             docGen: group.docGen || currentDocGen,
             playerId: lockedPlayerId || '',
+            ...(sound ? { sound } : {}),
           }).then((result) => {
             if (result && result.ok) notice.textContent = msg('sendOk');
             else notice.textContent = (result && result.message) || msg('sendFail');
@@ -725,6 +738,7 @@
 
   let stateRevision = 0;
   async function refreshState() {
+    if (embedded && !players.size && !panelOpen) return;
     const current = ++stateRevision;
     const state = await send({
       type: 'getState',
@@ -760,7 +774,8 @@
     floating = (await chrome.storage.local.get('floating')).floating === true;
     resizeObserver = new ResizeObserver(schedulePlacement);
     resizeObserver.observe(document.documentElement);
-    observeDom();
+    if (!embedded || document.querySelector('video, audio')) observeDom();
+    if (embedded) window.addEventListener('pagehide', () => { if (players.size) { players.clear(); reportPlayers(); } });
     window.addEventListener('scroll', schedulePlacement, { capture: true, passive: true });
     window.addEventListener('resize', schedulePlacement, { passive: true });
     document.addEventListener('fullscreenchange', schedulePlacement);

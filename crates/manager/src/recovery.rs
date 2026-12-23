@@ -652,6 +652,7 @@ impl IdentitySourceCheck {
             last_modified: last_modified.cloned().filter(|e| !e.trim().is_empty()),
             variant: None,
             track: None,
+            sound: None,
             playlist_digest: hls
                 .filter(|h| !h.is_empty())
                 .map(|h| Digest::from_bytes(h.as_bytes())),
@@ -1541,10 +1542,18 @@ impl Actor {
         binding: Option<&str>,
         reply: oneshot::Sender<Result<Reply>>,
     ) {
-        let request = self.with_user_agent(request);
+        let mut request = self.with_user_agent(request);
         let prep = (|| {
             capture::checked_url(&request)?;
             let task = self.tasks.get_mut(&id).ok_or_else(|| not_found(id))?;
+            // One new link cannot stand for two, and progress is kept for each.
+            if task.record.request.sound_link().is_some() || request.sound_link().is_some() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "无法更换链接：这个任务的视频和音频是两个链接，请重新添加",
+                ));
+            }
+            request.sound = task.record.request.sound.clone();
             if !relink::can_relink(task.state()) {
                 return Err(relink::refused());
             }

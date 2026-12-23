@@ -150,7 +150,8 @@ async fn mcp_initialize_list_and_tool_calls_against_fake_daemon() {
             "url": "https://example.test/new.bin?token=topsecret",
             "dir": "C:/tmp/dl",
             "name": "renamed.bin",
-            "connections": 5
+            "connections": 5,
+            "audio_url": "https://example.test/sound.m4a?token=topsecret"
         }}
     }))
     .await;
@@ -173,6 +174,10 @@ async fn mcp_initialize_list_and_tool_calls_against_fake_daemon() {
             .unwrap();
         assert_eq!(sent.file_name.as_deref(), Some("renamed.bin"));
         assert_eq!(sent.connections, Some(5));
+        assert_eq!(
+            sent.request.sound_link().unwrap().url,
+            "https://example.test/sound.m4a?token=topsecret"
+        );
         assert_eq!(sent.dir.as_deref(), Some(std::path::Path::new("C:/tmp/dl")));
     }
 

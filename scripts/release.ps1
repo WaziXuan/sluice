@@ -8,7 +8,10 @@
 #
 # 发布的文件：
 #   Sluice-<版本>-windows-x64.zip    给人下载，带安装脚本和扩展
-#   四个 exe 和 latest.json          给已经装好的 Sluice 更新用
+#   四个 exe、latest.json 和它的签名  给已经装好的 Sluice 更新用
+#
+# 签名用的私钥不在仓库里，也不能放到 GitHub 上。没有它，装好的 Sluice 不接受新版本，
+# 所以要另外备份。位置：$env:SLUICE_SIGN_KEY，没有设置时是 ~\.sluice-release\signing-key.pem。
 
 param([switch]$Publish)
 Set-StrictMode -Version Latest
@@ -24,6 +27,10 @@ $text = (Get-Content $notes -Raw -Encoding utf8) -replace "`r", ''
 $parts = [regex]::Match($text, '(?s)^\s*## 中文\n(.*)\n## English\n(.*)$')
 if (-not $parts.Success) { throw "$notes 里要先有 '## 中文'，再有 '## English'" }
 if (git status --porcelain) { throw '先提交改动' }
+$key = $env:SLUICE_SIGN_KEY ? $env:SLUICE_SIGN_KEY : "$env:USERPROFILE\.sluice-release\signing-key.pem"
+if (-not (Test-Path $key)) { throw "没有找到签名用的私钥：$key" }
+$openssl = Join-Path (git --exec-path) '..\..\..\usr\bin\openssl.exe'
+if (-not (Test-Path $openssl)) { throw '没有找到 Git 自带的 openssl.exe' }
 
 # 单独的目录；程序里不留下这台电脑的路径。
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$((Get-Location).Path)=sluice"
@@ -67,6 +74,18 @@ $list = [ordered]@{
         })
 }
 [IO.File]::WriteAllText((Join-Path (Get-Location) "$out\latest.json"), ($list | ConvertTo-Json -Depth 4))
+
+$public = New-TemporaryFile
+& $openssl pkeyutl -sign -rawin -inkey $key -in "$out\latest.json" -out "$out\latest.json.sig"
+if ($LASTEXITCODE) { throw '签名失败' }
+& $openssl pkey -in $key -pubout -outform DER -out $public
+if ($LASTEXITCODE) { throw '读不了私钥' }
+$half = [Convert]::ToHexString([IO.File]::ReadAllBytes($public)[-32..-1]).ToLower()
+& $openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey $public -in "$out\latest.json" -sigfile "$out\latest.json.sig" | Out-Null
+$verified = $LASTEXITCODE -eq 0
+Remove-Item $public
+if (-not $verified) { throw '签名没有通过检查' }
+if (-not (Get-Content crates\daemon\src\release.rs -Raw).Contains("`"$half`"")) { throw '这把私钥和程序里的公钥不是一对' }
 
 $files = Get-ChildItem $out -File
 $files | ForEach-Object { '{0,12:N0}  {1}  {2}' -f $_.Length, (Get-FileHash $_.FullName).Hash.ToLower(), $_.Name }

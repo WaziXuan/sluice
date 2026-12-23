@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use sluice_core::{RequestSpec, Sound};
+
 use crate::cli::parse::{
     AddOptions, Cli, ClientCommand, Parsed, is_download_url, parse_args, parse_limit,
 };
@@ -29,6 +31,7 @@ fn parses_add_with_all_options() {
         parsed.cli,
         Cli::Client(ClientCommand::Add(AddOptions {
             url: "https://example.test/a.bin?x=1".into(),
+            sound: None,
             dir: Some(PathBuf::from("C:/dl")),
             name: Some("名字.bin".into()),
             connections: Some(8),
@@ -146,6 +149,15 @@ fn rejects_bad_arguments() {
         &["add", "https://example.test/a", "-c", "33"],
         &["add", "https://example.test/a", "-c", "abc"],
         &["add", "https://example.test/a", "-n", ""],
+        &["add", "https://example.test/a", "--audio"],
+        &["add", "https://example.test/a", "--audio", "file:///c:/a"],
+        &[
+            "add",
+            "https://example.test/a",
+            "--audio-only",
+            "--audio",
+            "https://example.test/b",
+        ],
         &["add", "https://example.test/a", "-d", ""],
         &["add", "https://example.test/a", "https://example.test/b"],
         &["add", "https://example.test/a", "--unknown"],
@@ -213,4 +225,17 @@ fn tune_and_add_take_a_limit_of_their_own() {
     };
     assert_eq!(options.speed_limit, Some(0));
     assert!(options.paused);
+
+    let sound = |args: &[&str]| match parse(args) {
+        Cli::Client(ClientCommand::Add(options)) => options.sound,
+        _ => panic!("not an add"),
+    };
+    let video = "https://example.test/v";
+    assert_eq!(sound(&["add", video, "--audio-only"]), Some(Sound::Only));
+    assert_eq!(
+        sound(&["add", video, "--audio", "https://example.test/a"]),
+        Some(Sound::From(Box::new(RequestSpec::new(
+            "https://example.test/a"
+        ))))
+    );
 }

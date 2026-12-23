@@ -22,12 +22,25 @@ const PROGRAMS: [&str; 4] = [
 const OWN: &str = env!("CARGO_PKG_VERSION");
 const NEW: &str = "9.9.9";
 const LIST: &str = "/latest/download/latest.json";
+const SIGNATURE: &str = "/download/v9.9.9/latest.json.sig";
+
+fn public_key() -> String {
+    use ring::signature::KeyPair;
+    let key = key();
+    let bytes = key.public_key().as_ref();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 struct Pc {
     root: tempfile::TempDir,
     pipe: String,
     server: TestServer,
     child: Option<Child>,
+}
+
+/// Any 32 bytes are a key; this one is only for these tests.
+fn key() -> ring::signature::Ed25519KeyPair {
+    ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).expect("key")
 }
 
 fn sha256(data: &[u8]) -> String {
@@ -102,11 +115,15 @@ impl Pc {
         let list = serde_json::json!({
             "version": NEW, "notes": {"zh": "新", "en": "new"}, "files": files,
         });
-        let route = Route {
-            body: list.to_string().into(),
-            ..Route::default()
-        };
-        self.server.set(LIST, route);
+        let list = list.to_string();
+        let signature = key().sign(list.as_bytes()).as_ref().to_vec();
+        for (path, body) in [(LIST, list.into_bytes()), (SIGNATURE, signature)] {
+            let route = Route {
+                body: body.into(),
+                ..Route::default()
+            };
+            self.server.set(path, route);
+        }
     }
 
     fn settings(&self, auto_update: bool) -> Settings {
@@ -129,6 +146,7 @@ impl Pc {
             .env("SLUICE_HOME", self.home())
             .env("SLUICE_PIPE", &self.pipe)
             .env("SLUICE_UPDATE_URL", self.server.url("/"))
+            .env("SLUICE_UPDATE_KEY", public_key())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -270,8 +288,10 @@ async fn every_start_looks_but_only_tells_when_updates_are_manual() {
         assert!(matches!(pc.ask(Ask::Quit).await, Reply::Ok));
         pc.first_ends().await;
     }
-    // Nothing but the list was fetched, and the window's own question changes nothing.
-    assert_eq!(pc.server.seen().len(), 2);
+    // Nothing but the list and its signature was fetched, and the window's own question
+    // changes nothing.
+    assert_eq!(pc.server.seen().len(), 4);
+    assert_eq!(pc.asked_for(SIGNATURE), 2);
     assert_eq!(pc.file("sluicectl.exe"), b"old sluicectl.exe");
 }
 
@@ -427,6 +447,26 @@ async fn a_damaged_file_changes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_of_somebody_else_is_not_even_offered() {
+    let mut pc = Pc::new().await;
+    pc.publish("good");
+    // Everything fits together, as it would after a break-in, but the signature is of another list.
+    let route = Route {
+        body: key().sign(b"another list").as_ref().to_vec().into(),
+        ..Route::default()
+    };
+    pc.server.set(SIGNATURE, route);
+    pc.save(&pc.settings(true));
+    pc.start();
+    let status = pc.status_when(|s| s.problem.is_some()).await;
+    assert_eq!(status.problem, Some(UpdateProblem::NotSigned));
+    assert_eq!(status.offer, None);
+    assert_eq!(pc.asked_for(&format!("/download/v{NEW}/sluice.exe")), 0);
+    assert_eq!(leftovers(&pc.app()), [""; 0]);
+    pc.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_that_was_not_installed_is_left_alone() {
     let mut pc = Pc::new().await;
     fs::remove_file(pc.app().join("com.wazixuan.sluice.json")).expect("remove");
@@ -437,7 +477,8 @@ async fn a_copy_that_was_not_installed_is_left_alone() {
     assert!(!status.can_install);
     assert!(pc.client().await.request(Ask::InstallUpdate).await.is_err());
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(pc.server.seen().len(), 1);
+    // The list and its signature, and none of the programs.
+    assert_eq!(pc.server.seen().len(), 2);
     assert!(leftovers(&pc.app()).is_empty());
     pc.end().await;
 }

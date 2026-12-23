@@ -7,9 +7,11 @@ mod join;
 mod playlist;
 mod probe;
 mod run;
+mod sound;
 mod tracks;
 
 pub use run::verify_relink_identity;
+pub use sound::SoundEngine;
 
 use std::path::PathBuf;
 
@@ -48,7 +50,10 @@ impl Engine for HlsEngine {
         TaskKind::Hls
     }
     fn probe<'a>(&'a self, request: &'a RequestSpec) -> BoxFuture<'a, Result<ProbeInfo>> {
-        Box::pin(async move { probe::probe(&self.client, request).await })
+        Box::pin(async move {
+            sound::no_second_link(request)?;
+            probe::probe(&self.client, request).await
+        })
     }
     fn preflight_relink<'a>(
         &'a self,
@@ -67,6 +72,9 @@ impl Engine for HlsEngine {
     }
 
     fn run(&self, job: Job, ctx: JobContext) -> BoxFuture<'_, Result<Outcome>> {
-        Box::pin(async move { run::run(&self.client, self.ffmpeg.as_deref(), job, ctx).await })
+        Box::pin(async move {
+            sound::no_second_link(&job.request)?;
+            run::run(&self.client, self.ffmpeg.as_deref(), job, ctx).await
+        })
     }
 }

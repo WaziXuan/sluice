@@ -153,8 +153,10 @@ async fn run_list(client: &Client, json: bool) -> i32 {
 }
 
 async fn run_add(client: &Client, options: AddOptions, json: bool) -> i32 {
+    let mut request = RequestSpec::new(options.url.clone());
+    request.sound = options.sound.clone();
     let task = NewTask {
-        request: RequestSpec::new(options.url.clone()),
+        request,
         kind: None,
         dir: options.dir.clone(),
         file_name: options.name.clone(),
@@ -303,7 +305,8 @@ pub fn usage_text() -> &'static str {
     "sluicectl — Sluice 下载管理器的命令行
 
 用法：
-  sluicectl add <地址> [-d 目录] [-n 名字] [-c 连接数] [-l 限速] [--paused | --wait] [--json]
+  sluicectl add <地址> [-d 目录] [-n 名字] [-c 连接数] [-l 限速]
+                [--audio 音频地址 | --audio-only] [--paused | --wait] [--json]
   sluicectl list [--json]
   sluicectl show <编号> [--json]
   sluicectl pause <编号> [--json]
@@ -319,6 +322,8 @@ pub fn usage_text() -> &'static str {
   -n, --name <名字>       保存的文件名
   -c, --connections <数>  连接数（1 到 32）
   -l, --limit <速度>      这个任务自己的限速
+  --audio <地址>          把这个链接里的声音合并进视频
+  --audio-only            只保留声音
   --paused                只加入列表，先不开始
   --wait                  等任务结束后再退出
   --delete-file           移除任务时同时删除已下载的文件

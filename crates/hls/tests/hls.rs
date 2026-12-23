@@ -1531,6 +1531,7 @@ async fn error_messages_never_contain_cookie_auth_or_query() {
             url: server.url("/nope.m3u8?token=supersecret"),
             headers: vec![("Cookie".into(), "sid=supersecret".into())],
             post: None,
+            sound: None,
         })
         .await
         .expect_err("404");

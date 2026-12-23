@@ -29,7 +29,8 @@ export function serialize(fn) {
 
 export function i18n(key, fallback = '') {
   try {
-    const value = chrome.i18n.getMessage(key);
+    // Chrome drops a $1 that nothing is given for; the caller fills it in.
+    const value = chrome.i18n.getMessage(key, ['$1']);
     return value || fallback;
   } catch {
     return fallback;
@@ -187,12 +188,16 @@ export function writeFramePlayers(tabId, { gen, frameId = 0, players = [], activ
       playTs: typeof p.playTs === 'number' && Number.isFinite(p.playTs) ? p.playTs : 0,
     })).filter((p) => p.playerId);
     const patch = { [`${PLAYERS_PREFIX}${tabId}`]: [...kept, ...normalized].slice(-48) };
+    // The page's own player comes first; one in a frame counts while the page has none.
+    const stored = await readActivePlayerId(tabId);
+    const elsewhere = !!stored && kept.some((p) => p.playerId === stored);
+    if (typeof activePlayerId === 'string' && normalized.some((p) => p.playerId === activePlayerId)
+      && (safeFrame === 0 || !elsewhere)) {
+      patch[`${ACTIVE_PLAYER_PREFIX}${tabId}`] = activePlayerId.slice(0, 64);
+    } else if (!elsewhere) {
+      patch[`${ACTIVE_PLAYER_PREFIX}${tabId}`] = '';
+    }
     if (safeFrame === 0) {
-      if (typeof activePlayerId === 'string' && normalized.some((p) => p.playerId === activePlayerId)) {
-        patch[`${ACTIVE_PLAYER_PREFIX}${tabId}`] = activePlayerId.slice(0, 64);
-      } else {
-        patch[`${ACTIVE_PLAYER_PREFIX}${tabId}`] = '';
-      }
       if (typeof pageTitle === 'string' && pageTitle) {
         patch[`${TITLE_PREFIX}${tabId}`] = pageTitle.slice(0, 120);
       }

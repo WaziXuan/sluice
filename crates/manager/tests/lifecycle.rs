@@ -1322,3 +1322,33 @@ async fn hls_relink_with_checkpoint_rejects_engine_without_preflight_support() {
     let after = h.store.load_tasks().unwrap().remove(0);
     assert!(before.request.url == after.request.url && before.checkpoint == after.checkpoint);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_date_of_the_server_is_used_only_when_asked_for() {
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_445_412_480);
+    for wanted in [false, true] {
+        let h = Harness::new(Settings {
+            server_date: wanted,
+            ..Settings::default()
+        })
+        .await;
+        let mut info = probe_info(TaskKind::Http);
+        info.last_modified = Some("Wed, 21 Oct 2015 07:28:00 GMT".into());
+        h.http().set_probe(ProbeScript::Info(info));
+        // The fake engine writes nothing, so the finished file is put there first.
+        let gate = RunScript::SlowSteps {
+            values: vec![500],
+            interval_ms: 1000,
+        };
+        h.http().set_run(gate);
+        let id = h.add("http://127.0.0.1/file.bin").await;
+        let view = h.wait_state(id, |s| s.is_active()).await;
+        wait_until(|| !h.http().jobs().is_empty()).await;
+        let path = h.http().jobs()[0].target.clone();
+        std::fs::create_dir_all(&view.dir).unwrap();
+        std::fs::write(&path, b"done").unwrap();
+        h.wait_state(id, |s| *s == TaskState::Done).await;
+        let date = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(date == old, wanted);
+    }
+}

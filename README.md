@@ -8,12 +8,13 @@ A download manager for Windows, written in Rust. It downloads over several conne
 
 - **Several connections.** HTTP, HTTPS and FTP, with up to 32 connections per download. Before resuming it checks that the file on the server is still the same. Unfinished files are only ever called `.part`, and existing files are never overwritten.
 - **m3u8 video.** Choose the quality; the parts are joined into one file, and turned into MP4 if ffmpeg is installed. Plain AES-128 works. DRM does not.
+- **Sound.** Joins a video with a separate audio file, or keeps only the sound. Needs ffmpeg.
 - **Browser downloads.** Ask first, start right away, or leave them to the browser. Works with the Neat Download Manager extension for Chrome, and comes with an extension of its own.
 - **Expired links.** Replace the link, or click the download in the browser again; what is already there is kept.
 - **Many at once.** Pull a box over the list to select, or use Ctrl, Shift and Shift with the arrow keys, then pause, resume or remove them together.
 - **Proxy.** Off, the one set in Windows, or a manual one. When a proxy on this PC isn't running, Sluice can go direct or refuse to.
 - **Light.** The service and the window are separate programs, so a closed window uses no graphics memory.
-- **Updates.** Sluice looks for a new version at every start. It can install updates by itself or leave that to you. If a new version doesn't start, the one before it comes back.
+- **Updates.** Sluice looks for a new version at every start. It can install updates by itself or leave that to you. Updates must carry the author's signature. If a new version doesn't start, the one before it comes back.
 
 The interface is available in English and Simplified Chinese. Notifications and the tray menu are in Chinese only for now.
 

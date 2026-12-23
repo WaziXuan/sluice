@@ -180,6 +180,19 @@ async fn garbage_and_bad_payloads_are_ignored_or_rejected() {
             }
             _ => panic!("expected rejection for {url}"),
         }
+        // The same for the link of a separate sound.
+        let sound = serde_json::json!({"from": {"url": url}});
+        let frame = serde_json::json!({
+            "seq": 6,
+            "cmd": "capture",
+            "capture": {"request": {"url": "https://a.test/v", "sound": sound}}
+        });
+        let Disposition::Reply(bytes) = host.handle_frame(frame.to_string().as_bytes()).await
+        else {
+            panic!("expected rejection for {url}");
+        };
+        let message = parse_reply(&bytes)["error"]["message"].to_string();
+        assert!(message.contains("链接"), "{message}");
     }
     // A capture whose payload does not match `Capture` at all.
     match host

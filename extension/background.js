@@ -3,8 +3,8 @@
 // context menu and the native messaging conversation with sluice-host.
 
 import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, directFile, quietWindow, buildCapture, decideCapture, runCapture } from './lib/capture.js';
-import { findEntry, isDownloadable, newEntryId } from './lib/entries.js';
-import { buildGroups, matchPlayerToEntry } from './lib/groups.js';
+import { findEntry, isDownloadable, newEntryId, publicEntry, soundEntries } from './lib/entries.js';
+import { buildGroups, matchPlayerToEntry, safeTitle } from './lib/groups.js';
 import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
 import { attachTrackOptions, isRestrictedChild, readPlaylistText, trackCatalog, visibleTrackOptions } from './lib/tracks.js';
 import { sniffResponse } from './lib/sniff.js';
@@ -247,7 +247,8 @@ async function tellPage(result, tabId, page) {
 async function handOver(capture, tabId, page, options) {
   const site = hostFromUrl(page);
   const binding = boundRelink;
-  if (!binding) return sendCapture(capture, undefined, { ...options, site });
+  // A chosen sound asks for a file of its own, not for a new link of a waiting task.
+  if (!binding || options.sound) return sendCapture(capture, undefined, { ...options, site });
   const attempt = recoveryManager.matchCandidate({
     sessionRef: binding.sessionRef, sourceSite: page, tabId,
   });
@@ -266,14 +267,48 @@ async function handOver(capture, tabId, page, options) {
   return { ...result, relinkBound: true };
 }
 
-async function groupsForTab(tabId, activePlayerId = null, pageTitleOverride = '') {
-  const [entries, players, storedActive, docGen, storedTitle] = await Promise.all([
+let hostFeatures = { until: 0, list: [] };
+/** What the app can do. Kept for a moment, because every change on a page asks again. */
+async function featuresOfHost() {
+  if (hostFeatures.until < Date.now()) {
+    const answer = await hello();
+    hostFeatures = { until: Date.now() + 20_000, list: Array.isArray(answer?.features) ? answer.features : [] };
+  }
+  return hostFeatures.list;
+}
+
+/** Players number themselves per frame, so the frame becomes part of the name here. */
+function playerIn(frameId, playerId) {
+  return frameId > 0 && typeof playerId === 'string' && playerId ? `f${frameId}:${playerId}` : playerId;
+}
+
+/** An embedded page gets only what it asked for itself, or what nobody can be named for. */
+function seenInFrame(entry, frameId) {
+  return !(frameId > 0) || !(entry.frameId >= 0) || entry.frameId === frameId;
+}
+
+function offerSound(groups, entries) {
+  for (const group of groups) {
+    const entry = findEntry(entries, group.entryId);
+    if (!isDownloadable(entry) || group.protected || entry.kind === 'audio') continue;
+    group.soundOnly = true;
+    const mates = soundEntries(entries, entry).filter((e) => !isRestrictedChild(entries, e.url));
+    group.sounds = mates.map((e) => {
+      const { id, name, sizeLabel } = publicEntry(e);
+      return { id, label: [safeTitle(name, 40), sizeLabel].filter(Boolean).join(' · ') };
+    });
+  }
+}
+
+async function groupsForTab(tabId, activePlayerId = null, pageTitleOverride = '', frameId = 0) {
+  const [all, players, storedActive, docGen, storedTitle] = await Promise.all([
     readEntries(tabId),
     readPlayers(tabId),
     readActivePlayerId(tabId),
     getTabGen(tabId),
     readPageTitle(tabId),
   ]);
+  const entries = all.filter((entry) => seenInFrame(entry, frameId));
   const effectiveActive = (typeof activePlayerId === 'string' && activePlayerId)
     ? activePlayerId.slice(0, 64)
     : storedActive;
@@ -284,9 +319,10 @@ async function groupsForTab(tabId, activePlayerId = null, pageTitleOverride = ''
     docGen,
     pageTitle: pageTitleOverride || storedTitle || '',
   });
-  const nativeHello = entries.some((entry) => entry.nativeChoices?.length) ? await hello() : null;
-  attachTrackOptions(groups.groups, entries, Array.isArray(nativeHello?.features) && nativeHello.features.includes('track'));
-  lastCounts.set(tabId, groups.groups.length);
+  const features = entries.some((entry) => isDownloadable(entry) && entry.kind !== 'audio') ? await featuresOfHost() : [];
+  attachTrackOptions(groups.groups, entries, features.includes('track'));
+  if (features.includes('sound')) offerSound(groups.groups, entries);
+  if (!(frameId > 0)) lastCounts.set(tabId, groups.groups.length);
   return { groups, docGen };
 }
 
@@ -484,25 +520,30 @@ function failureMessage(outcome) {
  * Send one URL the user picked (`explicit: true`). When the backend does not
  * take it, the browser downloads the file itself so nothing is lost.
  */
-async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, selection, saveAnyway }) {
+async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, selection, saveAnyway, sound }) {
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
     return { ok: false, outcome: 'invalid', message: msg('sendFail') };
   }
-  const reqInfo = await lookupRequest(url);
-  const capture = buildCapture(
-    { url },
-    {
-      kind,
-      cookie: await cookieHeaderFor(url),
-      referrer: (reqInfo && reqInfo.referrer) || referrer || '',
-      userAgent: (reqInfo && reqInfo.ua) || navigator.userAgent,
-      size: reqInfo && typeof reqInfo.size === 'number' ? reqInfo.size : null,
-      pageTitle: pageTitle || null,
-      explicit: true,
-    },
-  );
+  const describe = async (link) => {
+    const reqInfo = await lookupRequest(link);
+    return buildCapture(
+      { url: link },
+      {
+        kind,
+        cookie: await cookieHeaderFor(link),
+        referrer: (reqInfo && reqInfo.referrer) || referrer || '',
+        userAgent: (reqInfo && reqInfo.ua) || navigator.userAgent,
+        size: reqInfo && typeof reqInfo.size === 'number' ? reqInfo.size : null,
+        pageTitle: pageTitle || null,
+        explicit: true,
+      },
+    );
+  };
+  const capture = await describe(url);
+  if (sound) capture.size = null;
+  const wanted = sound?.url ? { from: (await describe(sound.url)).request } : sound;
   if (!(await isAllowed())) return { ok: false, message: msg('sendFail') };
-  const result = await sendBrowserCapture(capture, tabId, page || referrer, { selection, saveAnyway });
+  const result = await sendBrowserCapture(capture, tabId, page || referrer, { selection, saveAnyway, sound: wanted });
   if (result.outcome === 'accept') {
     await setTabError(tabId, '');
     const receipt = captureReceiptFromResult(result.correlation, result);
@@ -516,7 +557,7 @@ async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, se
     const receipt = captureReceiptFromResult(result.correlation, result);
     return { ok: false, outcome: receipt.outcome, correlated: true, message: msg('dupPossible') };
   }
-  if (result.outcome === 'unknown' || result.relinkBound || selection || saveAnyway) {
+  if (result.outcome === 'unknown' || result.relinkBound || selection || saveAnyway || sound) {
     return { ok: false, outcome: result.outcome, message: msg(result.outcome === 'unknown' ? 'captureUnknown' : 'sendFail') };
   }
   let fallback = false;
@@ -677,6 +718,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       url: sniffed.url,
       kind: sniffed.kind,
       name: sniffed.name || null,
+      ...(sniffed.track ? { track: true } : {}),
       size: sniffed.size,
       contentType: sniffed.contentType,
       etag,
@@ -888,8 +930,9 @@ async function handleMessage(message, sender) {
       const ok = await writeFramePlayers(senderTabId, {
         gen,
         frameId: safeFrame,
-        players: message.players,
-        activePlayerId: message.activePlayerId,
+        players: (Array.isArray(message.players) ? message.players : [])
+          .map((p) => ({ ...p, playerId: playerIn(safeFrame, p?.playerId) })),
+        activePlayerId: playerIn(safeFrame, message.activePlayerId),
         pageTitle,
       });
       return { ok, docGen: gen };
@@ -898,7 +941,7 @@ async function handleMessage(message, sender) {
     case 'getState': {
       if (senderTabId < 0) return { entries: [], hidden: false, host: '', docGen: '' };
       const pageTitle = senderTab && typeof senderTab.title === 'string' ? senderTab.title : '';
-      const { groups, docGen } = await groupsForTab(senderTabId, message.playerId, pageTitle);
+      const { groups, docGen } = await groupsForTab(senderTabId, playerIn(sender.frameId, message.playerId), pageTitle, sender.frameId);
       const host = hostFromUrl(senderTab && senderTab.url ? senderTab.url : '');
       const hidden = host ? (await readHiddenSites()).includes(host) : false;
       const site = await sites.viewFor(host);
@@ -918,7 +961,9 @@ async function handleMessage(message, sender) {
     case 'downloadEntry': {
       return captureFromTab(senderTabId, message.id, message.choice, {
         docGen: message.docGen,
-        playerId: message.playerId,
+        playerId: playerIn(sender.frameId, message.playerId),
+        frameId: sender.frameId,
+        sound: typeof message.sound === 'string' ? message.sound : '',
       });
     }
     case 'altClick': {
@@ -991,6 +1036,7 @@ async function handleMessage(message, sender) {
       const tabId = typeof message.tabId === 'number' ? message.tabId : -1;
       return captureFromTab(tabId, message.id, message.choice, {
         docGen: message.docGen, popup: true, saveAnyway: message.saveAnyway === true,
+        sound: typeof message.sound === 'string' ? message.sound : '',
       });
     }
     case 'popupSetHidden': {
@@ -1070,7 +1116,7 @@ async function handleMessage(message, sender) {
 }
 
 /** Shared by the page panel and the popup: resolve an entry id in one tab's stored list. */
-async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, saveAnyway } = {}) {
+async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, saveAnyway, sound = '', frameId = 0 } = {}) {
   if (tabId < 0) return { ok: false, message: msg('sendFail') };
   const hasDocGen = typeof docGen === 'string' && docGen !== '';
   const hasPlayerId = typeof playerId === 'string' && playerId !== '';
@@ -1085,7 +1131,11 @@ async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, save
     return { ok: false, message: msg('sendFail') };
   }
   const entry = findEntry(entries, id);
-  if (!entry || !isDownloadable(entry)) return { ok: false, message: msg('sendFail') };
+  if (!entry || !isDownloadable(entry) || !seenInFrame(entry, frameId)) return { ok: false, message: msg('sendFail') };
+  // Only 'only' or the id of an entry offered for this one; never an address.
+  const soundFrom = (list, main) => soundEntries(list, main).find((e) => e.id === sound && !isRestrictedChild(list, e.url));
+  const mate = sound && sound !== 'only' ? soundFrom(entries, entry) : null;
+  if (sound && (sound === 'only' ? entry.kind === 'audio' : !mate)) return { ok: false, message: msg('sendFail') };
   if (isRestrictedChild(entries, entry.url)) {
     return { ok: false, message: msg('sendFail') };
   }
@@ -1106,7 +1156,7 @@ async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, save
     }
     if (!native) url = selected.url;
   }
-  const dedupeKey = `${tabId}:${id}:${choice || ''}`;
+  const dedupeKey = `${tabId}:${id}:${choice || ''}:${sound}`;
   const now = Date.now();
   if (saveAnyway) {
     const grant = copyGrants.get(dedupeKey);
@@ -1131,6 +1181,7 @@ async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, save
   if ((hasDocGen && docGen !== latestGen) || (!hasDocGen && Number(latestGen) > 1)
     || !latestEntry || !isDownloadable(latestEntry) || isRestrictedChild(latestEntries, url)
     || isRestrictedChild(latestEntries, latestEntry.url)
+    || (mate && soundFrom(latestEntries, latestEntry)?.url !== mate.url)
     || (native && (latestEntry.url !== url || !latestEntry.nativeChoices?.some((item) => item.id === native.id
       && item.variant === native.variant && item.track === native.track)))
     || (!native && choice && !latestEntry.choices?.some((item) => item.id === choice && item.url === url))) {
@@ -1146,6 +1197,7 @@ async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, save
     pageTitle: tab && tab.title ? tab.title : null,
     selection: native ? { variant: native.variant, ...(native.track ? { track: native.track } : {}) } : undefined,
     saveAnyway,
+    sound: mate ? { url: mate.url } : sound || undefined,
   });
   const canSaveAnyway = popup && ['reused', 'candidate'].includes(result.outcome) && result.correlated;
   if (canSaveAnyway) {

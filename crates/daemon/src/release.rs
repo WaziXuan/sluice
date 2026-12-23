@@ -1,5 +1,9 @@
 //! Reads `latest.json` of a release and fetches its files.
+//!
+//! `latest.json` holds the checksums of the programs and is itself signed. The key for that
+//! is not on GitHub, so whoever gets into the account still cannot send out an update.
 
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sluice_core::protocol::UpdateProblem;
@@ -9,6 +13,8 @@ use sluice_http::LocalProxy;
 use crate::swap::PROGRAMS;
 
 const MAX_LIST: u64 = 256 * 1024;
+/// Ed25519; the other half stays with the author. See `scripts/release.ps1`.
+const KEY: &str = "f1db878baec770d7fe3886435f74fef1a0db69ec7333396f55b1c62b924e8986";
 const MAX_PROGRAM: u64 = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -82,15 +88,42 @@ pub fn newer(version: &str, than: &str) -> bool {
     matches!((number(version), number(than)), (Some(a), Some(b)) if a > b)
 }
 
-/// The newest release; `None` when there is none yet.
-pub async fn latest(source: &str, settings: &Settings) -> Result<Option<Release>, UpdateProblem> {
+fn signed(text: &[u8], signature: &[u8], key: &str) -> bool {
+    let key: Option<Vec<u8>> = (key.len() == 64 && key.is_ascii())
+        .then(|| {
+            (0..64)
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&key[at..at + 2], 16).ok())
+        })
+        .and_then(Iterator::collect);
+    key.is_some_and(|key| {
+        let key = UnparsedPublicKey::new(&ED25519, key);
+        key.verify(text, signature).is_ok()
+    })
+}
+
+/// The newest release when it is newer than `own` and really comes from the author.
+/// `key` is only for tests, which have a source of their own.
+pub async fn latest(
+    source: &str,
+    settings: &Settings,
+    own: &str,
+    key: Option<&str>,
+) -> Result<Option<Release>, UpdateProblem> {
     let url = format!("{source}latest/download/latest.json");
-    match fetch(&url, settings, MAX_LIST, |_| {}).await? {
-        None => Ok(None),
-        Some(text) => Release::read(&text)
-            .map(Some)
-            .ok_or(UpdateProblem::Unreachable),
+    let Some(text) = fetch(&url, settings, MAX_LIST, |_| {}).await? else {
+        return Ok(None);
+    };
+    let release = Release::read(&text).ok_or(UpdateProblem::Unreachable)?;
+    if !newer(&release.version, own) {
+        return Ok(None);
     }
+    let url = format!("{source}download/v{}/latest.json.sig", release.version);
+    let signature = fetch(&url, settings, 64, |_| {}).await?.unwrap_or_default();
+    if !signed(&text, &signature, key.unwrap_or(KEY)) {
+        return Err(UpdateProblem::NotSigned);
+    }
+    Ok(Some(release))
 }
 
 /// At most `most` bytes; `None` when there is no such file.
@@ -179,6 +212,21 @@ mod tests {
         assert!(!newer("0.9.9", "0.10.0"));
         assert!(!newer("1.0.0", "1.0.0"));
         assert!(!newer("2.0.0-rc1", "1.0.0"));
+    }
+
+    /// Made with `openssl pkeyutl -sign -rawin`, the way the release script does it.
+    #[test]
+    fn only_the_own_signature_counts() {
+        let own = include_bytes!("../tests/data/signed.sig");
+        let key = include_str!("../tests/data/signed.key").trim();
+        let text = include_bytes!("../tests/data/signed.txt");
+        assert!(signed(text, own, key));
+        assert!(!signed(b"other", own, key));
+        assert!(!signed(text, &own[..63], key));
+        assert!(!signed(text, b"", key));
+        assert!(!signed(text, own, KEY));
+        assert!(!signed(text, own, ""));
+        assert_eq!(KEY.len(), 64);
     }
 
     #[test]

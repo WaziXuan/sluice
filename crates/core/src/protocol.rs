@@ -20,6 +20,7 @@ pub const CAPTURE_FEATURES: &[&str] = &[
     "rules",
     "site_override",
     "quiet",
+    "sound",
 ];
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
 
@@ -123,6 +124,8 @@ pub enum UpdateProblem {
     ProxyDown,
     /// The files did not match their checksums.
     BadFile,
+    /// The release does not carry the author's signature.
+    NotSigned,
     /// The program files could not be replaced. Nothing was changed.
     NotReplaced,
     /// The new version did not start, so the one before it is back.

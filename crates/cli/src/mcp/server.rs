@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use sluice_core::protocol::{Command, Reply};
-use sluice_core::{Error, ErrorKind, NewTask, RequestSpec, TaskId, TaskView};
+use sluice_core::{Error, ErrorKind, NewTask, RequestSpec, Sound, TaskId, TaskView};
 use sluice_ipc::Client;
 
 use crate::cli::{self, is_download_url};
@@ -230,6 +230,25 @@ impl Server {
                 if !is_download_url(url) {
                     return Err("无法添加下载：下载地址必须是 http、https 或 ftp 的完整地址".into());
                 }
+                let mut request = RequestSpec::new(url);
+                let link = string_arg(arguments, "audio_url")?;
+                let only = match arguments.get("audio_only") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => return Err("无法添加下载：audio_only 必须是 true 或 false".into()),
+                };
+                request.sound = match link {
+                    Some(_) if only => {
+                        return Err("无法添加下载：audio_url 和 audio_only 只能用一个".into());
+                    }
+                    Some(link) if !is_download_url(link) => {
+                        return Err(
+                            "无法添加下载：audio_url 必须是 http、https 或 ftp 的完整地址".into(),
+                        );
+                    }
+                    Some(link) => Some(Sound::From(Box::new(RequestSpec::new(link)))),
+                    None => only.then_some(Sound::Only),
+                };
                 let dir = string_arg(arguments, "dir")?.map(std::path::PathBuf::from);
                 let file_name = string_arg(arguments, "name")?.map(str::to_string);
                 let connections = match arguments.get("connections") {
@@ -242,7 +261,7 @@ impl Server {
                     Some(_) => return Err("无法添加下载：paused 必须是 true 或 false".into()),
                 };
                 let task = NewTask {
-                    request: RequestSpec::new(url),
+                    request,
                     kind: None,
                     dir,
                     file_name,

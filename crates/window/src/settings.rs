@@ -201,6 +201,11 @@ impl App {
                 },
             );
             divider(ui);
+            let (name, note) = (lang.set_date(), lang.set_date_note());
+            setting_row(ui, I_CLOCK, name, note, quiet, |ui| {
+                toggle(ui, &mut d.server_date);
+            });
+            divider(ui);
             let (name, note) = (lang.set_connections(), lang.set_connections_note());
             setting_row(ui, I_CONNECTIONS, name, note, quiet, |ui| {
                 let drag = egui::DragValue::new(&mut d.connections).range(1..=32);

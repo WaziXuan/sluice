@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use lexopt::prelude::*;
 
+use sluice_core::{RequestSpec, Sound};
+
 use crate::output;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +40,7 @@ pub enum ClientCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddOptions {
     pub url: String,
+    pub sound: Option<Sound>,
     pub dir: Option<PathBuf>,
     pub name: Option<String>,
     pub connections: Option<u8>,
@@ -181,6 +184,7 @@ fn parse_add(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String
     let mut url: Option<String> = None;
     let mut dir: Option<PathBuf> = None;
     let mut name: Option<String> = None;
+    let mut sound: Option<Sound> = None;
     let mut connections: Option<u8> = None;
     let mut speed_limit: Option<u64> = None;
     let mut paused = false;
@@ -191,6 +195,18 @@ fn parse_add(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String
             Long("help") | Short('h') => return Ok(Cli::Help),
             Long("wait") => wait = true,
             Long("paused") => paused = true,
+            Long(flag @ ("audio" | "audio-only")) => {
+                let only = flag == "audio-only";
+                if sound.is_some() {
+                    return Err("--audio 和 --audio-only 只能用一个，也只能用一次".to_string());
+                }
+                sound = Some(if only {
+                    Sound::Only
+                } else {
+                    let link = text_of(value_of(parser)?, "音频地址")?;
+                    Sound::From(Box::new(RequestSpec::new(checked_address(link)?)))
+                });
+            }
             Long("limit") | Short('l') => {
                 speed_limit = Some(parse_limit(&text_of(value_of(parser)?, "限速")?)?);
             }
@@ -226,14 +242,9 @@ fn parse_add(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String
         return Err("--wait 和 --paused 不能一起用".to_string());
     }
     let url = url.ok_or_else(|| "缺少下载地址".to_string())?;
-    if !is_download_url(&url) {
-        return Err(format!(
-            "下载地址必须是 http、https 或 ftp 的完整地址：{}",
-            output::safe_url(&url)
-        ));
-    }
     Ok(Cli::Client(ClientCommand::Add(AddOptions {
-        url,
+        url: checked_address(url)?,
+        sound,
         dir,
         name,
         connections,
@@ -241,6 +252,16 @@ fn parse_add(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String
         paused,
         wait,
     })))
+}
+
+fn checked_address(url: String) -> Result<String, String> {
+    if is_download_url(&url) {
+        return Ok(url);
+    }
+    Err(format!(
+        "下载地址必须是 http、https 或 ftp 的完整地址：{}",
+        output::safe_url(&url)
+    ))
 }
 
 fn parse_plain(

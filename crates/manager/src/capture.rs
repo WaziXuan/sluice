@@ -46,7 +46,14 @@ pub(crate) fn checked_url(request: &RequestSpec) -> Result<(), Error> {
             "无法使用这个链接：缺少主机名",
         ));
     }
-    Ok(())
+    match request.sound_link() {
+        Some(link) if link.sound.is_some() => Err(Error::new(
+            ErrorKind::InvalidInput,
+            "无法使用这个链接：音频链接不能再带一个音频链接",
+        )),
+        Some(link) => checked_url(link),
+        None => Ok(()),
+    }
 }
 
 /// The extension from the supplied file name, lower case without dot.

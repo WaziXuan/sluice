@@ -182,19 +182,21 @@ export function sniffResponse({ url, responseHeaders, statusCode } = {}) {
   const ext = extensionOf(url);
   const name = contentDispositionName(headers['content-disposition']) || fileNameFromUrl(url) || null;
 
-  if (isSegment(contentType, ext)) return null;
+  // One whole track read in ranges, unlike the numbered pieces of a stream.
+  const whole = ext === 'm4s' && statusCode === 206 && !SEGMENT_TYPES.has(contentType);
+  if (!whole && isSegment(contentType, ext)) return null;
 
   if (isHls(contentType, ext)) {
     return { url, kind: 'hls', contentType: contentType || null, size: null, name };
   }
 
-  const kind = mediaKind(contentType, ext);
+  const kind = mediaKind(contentType, ext) || (whole ? 'video' : null);
   if (!kind) return null;
   // A login or error page behind a media-looking URL is not media.
   if (contentType && isNonMedia(contentType)) return null;
 
   const size = totalSizeFromHeaders(headers, statusCode);
-  if (size !== null && size < MIN_MEDIA_BYTES) return null;
+  if (whole ? !(size >= MIN_MEDIA_BYTES) : size !== null && size < MIN_MEDIA_BYTES) return null;
 
-  return { url, kind, contentType: contentType || null, size, name };
+  return { url, kind, contentType: contentType || null, size, name, ...(whole ? { track: true } : {}) };
 }

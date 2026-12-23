@@ -20,6 +20,7 @@ const QUERY: &str = "sig=QUERYSECRET42";
 fn sample_record(id: u64) -> TaskRecord {
     let url = format!("https://example.test/file-{id}.bin?{QUERY}&expires=99#frag");
     let request = RequestSpec {
+        sound: None,
         url: url.clone(),
         post: None,
         headers: vec![
