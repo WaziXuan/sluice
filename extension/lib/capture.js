@@ -2,6 +2,7 @@
 // No chrome.* APIs so every branch runs under `node --test`.
 
 import { extensionOf, fileNameFromUrl } from './sniff.js';
+import { buildSiteDecision } from './sites.js';
 
 export const HOST_NAME = 'com.wazixuan.sluice';
 export const PROTOCOL_VERSION = 1;
@@ -50,6 +51,48 @@ export function decideCapture(item, ctx = {}) {
     return skip('state');
   }
   return { take: true, reason: 'ok' };
+}
+
+/**
+ * The site-rule landing for one automatic capture. Both automatic takeover
+ * paths (the direct-link early path and `onCreated`) call this same function
+ * so they can never disagree and take a download over twice after a bypass.
+ *
+ * Decision order: authorization and safety limits (already checked by
+ * `decideCapture`) -> Alt one-time bypass -> global off or temporary pause ->
+ * site deny -> size/type filters (backend, by explicit:false) -> site or
+ * global mode. `ctx.siteDecision` may carry a precomputed SiteDecision.
+ * Returns { take, reason, decision }.
+ */
+export function autoDecision(ctx = {}) {
+  const { altHeld, consent, sitePolicy, originSite, globalMode, overrideSupported, now } = ctx || {};
+  const decision = ctx && ctx.siteDecision && typeof ctx.siteDecision === 'object'
+    ? ctx.siteDecision
+    : buildSiteDecision(sitePolicy || {}, originSite || '', {
+      consent: consent !== false,
+      globalMode: globalMode || 'ask',
+      overrideSupported: overrideSupported === true,
+      now: typeof now === 'number' ? now : Date.now(),
+    });
+  // Alt one-time bypass: this click stays in Chrome.
+  if (altHeld === true) return { take: false, reason: 'alt', decision };
+  // The extension never even asks the host without consent.
+  if (decision.bypassReason === 'no-consent') return { take: false, reason: 'no-consent', decision };
+  // Temporary pause: global, local, immediate.
+  if (decision.ruleSource === 'temporary-pause') return { take: false, reason: 'pause', decision };
+  // Site deny: leave to Chrome without a round trip.
+  if (decision.bypassReason === 'site-browser') {
+    return { take: false, reason: 'site-browser', decision };
+  }
+  // Unknown origin while a site deny rule exists: never guess the site.
+  if (decision.bypassReason === 'origin-unknown-restricted') {
+    return { take: false, reason: 'origin-unknown-restricted', decision };
+  }
+  // Everything else (global mode, size/type filters, duplicate handling) is the
+  // manager's final call: the capture goes out with explicit:false and the
+  // manager declines what its policy refuses. Deferring instead of caching the
+  // hello mode means a mode changed in the desktop app cannot be missed.
+  return { take: true, reason: 'ok', decision };
 }
 
 export function buildHeaders({ cookie, referrer, userAgent } = {}) {
@@ -105,16 +148,26 @@ export function buildCapture(item, ctx = {}) {
  * Interpret one message from sluice-host.
  * `accept` only for `Reply::Ok` / `Reply::Task`; everything else keeps the browser download.
  */
-export function hostReplyOutcome(message) {
+export function hostReplyOutcome(message, correlation) {
   if (!message || typeof message !== 'object' || Array.isArray(message)) return 'invalid';
   if (message.type === 'event' || (message.event && message.reply === undefined)) return 'ignore';
   if (message.type !== undefined && message.type !== 'reply') return 'invalid';
+  if (correlation && message.reply !== 'capture_result' && message.reply !== 'error') return 'invalid';
   switch (message.reply) {
     case 'ok':
     case 'task':
       return 'accept';
     case 'declined':
       return 'decline';
+    case 'capture_result':
+      if (!correlation || message.correlation !== correlation) return 'invalid';
+      if (message.disposition === 'declined') return 'decline';
+      if (message.disposition === 'unknown') return 'unknown';
+      if (message.disposition === 'possible_duplicate' && message.task == null
+        && Number.isSafeInteger(message.candidate) && message.candidate > 0) return 'candidate';
+      if (['accepted', 'pending_confirm', 'reused', 'possible_duplicate'].includes(message.disposition)
+        && Number.isSafeInteger(message.task?.id) && message.task.id > 0) return 'accept';
+      return 'invalid';
     case 'error':
       return 'error';
     case 'hello':
@@ -168,4 +221,79 @@ export async function runCapture(item, ctx, io) {
     return { taken: true, reason: 'accept', canceled: false };
   }
   return { taken: true, reason: 'accept', canceled: true };
+}
+
+// Keep navigable formats (pages, PDF, media) on the browser's normal path.
+export function directFile(value) {
+  try {
+    const url = new URL(value);
+    return /^https?:$/.test(url.protocol) && !url.username && !url.password && !url.hash
+      && /\.(?:iso|zip|7z|rar|tar|gz|bz2|xz|zst|dmg|deb|rpm|msi|exe|apk)$/i.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function attachment(details) {
+  if (!['http', 'https'].includes(schemeOf(details.url))
+    || details.tabId < 0 || details.method !== 'GET' || details.statusCode !== 200
+    || !['main_frame', 'sub_frame', 'other'].includes(details.type)) return false;
+  const header = (key) => (details.responseHeaders || [])
+    .find((h) => h.name.toLowerCase() === key)?.value || '';
+  return /^attachment\b/i.test(header('content-disposition'))
+    || (directFile(details.url) && /^application\//i.test(header('content-type')));
+}
+
+export async function cancelAccepted(api, id) {
+  if (!Number.isInteger(id) || id < 0) throw new Error('Missing browser download id');
+  await api.cancel(id);
+  // erase only affects history. Never touch a completed file or a failed transfer.
+  try {
+    await api.erase({ id, state: 'interrupted', error: 'USER_CANCELED' });
+  } catch {
+    // Browser cancellation already succeeded.
+  }
+}
+
+// Chrome exposes a profile-wide switch, not a per-item one. Only borrow it
+// briefly around an attachment response. A worker restart restores it as well.
+export function quietWindow(setEnabled, ttl = 1200) {
+  const leases = new Set();
+  let deadline;
+  let retryAt = 0;
+  let pending = Promise.resolve();
+  const toggle = (enabled) => {
+    pending = pending.then(() => setEnabled(enabled)).catch(() => {});
+    return pending;
+  };
+  function release(lease) {
+    if (leases.delete(lease) && !leases.size) return restore();
+    return pending;
+  }
+  function restore() {
+    clearTimeout(deadline);
+    leases.clear();
+    return toggle(true);
+  }
+  return {
+    prepare(url) {
+      if (Date.now() < retryAt || leases.size >= 64) return;
+      if (!leases.size) {
+        toggle(false);
+        // New arrivals must not extend a profile-wide suppression indefinitely.
+        deadline = setTimeout(() => {
+          retryAt = Date.now() + ttl;
+          restore();
+        }, ttl);
+      }
+      leases.add({ url, claimed: false });
+    },
+    claim(url) {
+      const lease = [...leases].find((x) => !x.claimed && x.url === url);
+      if (!lease) return null;
+      lease.claimed = true;
+      return () => release(lease);
+    },
+    restore,
+  };
 }

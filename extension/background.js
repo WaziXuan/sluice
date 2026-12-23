@@ -2,34 +2,184 @@
 // responses, keeps per-tab lists in chrome.storage.session, owns the badge,
 // context menu and the native messaging conversation with sluice-host.
 
-import { ALT_SKIP_MS, buildCapture, decideCapture, runCapture } from './lib/capture.js';
-import { findEntry, isDownloadable, newEntryId, publicEntry } from './lib/entries.js';
-import { isProtectedPlaylist, parseMasterPlaylist, qualitySummary } from './lib/m3u8.js';
+import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, directFile, quietWindow, buildCapture, decideCapture, runCapture } from './lib/capture.js';
+import { findEntry, isDownloadable, newEntryId } from './lib/entries.js';
+import { buildGroups, matchPlayerToEntry } from './lib/groups.js';
+import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
+import { attachTrackOptions, isRestrictedChild, readPlaylistText, trackCatalog, visibleTrackOptions } from './lib/tracks.js';
 import { sniffResponse } from './lib/sniff.js';
-import { hello, sendCapture } from './host.js';
+import { checkHost, hello, sendCapture } from './host.js';
+import { createFeedbackRouter } from './sw/feedback.js';
+import { createRecoveryManager, isTrustedRecoverySender } from './sw/recovery.js';
+import { createCheckTracker } from './lib/connection.js';
+import { createDiagService } from './sw/diag.js';
 import {
   addTabEntry,
   clearStaleTabs,
   clearTab,
-  flashBadgeError,
   getTabError,
+  getTabGen,
   hostFromUrl,
   i18n as msg,
   isAltSkip,
   markTabProtected,
   noteAltClick,
+  recentAltClick,
+  readActivePlayerId,
   readEntries,
   readHiddenSites,
+  readPageTitle,
+  readPlayers,
   setSiteHidden,
   setTabError,
   updateTabEntries,
+  writeFramePlayers,
 } from './sw/tabstate.js';
-import { forgetRequests, lookupRequest, recordRequest } from './sw/requests.js';
+import { captureReceiptFromResult, forgetRequests, lookupRequest, recordRequest } from './sw/requests.js';
+import { createSiteService } from './sw/sites.js';
 import { isAllowed, openWelcome, setAllowed, whenAllowed } from './sw/consent.js';
+import {
+  POLL_INTERVAL_MS,
+  TASK_PORT_NAME,
+  badgeCounts,
+  computeBadge,
+  createTaskStore,
+  isOwnPopupSender,
+} from './sw/tasks.js';
 
 const MENU_ID = 'sluice-download';
 const REQUEST_TYPES = ['main_frame', 'sub_frame', 'media', 'xmlhttprequest', 'object', 'other'];
 const lastCounts = new Map();
+const CLICK_DEDUPE_MS = 300;
+const recentExplicitClicks = new Map();
+const copyGrants = new Map();
+const quiet = quietWindow((enabled) => chrome.downloads.setUiOptions({ enabled }));
+const popupPorts = new Set();
+let pollTimer = null;
+let pollBusy = false;
+
+const taskStore = createTaskStore({
+  storage: chrome.storage.local,
+  connectNative: (name) => chrome.runtime.connectNative(name),
+  onChange: () => { syncActiveBadge().catch(() => {}); },
+});
+
+const feedback = createFeedbackRouter({
+  session: chrome.storage.session,
+  local: chrome.storage.local,
+  isAllowed,
+  sendToDocument: (t, m) => chrome.tabs.sendMessage(t.tabId, m, { documentId: t.documentId, frameId: t.frameId }).then(() => true, () => false),
+  setBadge: (b) => chrome.action.setBadgeText({ ...(b.tabId >= 0 ? { tabId: b.tabId } : {}), text: b.text }),
+  getMessage: msg,
+  desktopQuietSupported: () => false,
+});
+
+const recoveryManager = createRecoveryManager({ session: chrome.storage.session });
+const recoveryReady = recoveryManager.restoreAfterRestart().catch(() => {});
+let boundRelink = null;
+let startingRelink = false;
+
+// Site rules (task 07): exact-host preferences and the global temporary pause.
+// The same `autoDecision` (lib/capture.js) is consulted by both takeover paths.
+const sites = createSiteService({
+  local: chrome.storage.local,
+  getConnState: () => connTracker.current(),
+  isAllowed,
+  getTab,
+});
+
+// Recover even if the previous worker was stopped during a handoff.
+isAllowed().then((yes) => { if (yes) quiet.restore(); });
+
+async function applyBadge(tabId, summaries) {
+  const entries = typeof tabId === 'number' && tabId >= 0 ? await readEntries(tabId) : [];
+  const badge = computeBadge(badgeCounts(summaries, entries.length));
+  const target = typeof tabId === 'number' && tabId >= 0 ? { tabId } : {};
+  try {
+    chrome.action.setBadgeBackgroundColor?.({ ...target, color: badge.color })?.catch?.(() => {});
+    chrome.action.setBadgeTextColor?.({ ...target, color: '#FFFFFF' })?.catch?.(() => {});
+    chrome.action.setBadgeText?.({ ...target, text: badge.text })?.catch?.(() => {});
+    const title = msg(badge.titleKey, 'Sluice');
+    chrome.action.setTitle?.({ ...target, title })?.catch?.(() => {});
+  } catch {
+    // tab gone
+  }
+}
+
+async function syncBadge(tabId) {
+  const summaries = await taskStore.list();
+  await applyBadge(tabId, summaries);
+}
+
+async function syncActiveBadge() {
+  const summaries = await taskStore.list();
+  try {
+    const tabs = await chrome.tabs.query({ active: true });
+    if (Array.isArray(tabs) && tabs.length > 0) {
+      await Promise.all(tabs.map((t) => applyBadge(t.id, summaries)));
+      return;
+    }
+  } catch {
+    // fallback below
+  }
+  await applyBadge(-1, summaries);
+}
+
+async function recordAcceptedCapture(result) {
+  const task = result?.message?.task;
+  if (!task || !Number.isSafeInteger(task.id)) return;
+  const recorded = await taskStore.recordCaptured({ correlation: result.correlation, id: task.id, task }).catch(() => null);
+  result.ref = recorded?.ref;
+  const candidate = result.message.candidate;
+  if (Number.isSafeInteger(candidate) && candidate !== task.id) {
+    result.candidateSummary = await taskStore.capturedSummary(candidate).catch(() => null);
+  }
+}
+
+function broadcastPopupStatus(payload) {
+  for (const port of popupPorts) {
+    try {
+      port.postMessage({ type: 'taskStatus', ...payload });
+    } catch {
+      popupPorts.delete(port);
+    }
+  }
+}
+
+function stopTaskPolling() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  taskStore.closePort();
+}
+
+async function pollTasksOnce() {
+  if (pollBusy || popupPorts.size === 0) return;
+  if (!(await isAllowed())) {
+    stopTaskPolling();
+    return;
+  }
+  pollBusy = true;
+  try {
+    const status = await taskStore.refreshAll();
+    broadcastPopupStatus(status);
+    if (popupPorts.size > 0 && status.hasPollable) {
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        pollTasksOnce().catch(() => {});
+      }, POLL_INTERVAL_MS);
+    } else if (popupPorts.size === 0) {
+      taskStore.closePort();
+    }
+  } finally {
+    pollBusy = false;
+  }
+}
+
+function ownPopup(sender) {
+  return isOwnPopupSender(sender, chrome.runtime.id, chrome.runtime.getURL(''));
+}
 
 // --- small helpers -----------------------------------------------------------
 
@@ -46,6 +196,9 @@ function notifyTab(tabId, message = { type: 'entriesChanged' }) {
   if (typeof tabId !== 'number' || tabId < 0) return;
   try {
     chrome.tabs.sendMessage(tabId, message).catch(() => {});
+    if (message.type === 'entriesChanged') {
+      chrome.runtime.sendMessage?.({ type: 'entriesChanged', tabId }).catch(() => {});
+    }
   } catch {
     // no content script in this tab
   }
@@ -56,10 +209,50 @@ function pageUrlOf(tab) {
   return '';
 }
 
-async function publicEntriesForTab(tabId) {
-  const entries = await readEntries(tabId);
-  lastCounts.set(tabId, entries.length);
-  return entries.map(publicEntry);
+async function sendBrowserCapture(capture, tabId, page, options = {}) {
+  const site = hostFromUrl(page);
+  const binding = boundRelink;
+  if (!binding) return sendCapture(capture, undefined, { ...options, site });
+  const attempt = recoveryManager.matchCandidate({
+    sessionRef: binding.sessionRef, sourceSite: page, tabId,
+  });
+  if (!attempt.matched) {
+    if (attempt.reason === 'attempt_in_flight' && tabId === binding.tabId) {
+      return { outcome: 'busy', relinkBound: true };
+    }
+    if (attempt.reason === 'expired' || attempt.reason === 'no_waiting_session') boundRelink = null;
+    return sendCapture(capture, undefined, { ...options, site });
+  }
+  const result = await sendCapture(capture, undefined, { site, relink: binding.token });
+  await recoveryManager.finishAttempt({
+    ...attempt, outcome: result.outcome === 'accept' ? 'continued' : 'kept_progress',
+  });
+  if (result.outcome === 'accept' && boundRelink === binding) boundRelink = null;
+  return { ...result, relinkBound: true };
+}
+
+async function groupsForTab(tabId, activePlayerId = null, pageTitleOverride = '') {
+  const [entries, players, storedActive, docGen, storedTitle] = await Promise.all([
+    readEntries(tabId),
+    readPlayers(tabId),
+    readActivePlayerId(tabId),
+    getTabGen(tabId),
+    readPageTitle(tabId),
+  ]);
+  const effectiveActive = (typeof activePlayerId === 'string' && activePlayerId)
+    ? activePlayerId.slice(0, 64)
+    : storedActive;
+  const groups = buildGroups({
+    entries,
+    players,
+    activePlayerId: effectiveActive,
+    docGen,
+    pageTitle: pageTitleOverride || storedTitle || '',
+  });
+  const nativeHello = entries.some((entry) => entry.nativeChoices?.length) ? await hello() : null;
+  attachTrackOptions(groups.groups, entries, Array.isArray(nativeHello?.features) && nativeHello.features.includes('track'));
+  lastCounts.set(tabId, groups.groups.length);
+  return { groups, docGen };
 }
 
 async function cookieHeaderFor(url) {
@@ -75,21 +268,59 @@ async function cookieHeaderFor(url) {
 
 // --- HLS playlist inspection (quality + DRM/SAMPLE-AES protection) ----------
 
-const inspectedPlaylists = new Map();
+// Object identity separates successive loads even when the tab URL is identical.
+// Keep only in-flight request owners, never request URLs, in the request index.
+const pages = new Map();
+const owners = new Map();
 
-async function applyPlaylistInfo(tabId, url, info) {
-  if (!info || (!info.quality && !info.protectedPlaylist)) return;
+function pageFor(tabId) {
+  if (!pages.has(tabId)) pages.set(tabId, { token: Symbol(), playlists: new Map() });
+  return pages.get(tabId);
+}
+
+function clearClicksForTab(tabId) {
+  const prefix = `${tabId}:`;
+  for (const key of recentExplicitClicks.keys()) {
+    if (key.startsWith(prefix)) recentExplicitClicks.delete(key);
+  }
+  for (const key of copyGrants.keys()) {
+    if (key.startsWith(prefix)) copyGrants.delete(key);
+  }
+}
+
+function resetPage(tabId) {
+  pages.get(tabId)?.playlists.clear();
+  pages.delete(tabId);
+  lastCounts.delete(tabId);
+  clearClicksForTab(tabId);
+  const cleared = clearTab(tabId);
+  return cleared.then(() => {
+    notifyTab(tabId);
+    return syncBadge(tabId).catch(() => {});
+  });
+}
+
+async function applyPlaylistInfo(tabId, url, info, expectedGen = '') {
+  if (!info || (!info.choices.length && !info.protectedPlaylist && !info.autoOnlyReason && !(info.childUrls && info.childUrls.length))) return;
+  if (expectedGen && (await getTabGen(tabId)) !== expectedGen) return;
   await updateTabEntries(tabId, (list) => list.map((entry) => {
     if (!entry || entry.url !== url) return entry;
     const next = { ...entry };
-    if (info.quality) next.quality = info.quality;
+    next.choices = info.choices;
+    next.childUrls = Array.isArray(info.childUrls) ? info.childUrls : [];
+    next.autoOnlyReason = info.autoOnlyReason || null;
+    next.trackOptions = info.trackOptions;
+    next.nativeChoices = info.nativeChoices;
     if (info.protectedPlaylist) next.protected = true;
     return next;
   }));
+  if (expectedGen && (await getTabGen(tabId)) !== expectedGen) return;
   notifyTab(tabId);
 }
 
-async function inspectPlaylist(tabId, url) {
+async function inspectPlaylist(tabId, url, page) {
+  const startGen = getTabGen(tabId);
+  const inspectedPlaylists = page.playlists;
   let pending = inspectedPlaylists.get(url);
   if (!pending) {
     if (inspectedPlaylists.size > 200) inspectedPlaylists.clear();
@@ -97,12 +328,18 @@ async function inspectPlaylist(tabId, url) {
       try {
         const response = await fetch(url, { credentials: 'include', cache: 'no-store', redirect: 'follow' });
         if (!response.ok) return null;
-        const length = Number(response.headers.get('content-length') || '0');
-        if (length > 2 * 1024 * 1024) return null;
-        const text = await response.text();
-        if (text.length > 2 * 1024 * 1024) return null;
+        const text = await readPlaylistText(response);
+        if (text == null) return null;
+        const inspected = inspectMasterPlaylist(text, response.url || url);
+        const catalog = await trackCatalog(text, response.url || url);
         return {
-          quality: qualitySummary(parseMasterPlaylist(text)),
+          choices: inspected.choices.map((choice) => ({
+            ...choice, id: newEntryId(),
+          })),
+          childUrls: inspected.childUrls,
+          trackOptions: visibleTrackOptions(catalog),
+          nativeChoices: catalog?.nativeChoices,
+          autoOnlyReason: inspected.autoOnlyReason,
           protectedPlaylist: isProtectedPlaylist(text),
         };
       } catch {
@@ -111,12 +348,13 @@ async function inspectPlaylist(tabId, url) {
     })();
     inspectedPlaylists.set(url, pending);
   }
-  const info = await pending;
+  const [info, expectedGen] = await Promise.all([pending, startGen]);
   if (!info) {
     if (inspectedPlaylists.get(url) === pending) inspectedPlaylists.delete(url);
     return;
   }
-  await applyPlaylistInfo(tabId, url, info);
+  // The freshness check and enqueue are synchronous with respect to resetPage.
+  if (pages.get(tabId) === page) await applyPlaylistInfo(tabId, url, info, expectedGen);
 }
 
 // --- capture flow for browser downloads --------------------------------------
@@ -128,6 +366,7 @@ function resolvedDownloadUrl(item) {
 }
 
 async function handleDownload(item) {
+  diagService.noteDownload(item);
   const resolvedUrl = resolvedDownloadUrl(item);
   const workItem = resolvedUrl === item.url ? item : { ...item, url: resolvedUrl };
   const quick = decideCapture(workItem, {});
@@ -147,6 +386,15 @@ async function handleDownload(item) {
     altHeld: await isAltSkip(sourceTabId),
   };
   if (initialCtx.incognito) return;
+  // The top-level page decides the site; the file's own host (often a CDN) is
+  // never used when a page is known.
+  const observedReferrer = (typeof item.referrer === 'string' && /^https?:\/\//i.test(item.referrer))
+    ? item.referrer
+    : (reqInfo && typeof reqInfo.referrer === 'string' ? reqInfo.referrer : '');
+  const origin = sites.originFor({ tab, referrer: observedReferrer, fileUrl: resolvedUrl });
+  Object.assign(initialCtx, await sites.captureContext(origin.site, { altHeld: initialCtx.altHeld }));
+  const siteCheck = autoDecision(initialCtx);
+  if (!siteCheck.take) return { taken: false, reason: siteCheck.reason, canceled: false };
 
   const io = {
     enrich: async () => {
@@ -175,12 +423,23 @@ async function handleDownload(item) {
       };
     },
     send: async (capture) => {
-      const result = await sendCapture(capture);
+      const result = await sendBrowserCapture(capture, sourceTabId, pageUrlOf(tab) || observedReferrer);
+      if (result.outcome === 'accept') await recordAcceptedCapture(result);
+      const receipt = captureReceiptFromResult(result.correlation ?? `download:${item.id}`, result);
+      // Feedback is best effort and must never change the capture outcome.
+      await feedback.recordCapture({
+        correlation: `download:${item.id}`,
+        tabId: sourceTabId,
+        documentId: '',
+        frameId: 0,
+        url: pageUrlOf(tab),
+        incognito: false,
+      }, receipt.outcome === 'reused' ? { ...result, outcome: 'reused', ref: receipt.ref } : result, null).catch(() => null);
       return result.outcome;
     },
     // Reached only after runCapture saw an explicit `ok` or `task` reply.
     cancel: async (id) => {
-      await chrome.downloads.cancel(id);
+      await cancelAccepted(chrome.downloads, id);
     },
   };
 
@@ -198,7 +457,7 @@ function failureMessage(outcome) {
  * Send one URL the user picked (`explicit: true`). When the backend does not
  * take it, the browser downloads the file itself so nothing is lost.
  */
-async function captureExplicit({ url, tabId, referrer, pageTitle }) {
+async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, selection, saveAnyway }) {
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
     return { ok: false, outcome: 'invalid', message: msg('sendFail') };
   }
@@ -206,6 +465,7 @@ async function captureExplicit({ url, tabId, referrer, pageTitle }) {
   const capture = buildCapture(
     { url },
     {
+      kind,
       cookie: await cookieHeaderFor(url),
       referrer: (reqInfo && reqInfo.referrer) || referrer || '',
       userAgent: (reqInfo && reqInfo.ua) || navigator.userAgent,
@@ -214,10 +474,24 @@ async function captureExplicit({ url, tabId, referrer, pageTitle }) {
       explicit: true,
     },
   );
-  const result = await sendCapture(capture);
+  if (!(await isAllowed())) return { ok: false, message: msg('sendFail') };
+  const result = await sendBrowserCapture(capture, tabId, page || referrer, { selection, saveAnyway });
   if (result.outcome === 'accept') {
+    await recordAcceptedCapture(result);
     await setTabError(tabId, '');
-    return { ok: true, outcome: 'accept', message: msg('sendOk') };
+    const receipt = captureReceiptFromResult(result.correlation, result);
+    if (receipt.outcome === 'reused') {
+      return { ok: true, outcome: 'reused', correlated: !!result.correlation, message: msg('dupReused') };
+    }
+    return { ok: true, outcome: 'accept', message: msg(receipt.possibleDuplicate ? 'dupPossible' : 'sendOk') };
+  }
+  if (result.outcome === 'candidate') {
+    result.candidateSummary = await taskStore.capturedSummary(result.message.candidate).catch(() => null);
+    const receipt = captureReceiptFromResult(result.correlation, result);
+    return { ok: false, outcome: receipt.outcome, correlated: true, message: msg('dupPossible') };
+  }
+  if (result.outcome === 'unknown' || result.relinkBound || selection || saveAnyway) {
+    return { ok: false, outcome: result.outcome, message: msg(result.outcome === 'unknown' ? 'captureUnknown' : 'sendFail') };
   }
   let fallback = false;
   try {
@@ -245,34 +519,77 @@ async function startupCleanup() {
 
 /** Drops everything noted about pages so far. */
 async function forgetAll() {
-  inspectedPlaylists.clear();
+  pages.clear();
+  owners.clear();
+  lastCounts.clear();
+  recentExplicitClicks.clear();
+  copyGrants.clear();
+  boundRelink = null;
+  await recoveryManager.clear();
   forgetRequests();
   const tabs = await chrome.tabs.query({}).catch(() => []);
   await Promise.all(tabs.map((tab) => clearTab(tab.id).catch(() => {})));
+  stopTaskPolling();
+  await taskStore.clear().catch(() => {});
   await chrome.storage.session.clear().catch(() => {});
+  try {
+    chrome.action.setBadgeText({ text: '' }).catch?.(() => {});
+    chrome.action.setTitle?.({ title: msg('actionTitle', 'Sluice') })?.catch?.(() => {});
+  } catch {
+    // ignore
+  }
+  await Promise.all(tabs.map((tab) => {
+    try {
+      chrome.action.setBadgeText({ tabId: tab.id, text: '' }).catch?.(() => {});
+      chrome.action.setTitle?.({ tabId: tab.id, title: msg('actionTitle', 'Sluice') })?.catch?.(() => {});
+    } catch {
+      // tab gone
+    }
+    return undefined;
+  }));
 }
 
 // --- listeners ---------------------------------------------------------------
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.url) clearTab(tabId).catch(() => {});
-});
+chrome.tabs.onUpdated.addListener(whenAllowed((tabId, changeInfo) => {
+  if (changeInfo.status === 'loading' || changeInfo.url) resetPage(tabId).catch(() => {});
+}));
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  clearTab(tabId).catch(() => {});
+  if (boundRelink?.tabId === tabId) {
+    const { sessionRef } = boundRelink;
+    boundRelink = null;
+    recoveryManager.cancel(sessionRef, Date.now()).catch(() => {});
+  }
+  resetPage(tabId).catch(() => {});
 });
 
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
-  clearTab(removedTabId).catch(() => {});
-  clearTab(addedTabId).catch(() => {});
+  resetPage(removedTabId).catch(() => {});
+  resetPage(addedTabId).catch(() => {});
 });
 
 chrome.downloads.onCreated.addListener(whenAllowed((item) => {
-  handleDownload(item).catch(() => {});
+  const finish = quiet.claim(resolvedDownloadUrl(item));
+  handleDownload(item).catch(() => {}).finally(() => finish?.());
 }));
+
+function releaseRequest(details) {
+  owners.delete(details.requestId);
+}
+const requestFilter = { urls: ['<all_urls>'], types: REQUEST_TYPES };
+const ownRequest = (details) => typeof chrome.runtime.id === 'string'
+  && details.initiator === `chrome-extension://${chrome.runtime.id}`;
+chrome.webRequest.onCompleted.addListener(whenAllowed(releaseRequest), requestFilter);
+chrome.webRequest.onErrorOccurred.addListener(whenAllowed(releaseRequest), requestFilter);
 
 chrome.webRequest.onBeforeRequest.addListener(
   whenAllowed((details) => {
+    if (ownRequest(details)) return;
+    // Redirect hops keep the initial owner. Main-frame navigation starts before
+    // the new page is loaded, so only bind subresources to their initiating page.
+    if (details.tabId >= 0 && details.type !== 'main_frame' && details.requestId
+      && !owners.has(details.requestId)) owners.set(details.requestId, pageFor(details.tabId).token);
     const patch = {};
     const method = typeof details.method === 'string' ? details.method.toUpperCase() : 'GET';
     if (method !== 'GET') patch.method = method;
@@ -284,6 +601,7 @@ chrome.webRequest.onBeforeRequest.addListener(
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
   whenAllowed((details) => {
+    if (ownRequest(details)) return;
     if (typeof details.url !== 'string' || !/^https?:\/\//i.test(details.url)) return;
     let referer = '';
     let ua = '';
@@ -305,8 +623,15 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
 
 chrome.webRequest.onHeadersReceived.addListener(
   whenAllowed((details) => {
+    if (ownRequest(details)) return;
     const tabId = details.tabId;
     if (typeof tabId !== 'number' || tabId < 0) return;
+    if (!details.incognito && !chrome.extension?.inIncognitoContext && !recentAltClick(tabId)
+      && attachment(details)) {
+      quiet.prepare(details.url);
+    }
+    const owner = owners.get(details.requestId);
+    if (owner && owner !== pages.get(tabId)?.token) return;
     const sniffed = sniffResponse({
       url: details.url,
       responseHeaders: details.responseHeaders,
@@ -314,6 +639,13 @@ chrome.webRequest.onHeadersReceived.addListener(
     });
     if (!sniffed) return;
     recordRequest(details.url, { size: sniffed.size, contentType: sniffed.contentType, tabId });
+    let etag = '';
+    let lastModified = '';
+    for (const h of details.responseHeaders || []) {
+      const k = (h.name || '').toLowerCase();
+      if (k === 'etag') etag = String(h.value || '').slice(0, 128);
+      else if (k === 'last-modified') lastModified = String(h.value || '').slice(0, 128);
+    }
     const entry = {
       id: newEntryId(),
       url: sniffed.url,
@@ -321,13 +653,19 @@ chrome.webRequest.onHeadersReceived.addListener(
       name: sniffed.name || null,
       size: sniffed.size,
       contentType: sniffed.contentType,
+      etag,
+      lastModified,
+      frameId: typeof details.frameId === 'number' ? details.frameId : 0,
       quality: null,
       ts: Date.now(),
     };
+    const page = pageFor(tabId);
     addTabEntry(tabId, entry)
       .then(() => {
+        if (pages.get(tabId) !== page) return;
         notifyTab(tabId);
-        if (sniffed.kind === 'hls') inspectPlaylist(tabId, sniffed.url).catch(() => {});
+        syncBadge(tabId).catch(() => {});
+        if (sniffed.kind === 'hls') inspectPlaylist(tabId, sniffed.url, page).catch(() => {});
       })
       .catch(() => {});
   }),
@@ -377,15 +715,82 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     url,
     tabId,
     referrer: info.pageUrl || pageUrlOf(tab),
+    page: pageUrlOf(tab),
     pageTitle: tab && tab.title ? tab.title : null,
   }).then((result) => {
     if (tabId < 0) return;
     if (result.ok) notifyTab(tabId);
-    else flashBadgeError(tabId, lastCounts.get(tabId) || 0);
+    else {
+      try {
+        chrome.action.setBadgeBackgroundColor?.({ tabId, color: '#9E2E2B' })?.catch?.(() => {});
+        chrome.action.setBadgeTextColor?.({ tabId, color: '#FFFFFF' })?.catch?.(() => {});
+        chrome.action.setBadgeText?.({ tabId, text: '!' })?.catch?.(() => {});
+        setTimeout(() => { syncBadge(tabId).catch(() => {}); }, 3000);
+      } catch {
+        // tab gone
+      }
+    }
   }).catch(() => {});
 });
 
 // --- runtime messages --------------------------------------------------------
+
+// Resolve only the one-use ticket in the exact document that reported the click.
+// A page-controlled message must never be allowed to request arbitrary cookies.
+async function directClick(message, sender) {
+  if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.documentId
+    || !sender.tab || sender.tab.incognito || sender.tab.id < 0 || message.url !== undefined
+    || !/^[a-f0-9]{32}$/.test(message.ticket) || !/^https?:\/\//i.test(sender.url)) return {};
+  const [reply] = await chrome.scripting.executeScript({
+    target: { tabId: sender.tab.id, documentIds: [sender.documentId] },
+    world: 'ISOLATED',
+    func: (key) => globalThis.__sluiceTakeClick?.(key) || null,
+    args: [message.ticket],
+  });
+  const url = reply?.result?.url;
+  if (!directFile(url) || !(await isAllowed())) return {};
+  const request = await lookupRequest(url);
+  if (!decideCapture({ url, method: request?.method }).take) return {};
+  const origin = new URL(sender.url).origin + '/';
+  if (sender.url.startsWith('https:') && !url.startsWith('https:')) return {};
+  // Same site decision as onCreated (Alt bypass, global off, pause, site rule).
+  const siteCtx = await sites.captureContext(
+    sites.originFor({ tabUrl: sender.url, referrer: reply.result.referrer }).site,
+    { altHeld: await isAltSkip(sender.tab.id) },
+  );
+  // Consent was taken back while the ticket was being read: let the page's own
+  // anchor click run (the content script replays it when we return {}).
+  if (!siteCtx.consent) return {};
+  const siteCheck = autoDecision(siteCtx);
+  if (!siteCheck.take) {
+    // Leave it to Chrome exactly once; byExtensionId keeps onCreated from taking it.
+    await quiet.restore();
+    if (!(await isAllowed())) return {};
+    await chrome.downloads.download({ url });
+    return { ok: true };
+  }
+  const capture = buildCapture({ url }, {
+    cookie: await cookieHeaderFor(url),
+    referrer: reply.result.referrer === origin ? origin : '',
+    userAgent: navigator.userAgent,
+    pageTitle: sender.tab.title || null,
+    explicit: false,
+  });
+  if (!(await isAllowed())) return {};
+  const result = await sendBrowserCapture(capture, sender.tab.id, pageUrlOf(sender.tab) || sender.url);
+  if (result.outcome === 'accept') {
+    await recordAcceptedCapture(result);
+    return { ok: true };
+  }
+  if (result.outcome === 'unknown' || (result.relinkBound && result.outcome !== 'decline')) {
+    await setTabError(sender.tab.id, msg('captureUnknown'));
+    return { ok: true };
+  }
+  // Chrome tags this with byExtensionId, preventing another automatic handoff.
+  await quiet.restore();
+  await chrome.downloads.download({ url });
+  return { ok: true };
+}
 
 async function handleMessage(message, sender) {
   if (!message || typeof message !== 'object' || typeof message.type !== 'string') return {};
@@ -398,30 +803,93 @@ async function handleMessage(message, sender) {
   if (message.type === 'consent') return { allowed: await isAllowed() };
   if (message.type === 'setConsent') {
     if (!ownPage || typeof message.allowed !== 'boolean') return { allowed: await isAllowed() };
+    const op = ++consentOp;
+    inFlightCheck = null;
+    if (!message.allowed) {
+      connTracker.setConsent(false, { extensionVersion: extensionVersion() });
+      diagService.setConsent(false);
+    }
     await setAllowed(message.allowed);
-    if (!message.allowed) await forgetAll();
+    if (op === consentOp) {
+      connTracker.setConsent(message.allowed, { extensionVersion: extensionVersion() });
+    }
+    if (!message.allowed) { await quiet.restore(); await feedback.revokeConsent().catch(() => {}); await forgetAll(); }
     return { allowed: message.allowed };
   }
   if (message.type === 'openWelcome') {
     if (ownPage) await openWelcome();
     return {};
   }
+  if (message.type === 'connectionStatus') {
+    if (!ownPage) return {};
+    const op = consentOp;
+    const allowed = await isAllowed();
+    const extVer = extensionVersion();
+    if (op !== consentOp) return connTracker.current();
+    return connTracker.setConsent(allowed, { extensionVersion: extVer });
+  }
+  if (message.type === 'connectionCheck') {
+    if (!ownPage) return {};
+    return runConnectionCheck();
+  }
+  if (message.type === 'diagStatus') {
+    if (!ownPage) return {};
+    return diagService.status();
+  }
+  if (message.type === 'diagCheck') {
+    if (!ownPage) return {};
+    return diagService.check();
+  }
   if (!(await isAllowed())) {
     return { entries: [], hidden: false, host: '', error: '', needsConsent: true, ok: false };
   }
 
   switch (message.type) {
+    case 'directClick':
+      return directClick(message, sender);
+    case 'reportPlayers': {
+      if (senderTabId < 0) return { ok: false };
+      const gen = await getTabGen(senderTabId);
+      if (typeof message.docGen === 'string' && message.docGen && message.docGen !== gen) {
+        return { ok: false, stale: true, docGen: gen };
+      }
+      const safeFrame = typeof sender.frameId === 'number' ? sender.frameId : 0;
+      const pageTitle = safeFrame === 0 && senderTab && typeof senderTab.title === 'string' ? senderTab.title : '';
+      const ok = await writeFramePlayers(senderTabId, {
+        gen,
+        frameId: safeFrame,
+        players: message.players,
+        activePlayerId: message.activePlayerId,
+        pageTitle,
+      });
+      return { ok, docGen: gen };
+    }
     // Content script: list and site preference for the sender's tab.
     case 'getState': {
-      if (senderTabId < 0) return { entries: [], hidden: false, host: '' };
-      const entries = await publicEntriesForTab(senderTabId);
+      if (senderTabId < 0) return { entries: [], hidden: false, host: '', docGen: '' };
+      const pageTitle = senderTab && typeof senderTab.title === 'string' ? senderTab.title : '';
+      const { groups, docGen } = await groupsForTab(senderTabId, message.playerId, pageTitle);
       const host = hostFromUrl(senderTab && senderTab.url ? senderTab.url : '');
       const hidden = host ? (await readHiddenSites()).includes(host) : false;
-      return { entries, hidden, host };
+      const site = await sites.viewFor(host);
+      return {
+        entries: groups.groups,
+        groups,
+        current: groups.current,
+        others: groups.others,
+        confirmed: groups.confirmed,
+        docGen,
+        hidden,
+        host,
+        site,
+      };
     }
     // Content script: pick an entry by id; the URL never comes from the page.
     case 'downloadEntry': {
-      return captureFromTab(senderTabId, message.id);
+      return captureFromTab(senderTabId, message.id, message.choice, {
+        docGen: message.docGen,
+        playerId: message.playerId,
+      });
     }
     case 'altClick': {
       if (senderTabId >= 0) await noteAltClick(senderTabId, ALT_SKIP_MS);
@@ -444,20 +912,59 @@ async function handleMessage(message, sender) {
     }
     // Popup: its own tab id, because the popup is not a content script.
     case 'popupState': {
+      if (!ownPage) return { entries: [], error: '', hidden: false, host: '', docGen: '' };
       const tabId = typeof message.tabId === 'number' ? message.tabId : -1;
-      if (tabId < 0) return { entries: [], error: '', hidden: false, host: '' };
-      const entries = await publicEntriesForTab(tabId);
+      if (tabId < 0) return { entries: [], error: '', hidden: false, host: '', docGen: '' };
       const tab = await getTab(tabId);
+      const pageTitle = tab && typeof tab.title === 'string' ? tab.title : '';
+      const { groups, docGen } = await groupsForTab(tabId, null, pageTitle);
       const host = hostFromUrl(pageUrlOf(tab));
       const hidden = host ? (await readHiddenSites()).includes(host) : false;
       const error = await getTabError(tabId);
-      return { entries, hidden, error, host };
+      const site = await sites.viewFor(host);
+      return {
+        entries: groups.groups,
+        groups,
+        current: groups.current,
+        others: groups.others,
+        confirmed: groups.confirmed,
+        docGen,
+        hidden,
+        error,
+        host,
+        site,
+      };
+    }
+    // Site rules (task 07): own popup only, and only after the consent gate above.
+    case 'siteSetRule': {
+      if (!ownPage) return { ok: false };
+      return sites.setRuleForTab(message.tabId, message.mode);
+    }
+    case 'siteDeleteRule': {
+      if (!ownPage) return { ok: false };
+      return sites.deleteRuleForTab(message.tabId);
+    }
+    case 'sitePause': {
+      if (!ownPage) return { ok: false };
+      return sites.pause(message.tabId);
+    }
+    case 'siteResume': {
+      if (!ownPage) return { ok: false };
+      return sites.resume(message.tabId);
+    }
+    case 'siteClearPreferences': {
+      if (!ownPage) return { ok: false };
+      return sites.clearPreferences();
     }
     case 'popupDownload': {
+      if (!ownPage) return { ok: false, message: msg('sendFail') };
       const tabId = typeof message.tabId === 'number' ? message.tabId : -1;
-      return captureFromTab(tabId, message.id);
+      return captureFromTab(tabId, message.id, message.choice, {
+        docGen: message.docGen, popup: true, saveAnyway: message.saveAnyway === true,
+      });
     }
     case 'popupSetHidden': {
+      if (!ownPage) return { host: '' };
       const tabId = typeof message.tabId === 'number' ? message.tabId : -1;
       const tab = await getTab(tabId);
       const host = hostFromUrl(pageUrlOf(tab));
@@ -465,25 +972,208 @@ async function handleMessage(message, sender) {
       if (tabId >= 0) notifyTab(tabId, { type: 'refresh' });
       return { host };
     }
+    case 'taskList': {
+      if (!ownPopup(sender)) return { ok: false, outcome: 'forbidden', tasks: [] };
+      return taskStore.status();
+    }
+    case 'taskRefresh': {
+      if (!ownPopup(sender)) return { ok: false, outcome: 'forbidden', tasks: [] };
+      const status = await taskStore.refreshAll();
+      broadcastPopupStatus(status);
+      return status;
+    }
+    case 'taskAction': {
+      if (!ownPopup(sender)) return { ok: false, outcome: 'forbidden' };
+      const result = await taskStore.runAction(message);
+      const status = await taskStore.status();
+      broadcastPopupStatus(status);
+      return result;
+    }
+    case 'taskOpenDesktop': {
+      if (!ownPopup(sender)) return { ok: false, outcome: 'forbidden' };
+      return taskStore.openDesktop();
+    }
+    case 'recoveryStatus': {
+      if (!isTrustedRecoverySender(sender, chrome.runtime.id, chrome.runtime.getURL(''))) {
+        return { ok: false, outcome: 'forbidden', session: null };
+      }
+      await recoveryReady;
+      const features = (await hello())?.features;
+      return { ok: true, session: recoveryManager.status(), supported: Array.isArray(features) && features.includes('relink') };
+    }
+    case 'recoveryStart': {
+      if (!ownPopup(sender) || startingRelink) return { ok: false };
+      startingRelink = true;
+      try {
+        await recoveryReady;
+        if (boundRelink && (recoveryManager.status()?.deadline ?? 0) > Date.now()) return { ok: false };
+        boundRelink = null;
+        const tab = await getTab(message.tabId);
+        const page = pageUrlOf(tab);
+        if (!tab || tab.incognito || !hostFromUrl(page)) return { ok: false };
+        const result = await taskStore.awaitLink(message.ref);
+        if (!result || !(await isAllowed())) return { ok: false };
+        const current = await getTab(tab.id);
+        if (!current || pageUrlOf(current) !== page || current.incognito) return { ok: false };
+        const session = await recoveryManager.start({
+          taskRef: result.summary.ref, taskRev: result.summary.rev,
+          sourceSite: page, tabId: tab.id, savedBytes: result.summary.received, fileName: result.summary.name,
+        });
+        boundRelink = { sessionRef: session.sessionRef, tabId: tab.id, token: result.token };
+        return { ok: true, session };
+      } finally {
+        startingRelink = false;
+      }
+    }
+    case 'recoveryStop': {
+      if (!isTrustedRecoverySender(sender, chrome.runtime.id, chrome.runtime.getURL(''))) {
+        return { ok: false, outcome: 'forbidden' };
+      }
+      await recoveryReady;
+      const stopped = await recoveryManager.cancel(message.sessionRef, Date.now());
+      if (stopped && boundRelink?.sessionRef === message.sessionRef) boundRelink = null;
+      return { ok: stopped, session: recoveryManager.status() };
+    }
     default:
       return {};
   }
 }
 
 /** Shared by the page panel and the popup: resolve an entry id in one tab's stored list. */
-async function captureFromTab(tabId, id) {
+async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, saveAnyway } = {}) {
   if (tabId < 0) return { ok: false, message: msg('sendFail') };
-  const entries = await readEntries(tabId);
+  const hasDocGen = typeof docGen === 'string' && docGen !== '';
+  const hasPlayerId = typeof playerId === 'string' && playerId !== '';
+  const [currentGen, players, entries] = await Promise.all([
+    getTabGen(tabId),
+    readPlayers(tabId),
+    readEntries(tabId),
+  ]);
+  if (hasDocGen) {
+    if (docGen !== currentGen) return { ok: false, message: msg('sendFail') };
+  } else if (Number(currentGen) > 1 || players.length > 1 || hasPlayerId) {
+    return { ok: false, message: msg('sendFail') };
+  }
   const entry = findEntry(entries, id);
   if (!entry || !isDownloadable(entry)) return { ok: false, message: msg('sendFail') };
+  if (isRestrictedChild(entries, entry.url)) {
+    return { ok: false, message: msg('sendFail') };
+  }
+  if (hasPlayerId) {
+    const player = players.find((p) => p && p.playerId === playerId);
+    if (!player) return { ok: false, message: msg('sendFail') };
+    const matchesClaimed = matchPlayerToEntry(player, entry).reliable;
+    const matchesOther = players.some((p) => p && p.playerId !== playerId && matchPlayerToEntry(p, entry).reliable);
+    if (!matchesClaimed && matchesOther) return { ok: false, message: msg('sendFail') };
+  }
+  let url = entry.url;
+  const native = entry.nativeChoices?.find((item) => item.id === choice);
+  if (choice !== undefined && choice !== '') {
+    if (!native && entry.autoOnlyReason) return { ok: false, message: msg('sendFail') };
+    const selected = native || (entry.kind === 'hls' && findEntry(entry.choices, choice));
+    if (!selected || entries.some((e) => e.url === selected.url && e.protected)) {
+      return { ok: false, message: msg('sendFail') };
+    }
+    if (!native) url = selected.url;
+  }
+  const dedupeKey = `${tabId}:${id}:${choice || ''}`;
+  const now = Date.now();
+  if (saveAnyway) {
+    const grant = copyGrants.get(dedupeKey);
+    if (!popup || grant?.generation !== currentGen || !(grant.expires > now)) {
+      return { ok: false, message: msg('sendFail') };
+    }
+    copyGrants.delete(dedupeKey);
+  }
+  const prevClick = recentExplicitClicks.get(dedupeKey);
+  if (!saveAnyway && typeof prevClick === 'number' && now - prevClick < CLICK_DEDUPE_MS) {
+    return { ok: false, duplicate: true, message: msg('groupDuplicate', msg('sendFail')) };
+  }
+  if (recentExplicitClicks.size >= 100) {
+    for (const [k, ts] of recentExplicitClicks.entries()) {
+      if (now - ts >= CLICK_DEDUPE_MS) recentExplicitClicks.delete(k);
+    }
+  }
+  recentExplicitClicks.set(dedupeKey, now);
   const tab = await getTab(tabId);
+  const [latestGen, latestEntries] = await Promise.all([getTabGen(tabId), readEntries(tabId)]);
+  const latestEntry = findEntry(latestEntries, id);
+  if ((hasDocGen && docGen !== latestGen) || (!hasDocGen && Number(latestGen) > 1)
+    || !latestEntry || !isDownloadable(latestEntry) || isRestrictedChild(latestEntries, url)
+    || isRestrictedChild(latestEntries, latestEntry.url)
+    || (native && (latestEntry.url !== url || !latestEntry.nativeChoices?.some((item) => item.id === native.id
+      && item.variant === native.variant && item.track === native.track)))
+    || (!native && choice && !latestEntry.choices?.some((item) => item.id === choice && item.url === url))) {
+    recentExplicitClicks.delete(dedupeKey);
+    return { ok: false, message: msg('sendFail') };
+  }
   const result = await captureExplicit({
-    url: entry.url,
+    url,
+    kind: entry.kind === 'hls' ? 'hls' : undefined,
     tabId,
     referrer: pageUrlOf(tab),
+    page: pageUrlOf(tab),
     pageTitle: tab && tab.title ? tab.title : null,
+    selection: native ? { variant: native.variant, ...(native.track ? { track: native.track } : {}) } : undefined,
+    saveAnyway,
   });
-  return { ok: result.ok, message: result.message };
+  const canSaveAnyway = popup && ['reused', 'candidate'].includes(result.outcome) && result.correlated;
+  if (canSaveAnyway) {
+    if (copyGrants.size >= 100) copyGrants.delete(copyGrants.keys().next().value);
+    copyGrants.set(dedupeKey, { generation: currentGen, expires: Date.now() + 60_000 });
+  }
+  return { ok: result.ok, message: result.message, ...(canSaveAnyway ? { canSaveAnyway: true } : {}) };
+}
+
+const connTracker = createCheckTracker();
+let consentOp = 0;
+let inFlightCheck = null;
+const diagService = createDiagService({
+  storage: chrome.storage.session,
+  isAllowed,
+  getExtensionVersion: extensionVersion,
+  getRuntimeId: () => chrome.runtime.id || null,
+  now: () => Date.now(),
+});
+
+function extensionVersion() {
+  try {
+    return chrome.runtime.getManifest().version || null;
+  } catch {
+    return null;
+  }
+}
+
+async function runConnectionCheck() {
+  const extVer = extensionVersion();
+  const op = consentOp;
+  if (inFlightCheck && inFlightCheck.op === op) return inFlightCheck.promise;
+  const allowed = await isAllowed();
+  if (op !== consentOp) return connTracker.current();
+  if (!allowed) {
+    return connTracker.setConsent(false, { extensionVersion: extVer });
+  }
+  if (inFlightCheck && inFlightCheck.op === op) return inFlightCheck.promise;
+  const token = connTracker.beginCheck({ consent: true, extensionVersion: extVer });
+  const promise = (async () => {
+    const raw = await checkHost();
+    const stillAllowed = await isAllowed();
+    if (op !== consentOp || !stillAllowed) {
+      return stillAllowed
+        ? connTracker.current()
+        : connTracker.setConsent(false, { extensionVersion: extVer });
+    }
+    const result = connTracker.applyResult(token, raw, {
+      consent: true,
+      extensionVersion: extVer,
+      now: Date.now(),
+    });
+    return result.state;
+  })().finally(() => {
+    if (inFlightCheck && inFlightCheck.promise === promise) inFlightCheck = null;
+  });
+  inFlightCheck = { op, promise };
+  return promise;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -493,6 +1183,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 
-// Query the host once on worker start so a missing host is noticed early;
-// failures are expected and ignored here.
-hello().catch(() => {});
+// No native handshake runs on worker start: nothing is read before consent,
+// and no background polling/heartbeat is started.
+
+chrome.tabs.onActivated?.addListener(whenAllowed(({ tabId }) => {
+  syncBadge(tabId).catch(() => {});
+}));
+
+chrome.runtime.onConnect?.addListener((port) => {
+  if (!port || port.name !== TASK_PORT_NAME) return;
+  if (!ownPopup(port.sender)) {
+    try { port.disconnect(); } catch { /* ignore */ }
+    return;
+  }
+  popupPorts.add(port);
+  port.onDisconnect.addListener(() => {
+    popupPorts.delete(port);
+    if (popupPorts.size === 0) stopTaskPolling();
+  });
+  if (pollTimer === null && !pollBusy) {
+    pollTasksOnce().catch(() => {});
+  }
+});

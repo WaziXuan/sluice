@@ -11,9 +11,11 @@
   let shadow = null;
   let ui = null;
   let entries = [];
+  let currentGroups = null;
+  let currentDocGen = '';
   let buttonHidden = false;
+  let floating = false;
   let panelOpen = false;
-  let currentHost = '';
 
   function send(message) {
     if (!chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return Promise.resolve(null);
@@ -41,7 +43,9 @@
   }
 
   function watchMedia(media) {
-    if (!media || watchedMedia.has(media)) return;
+    if (!media) return;
+    if (media.matches('video') && !media.paused && !media.ended) trackPlayer(media);
+    if (watchedMedia.has(media)) return;
     // The `encrypted` event fires on the element for both EME and legacy
     // encrypted media. Only listen: never touch MediaKeys, so playback is unchanged.
     media.addEventListener('encrypted', reportProtected);
@@ -64,6 +68,16 @@
   function observeDom() {
     scanMedia(document);
     const mo = new MutationObserver((mutations) => {
+      let removed = false;
+      for (const video of players) {
+        if (!video.isConnected) {
+          untrack(video);
+          removed = true;
+        }
+      }
+      if (removed) reportPlayers();
+      if (anchor && !anchor.isConnected) updateVisibility();
+      else if (players.size) schedulePlacement();
       for (const mutation of mutations) {
         for (const node of mutation.addedNodes) {
           if (node.nodeType !== 1) continue;
@@ -88,60 +102,212 @@
   window.addEventListener('click', reportAlt, true);
   window.addEventListener('auxclick', reportAlt, true);
 
+  // Only trusted clicks can mint a ticket. The page cannot access this
+  // extension's isolated world or supply an address in a runtime message.
+  const clicks = new Map();
+  globalThis.__sluiceTakeClick = (ticket) => {
+    const entry = clicks.get(ticket);
+    clicks.delete(ticket);
+    return entry || null;
+  };
+  let directEnabled = false;
+  let revision = 0;
+  function refreshConsent() {
+    const current = ++revision;
+    directEnabled = false;
+    clicks.clear();
+    send({ type: 'consent' }).then((r) => {
+      if (current === revision) directEnabled = !!r?.allowed;
+    });
+  }
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.floating) {
+      floating = changes.floating.newValue === true;
+      if (floating && resizeObserver) scanMedia(document);
+      else for (const video of players) untrack(video);
+      updateVisibility();
+    }
+    if (area === 'local' && changes.hiddenSites) refreshState();
+    if (area === 'local' && changes.consent) {
+      refreshState();
+      refreshConsent();
+    }
+  });
+  refreshConsent();
+
+  window.addEventListener('click', async (event) => {
+    if (!directEnabled || !event.isTrusted || !event.cancelable || event.defaultPrevented
+      || event.button !== 0 || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey
+      || chrome.extension?.inIncognitoContext || window !== window.top || !chrome.runtime.id) return;
+    const link = event.composedPath().find((node) => node instanceof HTMLAnchorElement);
+    if (!link || !link.isConnected || link.closest?.('form')
+      || ['onclick', 'ping', 'referrerpolicy', 'download', 'data-method', 'data-turbo-method']
+        .some((attribute) => link.hasAttribute(attribute))
+      || link.download || link.relList.contains('noreferrer')
+      || !['', '_self', '_blank'].includes(link.target.toLowerCase())) return;
+    let target;
+    try { target = new URL(link.href); } catch { return; }
+    if (!/^https?:$/.test(target.protocol) || target.username || target.password || target.hash
+      || (location.protocol === 'https:' && target.protocol !== 'https:')
+      || !/\.(?:iso|zip|7z|rar|tar|gz|bz2|xz|zst|dmg|deb|rpm|msi|exe|apk)$/i.test(target.pathname)) return;
+    const ticket = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (b) => b.toString(16).padStart(2, '0')).join('');
+    const original = link.cloneNode(false);
+    original.href = target.href;
+    const referrer = link.relList.contains('noreferrer') || document.referrerPolicy === 'no-referrer'
+      ? '' : location.origin + '/';
+    clicks.set(ticket, { url: target.href, referrer });
+    event.preventDefault();
+    const result = await send({ type: 'directClick', ticket });
+    clicks.delete(ticket);
+    // Worker unreachable, extension reloaded or Chrome refused downloads.download.
+    // A detached anchor uses the original navigation without repeating page handlers.
+    if (!result?.ok) original.click();
+  }, false);
+
   // --- playing state ----------------------------------------------------------
 
-  function isPlaying(media) {
-    return !media.paused && !media.ended && media.readyState > 2;
+  const players = new Set();
+  const playerIds = new WeakMap();
+  const playerPlayTs = new WeakMap();
+  let nextPlayerSeq = 0;
+  let lastInteractedPlayerId = null;
+  let lastInteractedVideo = null;
+  let lockedPlayerId = null;
+  let anchor = null;
+  let resizeObserver;
+  let frame = 0;
+
+  function playerIdFor(video) {
+    if (!video) return '';
+    let id = playerIds.get(video);
+    if (!id) {
+      id = `p-${++nextPlayerSeq}`;
+      playerIds.set(video, id);
+    }
+    return id;
   }
 
-  let playingVideoEl = null;
-
-  function trackPlay(event) {
-    const media = event && event.target;
-    if (!media || !media.matches || !media.matches('video')) return;
-    playingVideoEl = media;
-    updateVisibility();
-  }
-
-  function onMediaStateChange(event) {
-    const media = event && event.target;
-    if (!media || !media.matches || !media.matches('video')) return;
-    if (isPlaying(media)) {
-      playingVideoEl = media;
-    } else if (playingVideoEl === media) {
-      playingVideoEl = null;
-      for (const other of document.querySelectorAll('video')) {
-        if (isPlaying(other)) {
-          playingVideoEl = other;
-          break;
+  function snapshotPlayers() {
+    const out = [];
+    for (const video of players) {
+      if (!video.isConnected) continue;
+      const sources = [];
+      if (typeof video.querySelectorAll === 'function') {
+        for (const s of video.querySelectorAll('source')) {
+          const raw = (typeof s.src === 'string' && s.src) || (typeof s.getAttribute === 'function' ? s.getAttribute('src') : '');
+          if (typeof raw === 'string' && /^https?:\/\//i.test(raw)) sources.push(raw.slice(0, 2048));
+          if (sources.length >= 8) break;
         }
       }
+      const curSrc = typeof video.currentSrc === 'string' ? video.currentSrc : '';
+      const rawSrc = typeof video.src === 'string' ? video.src : '';
+      const srcHint = /^https?:\/\//i.test(curSrc) ? curSrc : (/^https?:\/\//i.test(rawSrc) ? rawSrc : '');
+      const isBlob = curSrc.startsWith('blob:') || rawSrc.startsWith('blob:');
+      const rect = typeof video.getBoundingClientRect === 'function' ? video.getBoundingClientRect() : null;
+      const area = rect ? Math.max(0, (rect.right - rect.left) * (rect.bottom - rect.top)) : 0;
+      const rawTitle = (typeof video.getAttribute === 'function' && (video.getAttribute('aria-label') || video.getAttribute('title')))
+        || (typeof video.title === 'string' ? video.title : '');
+      out.push({
+        playerId: playerIdFor(video),
+        title: typeof rawTitle === 'string' ? rawTitle.slice(0, 120) : '',
+        srcHint: srcHint.slice(0, 2048),
+        sources,
+        playing: !video.paused && !video.ended,
+        area,
+        isBlob,
+        isCrossOrigin: false,
+        playTs: playerPlayTs.get(video) || 0,
+      });
+      if (out.length >= 24) break;
     }
+    return out;
+  }
+
+  function activePlayerIdForRequest() {
+    if (panelOpen && lockedPlayerId) return lockedPlayerId;
+    if (anchor) return playerIdFor(anchor);
+    return lastInteractedPlayerId || '';
+  }
+
+  function reportPlayers() {
+    if (!floating) return Promise.resolve(null);
+    return send({
+      type: 'reportPlayers',
+      docGen: currentDocGen,
+      activePlayerId: activePlayerIdForRequest(),
+      players: snapshotPlayers(),
+    }).then((res) => {
+      if (res && typeof res.docGen === 'string' && res.docGen !== currentDocGen) {
+        currentDocGen = res.docGen;
+        globalThis.sluiceMedia?.setDocGen?.(currentDocGen);
+      }
+      return res;
+    });
+  }
+
+  function schedulePlacement() {
+    if (frame || !players.size || !floating || buttonHidden || !entries.length) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      updateVisibility();
+    });
+  }
+
+  function trackPlayer(media) {
+    if (!floating || players.has(media)) return;
+    players.add(media);
+    playerIdFor(media);
+    if (!playerPlayTs.has(media)) playerPlayTs.set(media, Date.now());
+    resizeObserver.observe(media);
+    schedulePlacement();
+  }
+
+  function untrack(media) {
+    players.delete(media);
+    if (lastInteractedVideo === media) {
+      lastInteractedVideo = null;
+      lastInteractedPlayerId = null;
+    }
+    resizeObserver.unobserve(media);
+  }
+
+  function onMediaStateChange({ target }) {
+    if (!target.matches?.('video')) return;
+    if (!target.paused && !target.ended) trackPlayer(target);
+    else if (!panelOpen || target !== anchor) untrack(target);
     updateVisibility();
+    reportPlayers();
   }
 
-  function attachPlayListeners() {
-    for (const media of document.querySelectorAll('video, audio')) {
-      watchMedia(media);
-      if (media.dataset && media.dataset.sluicePlay === '1') continue;
-      if (media.dataset) media.dataset.sluicePlay = '1';
-      media.addEventListener('play', onMediaStateChange, true);
-      media.addEventListener('playing', onMediaStateChange, true);
-      media.addEventListener('pause', onMediaStateChange, true);
-      media.addEventListener('ended', onMediaStateChange, true);
-    }
-    if (playingVideoEl && !document.contains(playingVideoEl)) playingVideoEl = null;
-  }
-
-  function recomputePlaying() {
-    playingVideoEl = null;
-    for (const media of document.querySelectorAll('video')) {
-      if (isPlaying(media)) {
-        playingVideoEl = media;
-        break;
+  function playerPlacement(video) {
+    if (!video.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+    const { left, right, top, bottom } = video.getBoundingClientRect();
+    const rect = { left, right, top, bottom };
+    for (let parent = video.parentElement; parent && parent !== document.documentElement;
+      parent = parent.parentElement) {
+      const style = getComputedStyle(parent);
+      if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+      const clip = parent.getBoundingClientRect();
+      if (style.overflowX !== 'visible') {
+        rect.left = Math.max(rect.left, clip.left);
+        rect.right = Math.min(rect.right, clip.right);
+      }
+      if (style.overflowY !== 'visible') {
+        rect.top = Math.max(rect.top, clip.top);
+        rect.bottom = Math.min(rect.bottom, clip.bottom);
       }
     }
+    return globalThis.sluiceMedia.placement(rect, document.documentElement.clientWidth, window.innerHeight);
+  }
+
+  function dismiss(restoreFocus = false) {
+    if (!panelOpen) return;
+    panelOpen = false;
+    lockedPlayerId = null;
+    render();
     updateVisibility();
+    if (restoreFocus && ui?.pill && typeof ui.pill.focus === 'function') ui.pill.focus();
   }
 
   // --- shadow DOM UI ----------------------------------------------------------
@@ -150,8 +316,8 @@
     :host {
       all: initial;
       position: fixed;
-      top: 12px;
-      right: 12px;
+      inset: auto;
+      width: max-content;
       z-index: 2147483647;
       font: 12px/1.4 "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
     }
@@ -181,6 +347,19 @@
         --danger: #E5807A;
       }
     }
+    [hidden] { display: none !important; }
+    .tags { align-items: center; }
+    .quality {
+      font: inherit;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      padding: 3px 5px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .quality:focus-visible { outline: 2px solid var(--accent); }
     .pill {
       display: inline-flex;
       align-items: center;
@@ -200,14 +379,13 @@
       outline-offset: 2px;
     }
     .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--accent);
-      display: inline-block;
+      color: var(--accent);
+      font: 700 16px/1 system-ui;
     }
     .panel {
-      width: 320px;
+      position: absolute;
+      width: min(320px, calc(100vw - 16px));
+      box-shadow: 0 6px 24px #0003;
       max-height: 380px;
       display: flex;
       flex-direction: column;
@@ -252,9 +430,11 @@
     .meta { min-width: 0; flex: 1; }
     .name {
       font-weight: 500;
-      white-space: nowrap;
+      overflow-wrap: anywhere;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
       overflow: hidden;
-      text-overflow: ellipsis;
     }
     .tags {
       display: flex;
@@ -270,6 +450,36 @@
       padding: 0 4px;
     }
     .badge-protected { color: var(--danger); border-color: var(--danger); }
+    .group-heading {
+      padding: 6px 4px 2px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .group-heading-current { color: var(--text); }
+    .item-current { border-color: var(--accent); }
+    .group-note {
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .group-others {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .group-others > summary { cursor: pointer; }
+    .group-others > summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+        scroll-behavior: auto !important;
+      }
+    }
     .action {
       flex: none;
       padding: 4px 10px;
@@ -317,7 +527,10 @@
   }
 
   function ensureUi() {
-    if (host) return;
+    if (host) {
+      if (!host.isConnected) (document.documentElement || document.body).appendChild(host);
+      return;
+    }
     host = document.createElement('div');
     host.id = 'sluice-page-button-host';
     shadow = host.attachShadow({ mode: 'closed' });
@@ -329,11 +542,20 @@
     const wrap = el('div', 'wrap');
     const pill = el('button', 'pill');
     pill.type = 'button';
-    pill.setAttribute('aria-label', msg('panelLabel', 'Sluice'));
-    pill.appendChild(el('span', 'dot'));
-    pill.appendChild(el('span', '', msg('panelLabel', 'Sluice')));
+    pill.title = 'Sluice · ' + msg('floatingLabel');
+    pill.setAttribute('aria-label', pill.title);
+    pill.appendChild(el('span', 'dot', '↓'));
+    pill.appendChild(el('span', '', msg('download')));
     pill.addEventListener('click', () => {
       panelOpen = !panelOpen;
+      if (panelOpen) {
+        lockedPlayerId = anchor ? playerIdFor(anchor) : null;
+        ui.notice.textContent = '';
+        reportPlayers();
+        refreshState();
+      } else {
+        lockedPlayerId = null;
+      }
       render();
       updateVisibility();
     });
@@ -341,6 +563,8 @@
 
     const panel = el('div', 'panel');
     panel.hidden = true;
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-label', msg('panelLabel', 'Sluice'));
 
     const head = el('div', 'head');
     head.appendChild(el('div', 'head-title', msg('panelLabel', 'Sluice')));
@@ -386,10 +610,34 @@
   function render() {
     if (!ui) return;
     const { panel, body, notice } = ui;
+    ui.pill.setAttribute('aria-expanded', String(panelOpen));
     panel.hidden = !panelOpen;
     if (!panelOpen) return;
     body.textContent = '';
-    notice.textContent = '';
+    if (globalThis.sluiceMedia?.renderGroupedList && currentGroups && (Array.isArray(currentGroups.current) || Array.isArray(currentGroups.others))) {
+      globalThis.sluiceMedia.renderGroupedList(body, currentGroups, {
+        msg,
+        onDownload: (group, choice) => {
+          notice.textContent = '';
+          if (lockedPlayerId && (!anchor || !anchor.isConnected || playerIdFor(anchor) !== lockedPlayerId)) {
+            dismiss();
+            return;
+          }
+          send({
+            type: 'downloadEntry',
+            id: group.entryId || group.groupId || group.id,
+            choice,
+            docGen: group.docGen || currentDocGen,
+            playerId: lockedPlayerId || '',
+          }).then((result) => {
+            if (result && result.ok) notice.textContent = msg('sendOk');
+            else notice.textContent = (result && result.message) || msg('sendFail');
+            refreshState();
+          });
+        },
+      });
+      return;
+    }
     if (!Array.isArray(entries) || entries.length === 0) {
       body.appendChild(el('div', 'empty', msg('empty')));
       return;
@@ -403,7 +651,8 @@
       const tags = el('div', 'tags');
       tags.appendChild(el('span', 'badge', typeLabel(entry)));
       if (entry.sizeLabel) tags.appendChild(el('span', '', entry.sizeLabel));
-      if (entry.quality) tags.appendChild(el('span', '', `${msg('qualityLabel')} ${entry.quality}`));
+      const quality = globalThis.sluiceMedia.picker(entry, msg);
+      if (quality) tags.appendChild(quality);
       if (entry.protected) {
         const prot = el('span', 'badge badge-protected', msg('protected'));
         prot.title = msg('protectedHint');
@@ -420,7 +669,7 @@
       } else {
         action.addEventListener('click', () => {
           notice.textContent = '';
-          send({ type: 'downloadEntry', id: entry.id }).then((result) => {
+          send({ type: 'downloadEntry', id: entry.id, choice: quality?.value }).then((result) => {
             if (result && result.ok) notice.textContent = msg('sendOk');
             else notice.textContent = (result && result.message) || msg('sendFail');
             refreshState();
@@ -433,22 +682,64 @@
   }
 
   function updateVisibility() {
-    const shouldShow = !!playingVideoEl || panelOpen;
-    if (!shouldShow && !host) return;
+    const candidates = [];
+    const enabled = globalThis.sluiceMedia.visible(floating, buttonHidden, players.size > 0, panelOpen, entries);
+    for (const video of players) {
+      if (!video.isConnected || ((video.paused || video.ended) && !(panelOpen && video === anchor))) {
+        untrack(video);
+        continue;
+      }
+      if (!enabled || (panelOpen && video !== anchor)) continue;
+      const pos = playerPlacement(video);
+      if (pos) candidates.push({ playerId: playerIdFor(video), video, pos });
+    }
+    const best = globalThis.sluiceMedia.chooseAnchor(candidates, {
+      panelOpen,
+      lockedPlayerId,
+      lastInteractedPlayerId,
+    });
+    if (!best) {
+      if (panelOpen && anchor && (anchor.paused || anchor.ended || !anchor.isConnected)) untrack(anchor);
+      anchor = null;
+      lockedPlayerId = null;
+      panelOpen = false;
+      if (ui) {
+        ui.panel.hidden = true;
+        ui.pill.setAttribute('aria-expanded', 'false');
+        host.style.display = 'none';
+      }
+      return;
+    }
+    anchor = best.video;
+    const { x, y, menuX, above, height } = best.pos;
     ensureUi();
     applyHidden();
-    host.style.display = shouldShow ? 'block' : 'none';
+    Object.assign(host.style, { display: 'block', left: x + 'px', top: y + 'px' });
+    Object.assign(ui.panel.style, {
+      left: (menuX - x) + 'px',
+      top: above ? 'auto' : 'calc(100% + 6px)',
+      bottom: above ? 'calc(100% + 6px)' : 'auto',
+      maxHeight: height + 'px',
+    });
   }
 
-  function setCurrentHost(host) {
-    currentHost = typeof host === 'string' ? host : '';
-  }
-
+  let stateRevision = 0;
   async function refreshState() {
-    const state = await send({ type: 'getState' });
-    if (!state || typeof state !== 'object') return;
+    const current = ++stateRevision;
+    const state = await send({
+      type: 'getState',
+      playerId: activePlayerIdForRequest(),
+      docGen: currentDocGen,
+    });
+    if (current !== stateRevision || !state || typeof state !== 'object') return;
+    if (typeof state.docGen === 'string') {
+      if (state.docGen !== currentDocGen) {
+        currentDocGen = state.docGen;
+        globalThis.sluiceMedia?.setDocGen?.(currentDocGen);
+      }
+    }
+    currentGroups = state.groups && typeof state.groups === 'object' ? state.groups : null;
     entries = Array.isArray(state.entries) ? state.entries : [];
-    if (typeof state.host === 'string' && state.host !== '') currentHost = state.host;
     buttonHidden = state.hidden === true;
     updateVisibility();
     render();
@@ -466,12 +757,38 @@
   }
 
   async function start() {
+    floating = (await chrome.storage.local.get('floating')).floating === true;
+    resizeObserver = new ResizeObserver(schedulePlacement);
+    resizeObserver.observe(document.documentElement);
     observeDom();
-    attachPlayListeners();
-    recomputePlaying();
-    document.addEventListener('play', trackPlay, true);
-    setCurrentHost(location.hostname);
+    window.addEventListener('scroll', schedulePlacement, { capture: true, passive: true });
+    window.addEventListener('resize', schedulePlacement, { passive: true });
+    document.addEventListener('fullscreenchange', schedulePlacement);
+    document.addEventListener('pointerdown', (event) => {
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+      if (panelOpen && !path.includes(host)) {
+        dismiss();
+        return;
+      }
+      if (event.isTrusted === false || !floating) return;
+      const video = path.find((node) => node && typeof node.matches === 'function' && node.matches('video'))
+        || (event.target && typeof event.target.matches === 'function' && event.target.matches('video') ? event.target : null);
+      if (video && video.isConnected && players.has(video)) {
+        lastInteractedVideo = video;
+        lastInteractedPlayerId = playerIdFor(video);
+        updateVisibility();
+        reportPlayers();
+        refreshState();
+      }
+    }, true);
+    document.addEventListener('keydown', (event) => {
+      if (panelOpen && event.key === 'Escape') dismiss(true);
+    }, true);
+    for (const event of ['play', 'playing', 'pause', 'ended', 'emptied']) {
+      document.addEventListener(event, onMediaStateChange, true);
+    }
     await refreshState();
+    if (players.size) reportPlayers();
   }
 
   if (document.readyState === 'loading') {

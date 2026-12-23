@@ -16,6 +16,18 @@ use crate::output;
 pub const MAX_OUTGOING: usize = 1024 * 1024;
 /// Largest message we accept from Chrome.
 pub const MAX_INCOMING: usize = 4 * 1024 * 1024;
+/// Explicit capabilities implemented and forwarded by this `sluice-host` binary.
+/// Only list features genuinely handled here so extensions can gate safely.
+pub const HOST_FEATURES: &[&str] = &[
+    "hello",
+    "capture",
+    "get",
+    "show_window",
+    "summary",
+    "summaries",
+    "task_action",
+    "diag",
+];
 
 /// Reads one native-messaging frame from stdin:
 /// 4 native-endian length bytes followed by that many UTF-8 JSON bytes.
@@ -145,7 +157,7 @@ impl Host {
         }
     }
 
-    async fn forward(&mut self, command: Command) -> Result<Reply, Error> {
+    pub(super) async fn forward(&mut self, command: Command) -> Result<Reply, Error> {
         let result = match self.connected().await {
             Ok(client) => client.request(command).await,
             Err(error) => Err(error),
@@ -156,6 +168,12 @@ impl Host {
             self.client = None;
         }
         result
+    }
+
+    pub(super) async fn supports(&mut self, feature: &str) -> bool {
+        self.connected()
+            .await
+            .is_ok_and(|client| client.supports(feature))
     }
 
     /// Handles one frame received from Chrome. Never panics on bad input.
@@ -215,8 +233,14 @@ impl Host {
                 )),
             },
             "show_window" => self.forward(Command::ShowWindow).await,
-            other => {
-                return encode_disposition(&rejected(seq, &format!("不支持的命令 {other}")));
+            "summary" => return crate::native::summary::handle_summary(self, seq, object).await,
+            "summaries" => {
+                return crate::native::summary::handle_summaries(self, seq, object).await;
+            }
+            "task_action" => return crate::native::summary::handle_action(self, seq, object).await,
+            "diag" => return crate::native::diag::handle_diag(seq, object).await,
+            _ => {
+                return encode_disposition(&rejected(seq, "不支持的命令"));
             }
         };
         match result {
@@ -227,17 +251,48 @@ impl Host {
 }
 
 fn encode_reply(seq: u64, reply: Reply) -> Disposition {
+    let features = if let Reply::Hello { features, .. } = &reply {
+        Some(
+            HOST_FEATURES
+                .iter()
+                .copied()
+                .chain(
+                    sluice_core::protocol::CAPTURE_FEATURES
+                        .iter()
+                        .copied()
+                        .filter(|feature| features.iter().any(|advertised| advertised == feature)),
+                )
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
     match serde_json::to_value(Envelope { seq, body: reply }) {
-        Ok(value) => encode_disposition(&value),
+        Ok(mut value) => {
+            if let Some(features) = features
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.insert(
+                    "features".to_string(),
+                    serde_json::to_value(features).unwrap_or(Value::Array(Vec::new())),
+                );
+            }
+            encode_disposition(&value)
+        }
         Err(_) => Disposition::Silent,
     }
 }
 
-fn encode_error(seq: u64, error: Error) -> Disposition {
+#[cfg(test)]
+pub(crate) fn encode_reply_for_test(seq: u64, reply: Reply) -> Disposition {
+    encode_reply(seq, reply)
+}
+
+pub(super) fn encode_error(seq: u64, error: Error) -> Disposition {
     encode_disposition(&reply_error(seq, error))
 }
 
-fn encode_disposition(value: &Value) -> Disposition {
+pub(super) fn encode_disposition(value: &Value) -> Disposition {
     match encode_json(value) {
         Some(bytes) => Disposition::Reply(bytes),
         None => Disposition::Fatal("回复超过 1 MiB，无法发送".to_string()),

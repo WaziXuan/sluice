@@ -1,11 +1,15 @@
 //! HLS (m3u8) engine: playlists, quality choice, piece download, joining, MP4 remux.
 
+mod audio_format;
 mod crypto;
 mod fetch;
 mod join;
 mod playlist;
 mod probe;
 mod run;
+mod tracks;
+
+pub use run::verify_relink_identity;
 
 use std::path::PathBuf;
 
@@ -23,6 +27,20 @@ impl HlsEngine {
     pub fn new(client: reqwest::Client, ffmpeg: Option<PathBuf>) -> Self {
         Self { client, ffmpeg }
     }
+
+    /// Verify the existing checkpoint against the selected playlists before
+    /// accepting a replacement link. This fetches playlists without writing files.
+    pub async fn check_relink(
+        &self,
+        request: &RequestSpec,
+        variant: Option<&str>,
+        checkpoint: &serde_json::Value,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        self.preflight_relink(request, variant, checkpoint, cancel)
+            .await
+            .map(|_| ())
+    }
 }
 
 impl Engine for HlsEngine {
@@ -32,6 +50,22 @@ impl Engine for HlsEngine {
     fn probe<'a>(&'a self, request: &'a RequestSpec) -> BoxFuture<'a, Result<ProbeInfo>> {
         Box::pin(async move { probe::probe(&self.client, request).await })
     }
+    fn preflight_relink<'a>(
+        &'a self,
+        request: &'a RequestSpec,
+        variant: Option<&'a str>,
+        checkpoint: &'a serde_json::Value,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(run::check_relink(
+            &self.client,
+            request,
+            variant,
+            checkpoint,
+            cancel,
+        ))
+    }
+
     fn run(&self, job: Job, ctx: JobContext) -> BoxFuture<'_, Result<Outcome>> {
         Box::pin(async move { run::run(&self.client, self.ffmpeg.as_deref(), job, ctx).await })
     }

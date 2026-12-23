@@ -23,6 +23,34 @@ pub fn sanitize_reply(reply: Reply) -> Reply {
         Reply::Tasks { tasks } => Reply::Tasks {
             tasks: tasks.into_iter().map(sanitize_task).collect(),
         },
+        Reply::CaptureResult {
+            correlation,
+            disposition,
+            task,
+            reused,
+            possible_duplicate,
+            candidate,
+            reason,
+        } => Reply::CaptureResult {
+            correlation,
+            disposition,
+            task: task.map(|mut task| {
+                task.url.clear();
+                task.dir.clear();
+                task.variants.clear();
+                task.file_name = crate::native::sanitize_name(
+                    task.file_name.split(['?', '#']).next().unwrap_or_default(),
+                );
+                if let TaskState::Failed { error } = &mut task.state {
+                    error.message = "下载失败，请在 Sluice 中查看".into();
+                }
+                task
+            }),
+            reused,
+            possible_duplicate,
+            candidate,
+            reason,
+        },
         other => other,
     }
 }
@@ -144,6 +172,10 @@ pub fn unexpected_reply(reply: &Reply) -> Error {
         Reply::Task { .. } => "task",
         Reply::Tasks { .. } => "tasks",
         Reply::Declined => "declined",
+        Reply::CaptureResult { .. } => "capture_result",
+        Reply::QueuePriorities { .. } => "queue_priorities",
+        Reply::QueuePrioritySet { .. } => "queue_priority_set",
+        Reply::BatchRow { .. } => "batch_row",
         Reply::Settings { .. } => "settings",
         Reply::AwaitingLink { .. } => "awaiting_link",
         Reply::Bridge { .. } => "bridge",

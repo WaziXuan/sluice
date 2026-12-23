@@ -11,7 +11,12 @@ function stub(path) {
     get(_, key) {
       if (key === 'then') return undefined;
       if (key === 'addListener') return (fn) => { listeners[path] = fn; };
-      if (key === 'postMessage') return (message) => sent.push(message);
+      if (key === 'postMessage') return (message) => {
+        sent.push(message);
+        if (message.cmd === 'hello') {
+          queueMicrotask(() => listeners['port.onMessage']?.({ seq: message.seq, reply: 'hello' }));
+        }
+      };
       return stub(path ? `${path}.${String(key)}` : String(key));
     },
     apply() {

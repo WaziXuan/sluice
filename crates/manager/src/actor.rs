@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use sluice_core::protocol::{Capture, Command, Event, Reply};
+use sluice_core::protocol::{Command, Event, Reply};
 use sluice_core::{
     Error, ErrorKind, ProbeInfo, RateLimiter, RequestSpec, Result, Settings, TaskId, TaskRecord,
     TaskState, TaskView, Wish,
@@ -18,12 +18,26 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::EngineFactory;
+use crate::identity::{
+    self, CandidateAction, CaptureOutcome, CaptureRequest, Digest, DuplicateDecision,
+    DuplicateOutcome, RevalidateResult, SourceIdentity,
+};
+use crate::priority::{QueuePriority, QueueSchedule};
 use crate::progress::{EventGate, SpeedWindow, eta_secs};
 use crate::runner::{Engines, RunHandles, RunResult};
 use crate::state::{self, Transition};
 
+#[path = "persist.rs"]
+pub(crate) mod persist;
+
 /// Duplicate `Capture` messages for the same link inside this window merge.
 pub(crate) const CAPTURE_DEDUPE_WINDOW: Duration = Duration::from_secs(2);
+/// How long idempotent correlation entries remain in memory.
+pub(crate) const CORRELATION_TTL: Duration = Duration::from_secs(600);
+/// Maximum number of in-memory correlation entries (no URLs stored).
+pub(crate) const MAX_CORRELATIONS: usize = 512;
+/// Maximum number of async disk-check retries when candidate revisions race.
+pub(crate) const MAX_DISK_CHECK_ROUNDS: u8 = 4;
 /// How long `AwaitLink` waits for the browser.
 pub(crate) const AWAIT_LINK: Duration = Duration::from_secs(600);
 /// How often the actor samples engine progress.
@@ -31,11 +45,82 @@ const TICK: Duration = Duration::from_millis(100);
 /// Shutdown budget, kept just under the public 5 s limit.
 pub(crate) const SHUTDOWN_BUDGET: Duration = Duration::from_millis(4800);
 
+pub(crate) struct CorrelationEntry {
+    pub(crate) request_digest: Digest,
+    pub(crate) disposition: DuplicateOutcome,
+    pub(crate) task_id: Option<TaskId>,
+    pub(crate) reason: Option<sluice_core::protocol::CaptureReason>,
+    pub(crate) at: Instant,
+}
+
+pub(crate) struct InFlightCorrelation {
+    pub(crate) request_digest: Digest,
+    pub(crate) waiters: Vec<PendingDupReply>,
+}
+
+pub(crate) struct PendingDupCheck {
+    pub(crate) request: CaptureRequest,
+    /// `(task_id, rev, target_exists, target_size, part_exists)`.
+    pub(crate) checked: Vec<(TaskId, u64, bool, Option<u64>, bool)>,
+    pub(crate) round: u8,
+    pub(crate) reply: PendingDupReply,
+}
+
+pub(crate) enum PendingDupReply {
+    Checked(oneshot::Sender<CaptureOutcome>),
+    DryRun(oneshot::Sender<Result<DuplicateDecision>>),
+    Command(oneshot::Sender<Result<Reply>>),
+}
+
 pub(crate) enum Msg {
     Command {
         command: Box<Command>,
         reply: oneshot::Sender<Result<Reply>>,
     },
+    CaptureChecked {
+        request: Box<CaptureRequest>,
+        reply: oneshot::Sender<CaptureOutcome>,
+    },
+    CheckDuplicate {
+        request: Box<CaptureRequest>,
+        reply: oneshot::Sender<Result<DuplicateDecision>>,
+    },
+    RevalidateCandidate {
+        id: TaskId,
+        expected_rev: u64,
+        action: CandidateAction,
+        reply: oneshot::Sender<RevalidateResult>,
+    },
+    TaskIdentity {
+        id: TaskId,
+        reply: oneshot::Sender<Result<(SourceIdentity, u64)>>,
+    },
+    DupDiskCheckDone {
+        pending: Box<PendingDupCheck>,
+        id: TaskId,
+        expected_rev: u64,
+        target_exists: bool,
+        target_size: Option<u64>,
+        part_exists: bool,
+        check_error: Option<Error>,
+    },
+    DupDiskCheckFailed {
+        pending: Box<PendingDupCheck>,
+        error: Error,
+    },
+    RevalidateDiskDone {
+        id: TaskId,
+        expected_rev: u64,
+        action: CandidateAction,
+        target_exists: bool,
+        reply: oneshot::Sender<RevalidateResult>,
+    },
+    QueuePriority {
+        ids: Vec<TaskId>,
+        prioritized: bool,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    QueuePriorities(oneshot::Sender<Vec<(TaskId, QueuePriority)>>),
     ProbeDone {
         id: TaskId,
         epoch: u64,
@@ -50,10 +135,7 @@ pub(crate) enum Msg {
         id: TaskId,
         request: RequestSpec,
         old_probe: Box<Option<ProbeInfo>>,
-        result: Result<ProbeInfo>,
-        /// The browser download this link came from; it becomes a task of its own
-        /// when the link turns out to be a different file.
-        fallback: Option<Box<Capture>>,
+        result: Result<crate::runner::RelinkProbe>,
         reply: oneshot::Sender<Result<Reply>>,
     },
     FreeProbeDone {
@@ -82,6 +164,7 @@ pub(crate) struct Task {
     pub(crate) record: TaskRecord,
     /// `true` when `kind` was not given: HTTP first, HLS if the probe says so.
     pub(crate) auto_kind: bool,
+    pub(crate) queue_priority: QueuePriority,
     /// The user's name request, before probe extension and uniqueness.
     pub(crate) requested_name: Option<String>,
     /// `requested_name` is a page title, not a file name.
@@ -102,6 +185,12 @@ pub(crate) struct Task {
     pub(crate) relink_pending: bool,
     /// Last probe error, kept for an `AwaitingConfirm` task whose probe failed.
     pub(crate) last_probe_error: Option<Error>,
+    /// Monotonic revision bumped on state, probe, or identity changes.
+    pub(crate) rev: u64,
+    /// Optional HLS audio/subtitle track identifier.
+    pub(crate) track: Option<String>,
+    /// Optional HLS playlist identity digest.
+    pub(crate) playlist_digest: Option<Digest>,
     pub(crate) gate: EventGate,
     pub(crate) speed: SpeedWindow,
 }
@@ -113,6 +202,7 @@ impl Task {
             id,
             record,
             auto_kind,
+            queue_priority: QueuePriority::default(),
             requested_name: None,
             name_is_title: false,
             auto_dir: false,
@@ -125,8 +215,57 @@ impl Task {
             removing: None,
             relink_pending: false,
             last_probe_error: None,
+            rev: 1,
+            track: None,
+            playlist_digest: None,
             gate: EventGate::new(),
             speed: SpeedWindow::new(),
+        }
+    }
+
+    pub(crate) fn bump_rev(&mut self) {
+        self.rev = self.rev.saturating_add(1);
+    }
+
+    pub(crate) fn identity(&self) -> SourceIdentity {
+        let name = if !self.record.view.file_name.is_empty() {
+            Some(self.record.view.file_name.as_str())
+        } else {
+            self.requested_name.as_deref()
+        };
+        SourceIdentity::from_parts(
+            &self.record.request,
+            self.record.view.kind,
+            name,
+            self.record.view.total,
+            self.record.probe.as_ref(),
+            self.record.variant.as_deref(),
+            self.track.as_deref(),
+            self.playlist_digest,
+        )
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        now: Instant,
+        target_exists: Option<bool>,
+        target_size: Option<u64>,
+        part_exists: Option<bool>,
+    ) -> identity::CandidateSnapshot {
+        let view = self.view(now);
+        identity::CandidateSnapshot {
+            id: self.id,
+            rev: self.rev,
+            state: self.record.view.state.clone(),
+            identity: self.identity(),
+            done: view.done,
+            total: view.total,
+            bytes_per_sec: view.bytes_per_sec,
+            finished_unix: view.finished_unix,
+            file_name: view.file_name,
+            target_exists,
+            target_size,
+            part_exists,
         }
     }
 
@@ -178,10 +317,18 @@ pub(crate) struct Actor {
     /// Task ids in creation order (created_unix, then id).
     pub(crate) order: Vec<TaskId>,
     pub(crate) next_epoch: u64,
+    pub(crate) queue_schedule: QueueSchedule,
     /// Recently captured links: url -> (task id it produced, when it was captured).
     pub(crate) recent_captures: HashMap<String, (TaskId, Instant)>,
-    /// The task that takes the next browser link, and until when.
-    pub(crate) awaiting_link: Option<(TaskId, Instant)>,
+    /// In-memory correlation idempotency cache (stores no URLs or headers).
+    pub(crate) correlation_cache: HashMap<String, CorrelationEntry>,
+    capture_write: Option<persist::CaptureWrite>,
+    pub(crate) batch_write: Option<(crate::batch::Key, crate::batch::Priority)>,
+    relink_sessions: Vec<sluice_store::RelinkRecord>,
+    relink_attempts: HashMap<TaskId, (u64, u64)>,
+    /// Waiters for correlation ids currently running an async disk check.
+    pub(crate) in_flight_correlations: HashMap<String, InFlightCorrelation>,
+    pub(crate) relinks: crate::recovery::RelinkHooks,
     /// `Remove` replies waiting for the cleanup thread.
     pub(crate) pending_removals: HashMap<TaskId, oneshot::Sender<Result<Reply>>>,
     /// `Probe` command replies waiting for the probe task.
@@ -202,6 +349,8 @@ impl Actor {
     ) -> Result<Self> {
         let engines = Engines::from_list((factory)(&settings)?);
         let limiter = Arc::new(RateLimiter::new(settings.speed_limit));
+        let mut relinks = crate::recovery::RelinkHooks::default();
+        relinks.persist = Box::new(persist::StoreSessionPersist::new(store.clone()));
         Ok(Self {
             store,
             factory,
@@ -213,8 +362,15 @@ impl Actor {
             tasks: HashMap::new(),
             order: Vec::new(),
             next_epoch: 1,
+            queue_schedule: QueueSchedule::default(),
             recent_captures: HashMap::new(),
-            awaiting_link: None,
+            correlation_cache: HashMap::new(),
+            capture_write: None,
+            batch_write: None,
+            relink_sessions: Vec::new(),
+            relink_attempts: HashMap::new(),
+            in_flight_correlations: HashMap::new(),
+            relinks,
             pending_removals: HashMap::new(),
             pending_probes: HashMap::new(),
             shutting_down: false,
@@ -226,6 +382,7 @@ impl Actor {
 
     /// Loads stored tasks, recovers their states and queues the runnable ones.
     pub(crate) fn load_stored(&mut self) -> Result<()> {
+        self.relinks.on_restart()?;
         let records = self.store.load_tasks()?;
         let settings_connections = self.settings.connections.clamp(1, 32);
         for mut record in records {
@@ -246,6 +403,9 @@ impl Actor {
             let wish = std::mem::take(&mut record.wish);
             let auto_kind = wish.auto_kind && record.probe.is_none();
             let mut task = Task::new(id, record, auto_kind);
+            if *task.state() == TaskState::Queued && self.store.queue_priority(id) {
+                task.queue_priority = QueuePriority::Priority;
+            }
             task.requested_name = wish.name;
             task.name_is_title = wish.name_is_title;
             task.auto_dir = wish.auto_dir;
@@ -263,6 +423,21 @@ impl Actor {
                 self.spawn_background_probe(id);
             }
         }
+        if self
+            .store
+            .prune_correlations(persist::wall_ms(), |id| self.tasks.contains_key(&id))
+            .is_err()
+        {
+            eprintln!("sluice-manager: 无法清理关联索引");
+        }
+        if self
+            .store
+            .initialize_batch_rows(!self.tasks.is_empty())
+            .is_err()
+        {
+            eprintln!("sluice-manager: 无法初始化批次索引");
+        }
+        self.restore_relink_sessions();
         self.dispatch();
         Ok(())
     }
@@ -278,7 +453,10 @@ impl Actor {
         let _ = self.events.send(event);
     }
 
-    pub(crate) fn insert_task(&mut self, task: Task) {
+    pub(crate) fn insert_task(&mut self, mut task: Task) {
+        if let Some((_, crate::batch::Priority::Next)) = self.batch_write {
+            task.queue_priority = QueuePriority::Priority;
+        }
         let key = (task.record.view.created_unix, task.id.0);
         let pos = self
             .order
@@ -302,15 +480,28 @@ impl Actor {
     /// Persists the task view; `checkpoint` is left None so engines' stored
     /// checkpoints are never overwritten by the actor.
     pub(crate) fn persist_task_checked(&self, task: &Task) -> sluice_core::Result<()> {
+        self.persist_task_with_checkpoint(task, None)
+    }
+
+    pub(crate) fn persist_task_with_checkpoint(
+        &self,
+        task: &Task,
+        checkpoint: Option<Value>,
+    ) -> sluice_core::Result<()> {
         let mut record = task.record.clone();
-        record.checkpoint = None;
+        record.checkpoint = checkpoint;
         record.wish = Wish {
             auto_kind: task.auto_kind,
             auto_dir: task.auto_dir,
             name: task.requested_name.clone(),
             name_is_title: task.name_is_title,
         };
-        self.store.save_task(&record)
+        self.reserve_capture(task.id, task.state())?;
+        self.reserve_batch(task.id)?;
+        let priority = task.queue_priority == QueuePriority::Priority
+            || (!self.tasks.contains_key(&task.id)
+                && matches!(self.batch_write, Some((_, crate::batch::Priority::Next))));
+        self.store.save_task_with_priority(&record, Some(priority))
     }
 
     pub(crate) fn persist_task(&self, task: &Task) {
@@ -358,13 +549,22 @@ impl Actor {
         };
         let next = state::apply(task.state(), &transition)?;
         let finished = matches!(next, TaskState::Done);
+        let clear_priority = matches!(
+            next,
+            TaskState::Done | TaskState::Paused | TaskState::Failed { .. }
+        );
         task.record.view.state = next;
+        task.bump_rev();
+        self.relinks.on_revision_changed(id, task.rev);
         if finished {
             task.record.view.finished_unix = Some(now_unix());
             task.record.view.pieces = Vec::new();
             task.record.view.pieces_done = None;
             task.record.view.bytes_per_sec = 0;
             task.record.view.eta_secs = None;
+        }
+        if clear_priority {
+            self.clear_queue_preference(id);
         }
         self.push_view(id);
         Ok(())
@@ -395,28 +595,18 @@ impl Actor {
             .count()
     }
 
-    /// Oldest queued task that can start.
-    pub(crate) fn next_queued(&self) -> Option<TaskId> {
-        self.order.iter().copied().find(|id| {
-            self.tasks.get(id).is_some_and(|t| {
-                *t.state() == TaskState::Queued
-                    && t.probe_slot.is_none()
-                    && t.run_slot.is_none()
-                    && t.removing.is_none()
-            })
-        })
+    fn next_queued(&mut self) -> Option<TaskId> {
+        let busy = self.busy_slots();
+        self.queue_schedule.admit(
+            busy,
+            usize::from(self.settings.max_active.max(1)),
+            self.shutting_down,
+            self.tasks.values().filter_map(Task::queue_intent),
+        )
     }
 
-    /// Starts queued tasks (oldest first) while below `max_active`.
     pub(crate) fn dispatch(&mut self) {
-        if self.shutting_down {
-            return;
-        }
-        let max = usize::from(self.settings.max_active.max(1));
-        while self.busy_slots() < max {
-            let Some(id) = self.next_queued() else {
-                break;
-            };
+        while let Some(id) = self.next_queued() {
             if let Err(error) = self.start_for(id) {
                 let _ = self.fail_task(id, error);
             }
@@ -438,7 +628,11 @@ impl Actor {
 
 /// Runs the actor loop on the current task until shutdown completes or every
 /// sender is gone.
-pub(crate) async fn run_actor(mut actor: Actor, mut rx: mpsc::UnboundedReceiver<Msg>) {
+pub(crate) async fn run_actor(
+    mut actor: Actor,
+    mut rx: mpsc::UnboundedReceiver<Msg>,
+    mut operations: mpsc::UnboundedReceiver<persist::LocalOperation>,
+) {
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tick.tick().await;
@@ -448,9 +642,11 @@ pub(crate) async fn run_actor(mut actor: Actor, mut rx: mpsc::UnboundedReceiver<
             biased;
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
-                actor.handle_msg(msg);
+                actor.handle_persistent_msg(msg);
             }
+            Some(operation) = operations.recv() => operation(&mut actor),
             _ = tick.tick() => {
+                actor.relinks.expire();
                 actor.tick();
             }
             _ = sleep_until_opt(deadline) => {
@@ -462,6 +658,10 @@ pub(crate) async fn run_actor(mut actor: Actor, mut rx: mpsc::UnboundedReceiver<
         }
     }
     // Leaving the loop cancels whatever is still running so nothing is orphaned.
+    actor.drain_in_flight_correlations(Error::new(
+        ErrorKind::Internal,
+        "无法核对已有文件状态：后台已停止，请稍后重试",
+    ));
     actor.cancel_runs();
 }
 

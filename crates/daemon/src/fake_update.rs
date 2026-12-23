@@ -25,6 +25,7 @@ impl Handler for Service {
                 capture: CaptureMode::Ask,
                 capture_min_bytes: 0,
                 capture_skip_ext: Vec::new(),
+                features: Vec::new(),
             },
             Command::Quit => {
                 stop_after(self.stop.clone(), Duration::from_millis(100));

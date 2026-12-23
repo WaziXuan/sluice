@@ -6,6 +6,7 @@ use url::Url;
 use crate::{
     fetch::{self, build_headers, origin_of},
     playlist::{self, MAX_PLAYLIST_BYTES, MediaPlaylist, Playlist},
+    tracks::{external_audio, master_version, select, variant_id},
 };
 
 /// Fetches the playlist, validates it (including the best variant and its
@@ -38,21 +39,22 @@ pub async fn probe(client: &reqwest::Client, request: &RequestSpec) -> Result<Pr
 
     if let Playlist::Master(master) = &playlist {
         info.variants = master.variants_for_ui();
+        let version = master_version(&final_url, &fetched.body);
+        for (index, variant) in info.variants.iter_mut().enumerate() {
+            variant.id = variant_id(index, &version);
+        }
         // Validate that the best variant is a real media playlist, so DRM and
         // live streams are reported at probe time.
-        let best = master.variants.first().ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "无法解析播放列表：没有可下载的清晰度",
-            )
-        })?;
+        let automatic = select(master, None, None)?;
+        let best = automatic.variant;
+        let audio_uri = external_audio(automatic.track, best)?;
         // Re-filter headers for each child playlist URL against the original host.
         let video_headers = build_headers(&spec_headers, &best.uri, Some(&initial), None);
         fetch_media_playlist(client, &best.uri, &video_headers, None).await?;
-        if let Some(audio_uri) = master.audio_playlist_uri(best) {
+        if let Some(audio_uri) = audio_uri {
             // A separate audio rendition must be fetchable too.
-            let audio_headers = build_headers(&spec_headers, &audio_uri, Some(&initial), None);
-            fetch_media_playlist(client, &audio_uri, &audio_headers, None).await?;
+            let audio_headers = build_headers(&spec_headers, audio_uri, Some(&initial), None);
+            fetch_media_playlist(client, audio_uri, &audio_headers, None).await?;
         }
     }
 

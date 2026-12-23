@@ -2,6 +2,8 @@
 
 Sluice Download Helper connects Chrome to Sluice for Windows. It observes download and page requests to identify downloadable resources, display media controls and hand eligible downloads to the desktop application. Nothing is observed, read or passed on until you agree on the page that opens after installation. After that, automatic capture works without a separate click on the extension.
 
+For common file links, the extension checks the clicked address in the originating page before Chrome starts a download. During attachment handoffs it may briefly hide download notifications across all windows in this Chrome profile. After a successful handoff it removes only the corresponding canceled Chrome download entry.
+
 ## Information handled
 
 The extension processes page and resource URLs, page titles, referring pages, file names, request methods, user agent, media types, file sizes, playlist contents and interactions used to control capture. URLs can contain private access tokens. It may read cookies matching a download address, including authentication cookies, so Sluice can download resources requiring sign-in.
@@ -11,6 +13,8 @@ The extension processes page and resource URLs, page titles, referring pages, fi
 Download details, including applicable cookies, are passed to the local Sluice companion through Chrome Native Messaging. The companion contacts download servers to retrieve files. The extension may request media playlists with browser credentials to identify stream qualities and protection. These requests can contact external hosting providers and follow redirects. The extension has no advertising or analytics service and does not sell data.
 
 ## Storage and controls
+
+Host names of sites with a rule are stored locally and never sent anywhere. Clearing site preferences removes site rules and the temporary pause. Chrome download history, the extension's temporary access records and desktop task records remain separate.
 
 Temporary request and media information is held in memory or Chrome session storage. Site button preferences are stored locally. The Windows app keeps separate local task records, including file details and URL paths. Saved request data is protected using Windows DPAPI for the current user. Removing the extension does not remove desktop tasks or downloaded files.
 

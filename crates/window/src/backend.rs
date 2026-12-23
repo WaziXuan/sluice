@@ -2,13 +2,13 @@
 //! thread with one tokio runtime; the UI only reads the mirror and posts requests.
 //! The UI thread never blocks on the pipe.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui;
-use sluice_core::protocol::{Command, Event, Reply};
+use sluice_core::protocol::{Command, Event, QueuePriorityEntry, Reply};
 use sluice_core::{Error, ErrorKind, Settings, TaskId, TaskView};
 use sluice_ipc::Client;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -40,6 +40,7 @@ pub enum Incoming {
     Settings {
         settings: Settings,
     },
+    QueuePriorities(Option<Vec<QueuePriorityEntry>>),
     /// A reply to a request the UI sent.
     Reply {
         seq: u64,
@@ -116,12 +117,12 @@ impl Backend {
     }
 
     pub fn request(&self, req: Request) {
-        let _ = self.tx.send(WorkerMsg::Request(req));
+        let _ = self.tx.send(WorkerMsg::Request(Box::new(req)));
     }
 }
 
 pub enum WorkerMsg {
-    Request(Request),
+    Request(Box<Request>),
     StartDaemon,
 }
 
@@ -239,8 +240,12 @@ async fn run_session(
         Ok(rx) => rx,
         Err(e) => return format!("无法订阅事件：{}", e.message),
     };
+    let mut states = HashMap::new();
     match client.request(Command::List).await {
-        Ok(Reply::Tasks { tasks }) => wake.send(Incoming::Tasks { tasks }),
+        Ok(Reply::Tasks { tasks }) => {
+            states.extend(tasks.iter().map(|task| (task.id, task.state.clone())));
+            wake.send(Incoming::Tasks { tasks });
+        }
         Ok(_) => {}
         Err(e) => return format!("无法获取任务列表：{}", e.message),
     }
@@ -253,23 +258,31 @@ async fn run_session(
     // Commands other than Probe run one at a time in arrival order on this
     // task, so a Confirm always follows the SetSettings sent before it.
     let (order_tx, mut order_rx) = tokio_mpsc::unbounded_channel::<Request>();
+    let (refresh, refresh_rx) = tokio::sync::watch::channel(0u64);
     {
         let c = Arc::clone(&client);
         let w = wake.clone();
+        let refresh = refresh.clone();
         tokio::spawn(async move {
             while let Some(req) = order_rx.recv().await {
                 let reply = c.request(req.command).await;
+                if matches!(reply, Ok(Reply::QueuePrioritySet { .. })) {
+                    refresh.send_modify(|generation| *generation += 1);
+                }
                 w.send(reply_to_incoming(req.seq, reply));
             }
         });
     }
 
     let mut pending = std::mem::take(queued);
+    let priorities = refresh_priorities(&client, wake, refresh_rx);
+    tokio::pin!(priorities);
     loop {
         let msg = if let Some(m) = pending.pop_front() {
             m
         } else {
             tokio::select! {
+                never = &mut priorities => match never {},
                 m = bridge_rx.recv() => match m {
                     Some(m) => m,
                     None => return String::new(),
@@ -279,7 +292,11 @@ async fn run_session(
                         Some(Event::Lagged) => {
                             // Events were dropped: re-fetch tasks and settings right away.
                             match client.request(Command::List).await {
-                                Ok(Reply::Tasks { tasks }) => wake.send(Incoming::Tasks { tasks }),
+                                Ok(Reply::Tasks { tasks }) => {
+                                    states = tasks.iter().map(|task| (task.id, task.state.clone())).collect();
+                                    wake.send(Incoming::Tasks { tasks });
+                                    refresh.send_modify(|generation| *generation += 1);
+                                }
                                 Ok(_) => {}
                                 Err(e) => return format!("无法获取任务列表：{}", e.message),
                             }
@@ -293,6 +310,14 @@ async fn run_session(
                             continue;
                         }
                         Some(ev) => {
+                            let changed = match &ev {
+                                Event::Task { task } => states.insert(task.id, task.state.clone()).as_ref() != Some(&task.state),
+                                Event::Removed { id } => states.remove(id).is_some(),
+                                _ => false,
+                            };
+                            if changed {
+                                refresh.send_modify(|generation| *generation += 1);
+                            }
                             forward_event(ev, wake);
                             continue;
                         }
@@ -315,11 +340,38 @@ async fn run_session(
                         w.send(reply_to_incoming(req.seq, reply));
                     });
                 } else {
-                    let _ = order_tx.send(req);
+                    let _ = order_tx.send(*req);
                 }
             }
         }
     }
+}
+
+async fn refresh_priorities(
+    client: &Client,
+    wake: &Wake,
+    mut refresh: tokio::sync::watch::Receiver<u64>,
+) -> std::convert::Infallible {
+    // An older server closes the connection on an unrecognized command.
+    if client.supports("qprio") {
+        loop {
+            let generation = *refresh.borrow_and_update();
+            let Ok(Reply::QueuePriorities { entries }) =
+                client.request(Command::GetQueuePriorities).await
+            else {
+                wake.send(Incoming::QueuePriorities(None));
+                break;
+            };
+            if *refresh.borrow() == generation {
+                wake.send(Incoming::QueuePriorities(Some(entries)));
+            }
+            if refresh.changed().await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+    std::future::pending().await
 }
 
 fn forward_event(ev: Event, wake: &Wake) {

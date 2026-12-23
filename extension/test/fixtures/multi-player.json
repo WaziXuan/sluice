@@ -1,0 +1,135 @@
+{
+  "docGen": "gen-1",
+  "pageTitle": "Main Documentary - Ep 1",
+  "players": [
+    {
+      "playerId": "p-main",
+      "frameId": 0,
+      "title": "Main Documentary",
+      "playing": true,
+      "area": 307200,
+      "srcHint": "https://cdn-a.example/videos/doc-ep1/master.m3u8?exp=1700000000&sig=aaa111",
+      "sources": [],
+      "isBlob": false,
+      "isCrossOrigin": false,
+      "playTs": 1000
+    },
+    {
+      "playerId": "p-preview",
+      "frameId": 0,
+      "title": "Hover Preview",
+      "playing": true,
+      "area": 48000,
+      "srcHint": "https://cdn-a.example/previews/thumb.mp4",
+      "sources": [],
+      "isBlob": false,
+      "isCrossOrigin": false,
+      "playTs": 1050
+    },
+    {
+      "playerId": "p-ad",
+      "frameId": 0,
+      "title": "Sponsor Spot",
+      "playing": true,
+      "area": 90000,
+      "srcHint": "https://ads.example/spot/promo.mp4",
+      "sources": [],
+      "isBlob": false,
+      "isCrossOrigin": false,
+      "playTs": 1100
+    },
+    {
+      "playerId": "p-blob",
+      "frameId": 0,
+      "title": "Dynamic Stream",
+      "playing": true,
+      "area": 200000,
+      "srcHint": "",
+      "sources": [],
+      "isBlob": true,
+      "isCrossOrigin": false,
+      "playTs": 2000
+    },
+    {
+      "playerId": "p-iframe",
+      "frameId": 5,
+      "title": "",
+      "playing": true,
+      "area": 150000,
+      "srcHint": "",
+      "sources": [],
+      "isBlob": false,
+      "isCrossOrigin": true,
+      "playTs": 3000
+    }
+  ],
+  "entries": [
+    {
+      "id": "e-master",
+      "url": "https://cdn-a.example/videos/doc-ep1/master.m3u8?exp=1700000000&sig=aaa111",
+      "kind": "hls",
+      "name": "index.m3u8",
+      "size": null,
+      "contentType": "application/vnd.apple.mpegurl",
+      "ts": 1000,
+      "protected": false,
+      "childUrls": [
+        "https://cdn-a.example/videos/doc-ep1/1080p/index.m3u8",
+        "https://cdn-a.example/videos/doc-ep1/720p/index.m3u8",
+        "https://cdn-a.example/videos/doc-ep1/480p/index.m3u8",
+        "https://cdn-a.example/videos/doc-ep1/360p/index.m3u8",
+        "https://cdn-a.example/videos/doc-ep1/audio-zh/index.m3u8"
+      ]
+    },
+    {
+      "id": "e-child-720",
+      "url": "https://cdn-a.example/videos/doc-ep1/720p/index.m3u8",
+      "kind": "hls",
+      "name": "index.m3u8",
+      "size": null,
+      "contentType": "application/vnd.apple.mpegurl",
+      "ts": 1010,
+      "protected": false
+    },
+    {
+      "id": "e-audio-zh",
+      "url": "https://cdn-a.example/videos/doc-ep1/audio-zh/index.m3u8",
+      "kind": "hls",
+      "name": "index.m3u8",
+      "size": null,
+      "contentType": "application/vnd.apple.mpegurl",
+      "ts": 1015,
+      "protected": false
+    },
+    {
+      "id": "e-preview",
+      "url": "https://cdn-a.example/previews/thumb.mp4",
+      "kind": "video",
+      "name": "thumb.mp4",
+      "size": 1200000,
+      "contentType": "video/mp4",
+      "ts": 1060,
+      "protected": false
+    },
+    {
+      "id": "e-ad",
+      "url": "https://ads.example/spot/promo.mp4",
+      "kind": "video",
+      "name": "promo.mp4",
+      "size": 900000,
+      "contentType": "video/mp4",
+      "ts": 1110,
+      "protected": false
+    },
+    {
+      "id": "e-dynamic",
+      "url": "https://cdn-b.example/stream/unknown.m3u8",
+      "kind": "hls",
+      "name": "unknown.m3u8",
+      "size": null,
+      "contentType": "application/vnd.apple.mpegurl",
+      "ts": 2010,
+      "protected": false
+    }
+  ]
+}

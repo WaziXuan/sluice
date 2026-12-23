@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::fetch::cancelled_error;
+use crate::{audio_format::concatenation_extension, fetch::cancelled_error};
 
 /// Windows: do not show a console window for child processes.
 #[cfg(windows)]
@@ -155,6 +155,64 @@ pub async fn join(
     })
 }
 
+pub(crate) async fn join_audio_only(
+    part_dir: &Path,
+    audio: StreamFiles,
+    ffmpeg: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<Produced> {
+    let files: Vec<_> = audio
+        .pieces
+        .iter()
+        .map(|piece| piece.file.clone())
+        .collect();
+    if !audio.is_fmp4
+        && let Some(ext) = concatenation_extension(&files, cancel).await?
+    {
+        let file = part_dir.join("joined-audio.part");
+        concat_files(&files, &file, cancel).await?;
+        return Ok(Produced { file, ext });
+    }
+
+    let ffmpeg = ffmpeg.ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "无法保存仅音频：此音轨格式需要 ffmpeg 抽取或封装",
+        )
+    })?;
+    let input = write_local_playlist(part_dir, "extract_audio.m3u8", &audio, None).await?;
+    let file = part_dir.join("extract-audio.out");
+    match tokio::fs::remove_file(&file).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(Error::new(ErrorKind::Io, "无法清理上次的仅音频临时文件")),
+    }
+    let args = vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-protocol_whitelist".into(),
+        "file,pipe".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-vn".into(),
+        "-c:a".into(),
+        "copy".into(),
+        "-f".into(),
+        "matroska".into(),
+        file.to_string_lossy().into_owned(),
+    ];
+    run_ffmpeg(ffmpeg, &args, part_dir, cancel).await?;
+    if !output_ready(&file).await {
+        return Err(Error::new(
+            ErrorKind::Io,
+            "无法保存仅音频：ffmpeg 没有生成音频文件",
+        ));
+    }
+    Ok(Produced { file, ext: "mka" })
+}
+
 async fn concat_files(files: &[PathBuf], out: &Path, cancel: &CancellationToken) -> Result<()> {
     let tmp = out.with_extension("tmp");
     let result = concat_inner(files, &tmp, cancel).await;
@@ -238,7 +296,7 @@ async fn join_with_ffmpeg(
     remux_mp4: bool,
     cancel: &CancellationToken,
 ) -> Result<Produced> {
-    let video_list = write_local_playlist(part_dir, "local_video.m3u8", video).await?;
+    let video_list = write_local_playlist(part_dir, "local_video.m3u8", video, None).await?;
     let mut args: Vec<String> = vec![
         "-nostdin".into(),
         "-hide_banner".into(),
@@ -251,7 +309,18 @@ async fn join_with_ffmpeg(
     args.push("-i".into());
     args.push(video_list.to_string_lossy().into_owned());
     if let Some(audio) = audio {
-        let audio_list = write_local_playlist(part_dir, "local_audio.m3u8", audio).await?;
+        let extension = if audio.is_fmp4 {
+            None
+        } else {
+            let files: Vec<_> = audio
+                .pieces
+                .iter()
+                .map(|piece| piece.file.clone())
+                .collect();
+            concatenation_extension(&files, cancel).await?
+        };
+        let audio_list =
+            write_local_playlist(part_dir, "local_audio.m3u8", audio, extension).await?;
         args.push("-protocol_whitelist".into());
         args.push("file,pipe".into());
         args.push("-i".into());
@@ -297,8 +366,9 @@ async fn write_local_playlist(
     part_dir: &Path,
     name: &str,
     stream: &StreamFiles,
+    extension: Option<&str>,
 ) -> Result<PathBuf> {
-    let ext = if stream.is_fmp4 { "m4s" } else { "ts" };
+    let ext = extension.unwrap_or(if stream.is_fmp4 { "m4s" } else { "ts" });
     let mut text = String::new();
     let max_dur = stream
         .pieces

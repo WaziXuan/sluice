@@ -11,7 +11,12 @@ use crate::{
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const CAPTURE_FEATURES: &[&str] = &["corr", "track", "qprio", "site", "relink", "rules"];
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope<T> {
@@ -35,6 +40,31 @@ pub struct Capture {
     /// The user picked it in the extension, so size and type filters do not apply.
     #[serde(default)]
     pub explicit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relink: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub save_anyway: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueTier {
+    Normal,
+    Priority,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuePriorityEntry {
+    pub id: TaskId,
+    pub tier: QueueTier,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -162,6 +192,16 @@ pub enum Command {
         variant: Option<String>,
     },
     List,
+    /// Owner IPC only. The batch identifier is 32 hexadecimal digits.
+    LookupBatchRow {
+        batch: String,
+        row: u32,
+    },
+    GetQueuePriorities,
+    SetQueuePriority {
+        ids: Vec<TaskId>,
+        prioritized: bool,
+    },
     Get {
         id: TaskId,
     },
@@ -242,6 +282,35 @@ pub enum Command {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureReason {
+    NoConsent,
+    Pause,
+    GlobalOff,
+    GlobalAsk,
+    GlobalDirect,
+    SiteBrowser,
+    SiteAsk,
+    SiteDirect,
+    OriginUnknownRestricted,
+    InvalidSite,
+    SizeFilter,
+    TypeFilter,
+    Explicit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchRowStatus {
+    Created,
+    Reused,
+    Skipped,
+    Failed,
+    Absent,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum Reply {
@@ -251,6 +320,8 @@ pub enum Reply {
         capture: CaptureMode,
         capture_min_bytes: u64,
         capture_skip_ext: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     Ok,
     Probe {
@@ -264,12 +335,41 @@ pub enum Reply {
     },
     /// Capture declined by the settings: the browser should keep the download.
     Declined,
+    CaptureResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation: Option<String>,
+        disposition: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<Box<TaskView>>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reused: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        possible_duplicate: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate: Option<TaskId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<CaptureReason>,
+    },
+    QueuePriorities {
+        entries: Vec<QueuePriorityEntry>,
+    },
+    QueuePrioritySet {
+        changed: usize,
+    },
+    BatchRow {
+        status: BatchRowStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskId>,
+    },
     Settings {
         settings: Settings,
     },
     AwaitingLink {
         /// Page to open and click the download on again, if known.
         page: Option<String>,
+        /// One waiting session, valid only for the task and initiating host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     Bridge {
         status: BridgeStatus,
@@ -324,7 +424,184 @@ pub enum ServerMessage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn awaiting_link_session_is_optional_on_old_and_new_wire() {
+        let legacy = serde_json::json!({"reply":"awaiting_link","page":null});
+        let parsed: super::Reply = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(
+            parsed,
+            super::Reply::AwaitingLink {
+                page: None,
+                session: None
+            }
+        );
+        assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+
+        let current = super::Reply::AwaitingLink {
+            page: None,
+            session: Some("session-fixture".into()),
+        };
+        let json = serde_json::to_value(&current).unwrap();
+        assert_eq!(json["session"], "session-fixture");
+        assert_eq!(
+            serde_json::from_value::<super::Reply>(json).unwrap(),
+            current
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn capture_fields_are_optional_and_old_parsers_ignore_them() {
+        #[derive(Deserialize)]
+        struct OldCapture {
+            request: RequestSpec,
+            explicit: bool,
+        }
+
+        let old = serde_json::json!({
+            "request": RequestSpec::new("http://127.0.0.1/file"),
+            "explicit": true
+        });
+        let round_trip =
+            serde_json::to_value(serde_json::from_value::<Capture>(old.clone()).unwrap()).unwrap();
+        for field in ["correlation", "save_anyway", "variant", "track"] {
+            assert!(round_trip.get(field).is_none());
+        }
+        let mut new = old;
+        new["correlation"] = "intent-1".into();
+        new["save_anyway"] = true.into();
+        new["variant"] = "720".into();
+        new["track"] = "audio-1".into();
+        let previous: OldCapture = serde_json::from_value(new.clone()).unwrap();
+        assert!(previous.explicit);
+        assert_eq!(previous.request.url, "http://127.0.0.1/file");
+        let actual =
+            serde_json::to_value(serde_json::from_value::<Capture>(new.clone()).unwrap()).unwrap();
+        for field in ["correlation", "save_anyway", "variant", "track"] {
+            assert_eq!(actual[field], new[field], "{field}");
+        }
+    }
+
+    #[test]
+    fn priority_commands_use_the_agreed_wire_names() {
+        for input in [
+            serde_json::json!({"seq": 1, "cmd": "get_queue_priorities"}),
+            serde_json::json!({"seq": 2, "cmd": "set_queue_priority", "ids": [4], "prioritized": true}),
+        ] {
+            let parsed = serde_json::from_value::<Envelope<Command>>(input.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn site_and_relink_round_trip_and_remain_optional() {
+        #[derive(Deserialize)]
+        struct OldCapture {
+            explicit: bool,
+        }
+        let old = serde_json::json!({"request": RequestSpec::new("http://127.0.0.1/file"), "explicit": true});
+        let parsed: Capture = serde_json::from_value(old.clone()).unwrap();
+        let old_round_trip = serde_json::to_value(parsed).unwrap();
+        assert!(old_round_trip.get("site").is_none());
+        assert!(old_round_trip.get("relink").is_none());
+        let mut new = old;
+        new["site"] = "127.0.0.1".into();
+        new["relink"] = "session_12345678".into();
+        assert!(
+            serde_json::from_value::<OldCapture>(new.clone())
+                .unwrap()
+                .explicit
+        );
+        let wire =
+            serde_json::to_value(serde_json::from_value::<Capture>(new.clone()).unwrap()).unwrap();
+        assert_eq!(wire["site"], new["site"]);
+        assert_eq!(wire["relink"], new["relink"]);
+        let reply =
+            serde_json::json!({"reply":"awaiting_link","page":null,"session":"session_12345678"});
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<Reply>(reply.clone()).unwrap()).unwrap(),
+            reply
+        );
+    }
+
+    #[test]
+    fn old_window_parses_hello_and_rejects_only_new_commands() {
+        #[derive(Deserialize)]
+        #[serde(tag = "cmd", rename_all = "snake_case")]
+        enum OldCommand {
+            List,
+            Pause { id: TaskId },
+        }
+        #[derive(Deserialize)]
+        struct OldHello {
+            version: u32,
+        }
+        let reply = Reply::Hello {
+            version: PROTOCOL_VERSION,
+            app_version: "0.2.0".into(),
+            capture: CaptureMode::Ask,
+            capture_min_bytes: 0,
+            capture_skip_ext: vec![],
+            features: CAPTURE_FEATURES.iter().map(ToString::to_string).collect(),
+        };
+        let old = serde_json::from_value::<OldHello>(serde_json::to_value(reply).unwrap()).unwrap();
+        assert_eq!(old.version, PROTOCOL_VERSION);
+        let old_parse =
+            |cmd| serde_json::from_value::<OldCommand>(serde_json::to_value(cmd).unwrap());
+        assert!(old_parse(Command::GetQueuePriorities).is_err());
+        assert!(
+            old_parse(Command::SetQueuePriority {
+                ids: vec![TaskId(7)],
+                prioritized: true
+            })
+            .is_err()
+        );
+        assert!(matches!(old_parse(Command::List), Ok(OldCommand::List)));
+        assert!(matches!(
+            old_parse(Command::Pause { id: TaskId(7) }),
+            Ok(OldCommand::Pause { id: TaskId(7) })
+        ));
+    }
+
+    #[test]
+    fn old_window_can_read_relink_reply_and_rejects_unsolicited_new_tags() {
+        #[derive(Deserialize)]
+        #[serde(tag = "reply", rename_all = "snake_case")]
+        enum OldReply {
+            AwaitingLink { page: Option<String> },
+            Ok,
+        }
+        let old_parse =
+            |reply| serde_json::from_value::<OldReply>(serde_json::to_value(reply).unwrap());
+        assert!(matches!(old_parse(Reply::Ok), Ok(OldReply::Ok)));
+        let reply = Reply::AwaitingLink {
+            page: Some("http://127.0.0.1/page".into()),
+            session: Some("session_12345678".into()),
+        };
+        assert!(matches!(
+            old_parse(reply),
+            Ok(OldReply::AwaitingLink { page: Some(_) })
+        ));
+        assert!(
+            old_parse(Reply::QueuePriorities {
+                entries: Vec::new()
+            })
+            .is_err()
+        );
+        assert!(
+            old_parse(Reply::CaptureResult {
+                correlation: Some("intent-123".into()),
+                disposition: "declined".into(),
+                task: None,
+                reused: false,
+                possible_duplicate: false,
+                candidate: None,
+                reason: None,
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn wire_format_is_stable() {

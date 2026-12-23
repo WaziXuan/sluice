@@ -340,6 +340,82 @@ pub fn link_expired(state: &TaskState) -> bool {
     matches!(state, TaskState::Failed { error } if error.kind == ErrorKind::LinkExpired)
 }
 
+/// True when a failed task should offer replacing its link from the row.
+pub fn needs_relink(state: &TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Failed { error }
+            if matches!(error.kind, ErrorKind::LinkExpired | ErrorKind::NotFound | ErrorKind::RemoteChanged)
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecoveryStep {
+    Retry,
+    SignIn,
+    FetchNewLink,
+    SaveAsNew,
+    OpenFolder,
+    OpenProxySettings,
+    ExplainLimits,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RecoveryHint {
+    pub primary: RecoveryStep,
+    pub message: String,
+    pub allows_change_dir: bool,
+}
+
+/// Maps a task error to a safe, redacted next-step hint for the desktop UI.
+/// Never exposes raw backend messages, URLs, query strings or tokens.
+pub fn recovery_hint(lang: Lang, err: &Error) -> RecoveryHint {
+    let base = error_text(lang, err);
+    let lower = err.message.to_ascii_lowercase();
+    let is_proxy = err.message.starts_with("无法连接代理")
+        || err.message.contains("FTP 不能经过代理")
+        || err.message.contains("代理")
+        || lower.contains("proxy");
+    if is_proxy {
+        return RecoveryHint {
+            primary: RecoveryStep::OpenProxySettings,
+            message: base,
+            allows_change_dir: false,
+        };
+    }
+    let primary = match err.kind {
+        ErrorKind::DiskFull => RecoveryStep::OpenFolder,
+        ErrorKind::Io
+            if lower.contains("being used by another process")
+                || lower.contains("sharing violation")
+                || err.message.contains("占用") =>
+        {
+            RecoveryStep::OpenFolder
+        }
+        ErrorKind::RemoteChanged => RecoveryStep::SaveAsNew,
+        ErrorKind::Protected => RecoveryStep::ExplainLimits,
+        ErrorKind::Internal if lower.contains("ffmpeg") => RecoveryStep::ExplainLimits,
+        ErrorKind::LinkExpired => {
+            let status = err
+                .message
+                .strip_prefix("无法下载：HTTP ")
+                .and_then(|s| s.get(..3));
+            if status == Some("410") {
+                RecoveryStep::FetchNewLink
+            } else {
+                RecoveryStep::SignIn
+            }
+        }
+        ErrorKind::NotFound => RecoveryStep::FetchNewLink,
+        _ => RecoveryStep::Retry,
+    };
+    RecoveryHint {
+        primary,
+        message: base,
+        allows_change_dir: false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
     Pause,
@@ -942,6 +1018,43 @@ mod tests {
         assert_eq!(Status::Failed.label(Lang::Zh), "失败");
         assert_eq!(Status::Awaiting.label(Lang::En), "Waiting for you");
         assert_eq!(Filter::Active.label(Lang::Zh), "下载中");
+    }
+
+    #[test]
+    fn recovery_hint_covers_reasons_and_redacts_secrets() {
+        let err_403 = Error::new(ErrorKind::LinkExpired, "无法下载：HTTP 403，服务器拒绝访问");
+        let h403 = recovery_hint(Lang::Zh, &err_403);
+        assert!(!h403.message.contains("过期"));
+        assert!(h403.message.starts_with("无法"));
+        let h403_en = recovery_hint(Lang::En, &err_403);
+        assert!(!h403_en.message.to_ascii_lowercase().contains("expired"));
+
+        let disk = recovery_hint(Lang::Zh, &Error::new(ErrorKind::DiskFull, "full"));
+        assert_eq!(disk.primary, RecoveryStep::OpenFolder);
+        assert!(!disk.message.contains("更换目录"));
+
+        let dirty = Error::new(ErrorKind::Network, "https://a.test/f?token=TOPSECRET");
+        assert!(
+            !recovery_hint(Lang::Zh, &dirty)
+                .message
+                .contains("TOPSECRET")
+        );
+        assert!(
+            !recovery_hint(Lang::En, &dirty)
+                .message
+                .contains("TOPSECRET")
+        );
+
+        let canary = Error::new(
+            ErrorKind::Io,
+            "failed: https://h/x?sig=SECRET&Authorization: Bearer abc at C:\\Users\\AliceSecret\\Downloads\\movie.part",
+        );
+        for lang in [Lang::Zh, Lang::En] {
+            let msg = recovery_hint(lang, &canary).message;
+            assert!(!msg.contains("SECRET"), "leaked SECRET in {msg}");
+            assert!(!msg.contains("abc"), "leaked token in {msg}");
+            assert!(!msg.contains("AliceSecret"), "leaked username in {msg}");
+        }
     }
 
     #[test]

@@ -28,6 +28,7 @@ type Pending = HashMap<u64, oneshot::Sender<Result<Reply>>>;
 pub struct Client {
     inner: Arc<ClientInner>,
     reader: JoinHandle<()>,
+    features: Vec<String>,
 }
 
 impl Client {
@@ -102,9 +103,11 @@ impl Client {
                 "the Sluice service sent an invalid message during hello",
             )
         })?;
-        match msg {
+        let features = match msg {
             ServerMessage::Reply(env) if env.seq == HELLO_SEQ => match env.body {
-                Reply::Hello { version, .. } if version == PROTOCOL_VERSION => {}
+                Reply::Hello {
+                    version, features, ..
+                } if version == PROTOCOL_VERSION => features,
                 Reply::Hello { version, .. } => {
                     return Err(Error::new(
                         ErrorKind::InvalidInput,
@@ -127,7 +130,7 @@ impl Client {
                     "the Sluice service sent an unexpected message during hello",
                 ));
             }
-        }
+        };
 
         let inner = Arc::new(ClientInner {
             writer: tokio::sync::Mutex::new(wr),
@@ -141,7 +144,15 @@ impl Client {
         let reader = tokio::spawn(async move {
             reader_loop(rd, framer, reader_inner).await;
         });
-        Ok(Self { inner, reader })
+        Ok(Self {
+            inner,
+            reader,
+            features,
+        })
+    }
+
+    pub fn supports(&self, feature: &str) -> bool {
+        self.features.iter().any(|name| name == feature)
     }
 
     /// `Reply::Error` becomes `Err`.

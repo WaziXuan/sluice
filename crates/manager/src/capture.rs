@@ -94,6 +94,123 @@ pub(crate) fn decide(facts: &CaptureFacts<'_>, settings: &Settings) -> Decision 
     }
 }
 
+pub(crate) fn decide_request(
+    capture: &sluice_core::protocol::Capture,
+    settings: &Settings,
+) -> (Decision, sluice_core::protocol::CaptureReason) {
+    use crate::site_policy::{SitePolicyInput, SiteRule, normalize_host};
+    use sluice_core::{SiteCaptureRule, protocol::CaptureReason};
+
+    let facts = CaptureFacts {
+        size: capture.size,
+        file_name: capture.file_name.as_deref(),
+        explicit: capture.explicit,
+    };
+    let host = capture.site.as_deref().and_then(normalize_host);
+    if capture.site.is_some() && host.is_none() {
+        return (Decision::Decline, CaptureReason::InvalidSite);
+    }
+    let rules = settings.capture_site_rules.as_ref();
+    let rule = match rules
+        .zip(host.as_ref())
+        .and_then(|(rules, host)| lookup_site_rule(rules, host))
+    {
+        Some(SiteCaptureRule::Browser) => SiteRule::Browser,
+        Some(SiteCaptureRule::Ask) => SiteRule::Ask,
+        Some(SiteCaptureRule::Direct) => SiteRule::Direct,
+        None => SiteRule::Follow,
+    };
+    let input = SitePolicyInput {
+        origin_known: host.is_some(),
+        origin_site: host,
+        consent: true,
+        global_mode: settings.capture,
+        rule,
+        has_site_deny: rules
+            .is_some_and(|rules| rules.values().any(|mode| *mode == SiteCaptureRule::Browser)),
+        pause: None,
+        now_ms: 0,
+        override_supported: true,
+    };
+    evaluate_site(&facts, settings, &input, capture.site.is_some(), true)
+}
+
+fn lookup_site_rule(
+    rules: &std::collections::BTreeMap<String, sluice_core::SiteCaptureRule>,
+    host: &str,
+) -> Option<sluice_core::SiteCaptureRule> {
+    use crate::site_policy::normalize_host;
+    use sluice_core::SiteCaptureRule;
+
+    let rank = |mode: SiteCaptureRule| match mode {
+        SiteCaptureRule::Browser => 3,
+        SiteCaptureRule::Ask => 2,
+        SiteCaptureRule::Direct => 1,
+    };
+    let mut found: Option<SiteCaptureRule> = None;
+    for (key, mode) in rules {
+        if key == host || normalize_host(key).as_deref() == Some(host) {
+            found = match found {
+                Some(prev) if rank(prev) >= rank(*mode) => Some(prev),
+                _ => Some(*mode),
+            };
+        }
+    }
+    found
+}
+
+fn evaluate_site(
+    facts: &CaptureFacts<'_>,
+    settings: &Settings,
+    input: &crate::site_policy::SitePolicyInput,
+    filter_unknown_size: bool,
+    owner_override: bool,
+) -> (Decision, sluice_core::protocol::CaptureReason) {
+    use crate::site_policy::{BypassReason, EffectiveMode, RuleSource};
+    use sluice_core::protocol::CaptureReason;
+
+    if !input.consent {
+        return (Decision::Decline, CaptureReason::NoConsent);
+    }
+    if facts.explicit {
+        return (decide(facts, settings), CaptureReason::Explicit);
+    }
+    let site = crate::site_policy::decide(input);
+    match site.bypass_reason {
+        Some(BypassReason::GlobalOff) => return (Decision::Decline, CaptureReason::GlobalOff),
+        Some(BypassReason::SiteBrowser) => return (Decision::Decline, CaptureReason::SiteBrowser),
+        Some(BypassReason::OriginUnknownRestricted) => {
+            return (Decision::Decline, CaptureReason::OriginUnknownRestricted);
+        }
+        Some(BypassReason::Pause) => return (Decision::Decline, CaptureReason::Pause),
+        _ => {}
+    }
+    if facts
+        .size
+        .is_some_and(|size| size < settings.capture_min_bytes)
+        || (filter_unknown_size && facts.size.is_none() && settings.capture_min_bytes > 0)
+    {
+        return (Decision::Decline, CaptureReason::SizeFilter);
+    }
+    if ext_of(facts.file_name).is_some_and(|ext| ext_is_skipped(&ext, &settings.capture_skip_ext)) {
+        return (Decision::Decline, CaptureReason::TypeFilter);
+    }
+    match (site.effective_mode, site.rule_source) {
+        (EffectiveMode::Ask, RuleSource::Site) => (Decision::Ask, CaptureReason::SiteAsk),
+        (EffectiveMode::Direct, RuleSource::Site) if owner_override => {
+            (Decision::Direct, CaptureReason::SiteDirect)
+        }
+        (EffectiveMode::Direct, RuleSource::Site) if settings.capture == CaptureMode::Ask => {
+            (Decision::Ask, CaptureReason::GlobalAsk)
+        }
+        (EffectiveMode::Ask, _) => (Decision::Ask, CaptureReason::GlobalAsk),
+        (EffectiveMode::Direct, _) => (Decision::Direct, CaptureReason::GlobalDirect),
+        (EffectiveMode::Browser | EffectiveMode::Off, _) => {
+            (Decision::Decline, CaptureReason::GlobalOff)
+        }
+    }
+}
+
 /// Key for merging duplicate captures: same link within the time window.
 /// The query is part of the key because signed links differ by it.
 pub(crate) fn dedupe_key(request: &RequestSpec) -> &str {
@@ -220,4 +337,87 @@ mod tests {
         let c = RequestSpec::new("https://x.test/f?sig=2");
         assert_ne!(dedupe_key(&a), dedupe_key(&c));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn site_capture_never_lowers_protection_or_bypasses_filters() {
+    use crate::site_policy::{SitePolicyInput, SiteRule};
+
+    let mut settings = Settings {
+        capture: CaptureMode::Ask,
+        capture_min_bytes: 1024,
+        ..Settings::default()
+    };
+    let mut input = SitePolicyInput {
+        origin_site: Some("127.0.0.1".into()),
+        consent: true,
+        global_mode: CaptureMode::Direct,
+        rule: SiteRule::Direct,
+        origin_known: true,
+        has_site_deny: false,
+        pause: None,
+        now_ms: 0,
+        override_supported: true,
+    };
+    let decide_for_site =
+        |facts: &CaptureFacts<'_>, settings: &Settings, site: &SitePolicyInput| {
+            let mut site = site.clone();
+            site.global_mode = settings.capture;
+            evaluate_site(facts, settings, &site, true, false).0
+        };
+    let facts = CaptureFacts {
+        size: Some(4096),
+        file_name: Some("file.zip"),
+        explicit: false,
+    };
+    assert!(matches!(
+        decide_for_site(&facts, &settings, &input),
+        Decision::Ask
+    ));
+    settings.capture = CaptureMode::Off;
+    assert!(matches!(
+        decide_for_site(&facts, &settings, &input),
+        Decision::Decline
+    ));
+    settings.capture = CaptureMode::Direct;
+    input.rule = SiteRule::Ask;
+    assert!(matches!(
+        decide_for_site(&facts, &settings, &input),
+        Decision::Ask
+    ));
+    let small = CaptureFacts {
+        size: Some(1),
+        ..facts
+    };
+    assert!(matches!(
+        decide_for_site(&small, &settings, &input),
+        Decision::Decline
+    ));
+    let unknown = CaptureFacts {
+        size: None,
+        ..facts
+    };
+    assert!(matches!(
+        decide_for_site(&unknown, &settings, &input),
+        Decision::Decline
+    ));
+    input.rule = SiteRule::Browser;
+    assert!(matches!(
+        decide_for_site(&facts, &settings, &input),
+        Decision::Decline
+    ));
+    let manual = CaptureFacts {
+        explicit: true,
+        ..facts
+    };
+    assert!(matches!(
+        decide_for_site(&manual, &settings, &input),
+        Decision::Direct
+    ));
+    input.consent = false;
+    assert!(matches!(
+        decide_for_site(&manual, &settings, &input),
+        Decision::Decline
+    ));
 }

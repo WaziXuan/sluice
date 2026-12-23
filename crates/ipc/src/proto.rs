@@ -42,6 +42,7 @@ pub(crate) fn request_timeout(command: &Command) -> Duration {
 fn full_timeout(command: &Command) -> Duration {
     Duration::from_millis(match command {
         Command::Probe { .. } => PROBE_TIMEOUT_MS,
+        Command::GetQueuePriorities => 2_000,
         Command::Resolve { .. } | Command::InspectPlugin { .. } => PLUGIN_TIMEOUT_MS,
         _ => REQUEST_TIMEOUT_MS,
     })

@@ -26,7 +26,7 @@ test('manifest: MV3, exact permission set, fixed key, files exist', () => {
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.background.type, 'module');
   assert.deepEqual([...manifest.permissions].sort(), [
-    'contextMenus', 'cookies', 'downloads', 'nativeMessaging', 'scripting', 'storage', 'webRequest',
+    'contextMenus', 'cookies', 'downloads', 'downloads.ui', 'nativeMessaging', 'scripting', 'storage', 'webRequest',
   ]);
   assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
   assert.ok(typeof manifest.key === 'string' && manifest.key.length > 300);

@@ -201,3 +201,141 @@ async fn garbage_and_bad_payloads_are_ignored_or_rejected() {
         _ => panic!("expected rejection"),
     }
 }
+
+#[test]
+fn hello_reply_adds_explicit_features_without_affecting_other_replies() {
+    use sluice_core::CaptureMode;
+    use sluice_core::protocol::Reply;
+
+    let hello = Reply::Hello {
+        version: 1,
+        app_version: "0.2.0".into(),
+        capture: CaptureMode::Ask,
+        capture_min_bytes: 0,
+        capture_skip_ext: vec![],
+        features: Vec::new(),
+    };
+    let out = match encode_reply_for_test(7, hello) {
+        Disposition::Reply(bytes) => parse_reply(&bytes),
+        _ => panic!("expected reply"),
+    };
+    assert_eq!(out["seq"], 7);
+    assert_eq!(out["reply"], "hello");
+    assert_eq!(
+        out["features"],
+        serde_json::json!([
+            "hello",
+            "capture",
+            "get",
+            "show_window",
+            "summary",
+            "summaries",
+            "task_action",
+            "diag"
+        ])
+    );
+    assert_eq!(
+        HOST_FEATURES,
+        &[
+            "hello",
+            "capture",
+            "get",
+            "show_window",
+            "summary",
+            "summaries",
+            "task_action",
+            "diag"
+        ]
+    );
+
+    let ok = match encode_reply_for_test(8, Reply::Ok) {
+        Disposition::Reply(bytes) => parse_reply(&bytes),
+        _ => panic!("expected reply"),
+    };
+    assert_eq!(ok["reply"], "ok");
+    assert!(ok.get("features").is_none());
+}
+
+#[test]
+fn host_advertises_only_wire_features_supported_by_the_daemon() {
+    let reply = sluice_core::protocol::Reply::Hello {
+        version: 1,
+        app_version: "0.2.0".into(),
+        capture: sluice_core::CaptureMode::Ask,
+        capture_min_bytes: 0,
+        capture_skip_ext: vec![],
+        features: ["corr", "track", "qprio", "site", "relink", "rules", "other"]
+            .map(String::from)
+            .to_vec(),
+    };
+    let Disposition::Reply(bytes) = encode_reply_for_test(3, reply) else {
+        panic!("expected a native hello");
+    };
+    let decoded = parse_reply(&bytes);
+    let expected: Vec<&str> = HOST_FEATURES
+        .iter()
+        .copied()
+        .chain(["corr", "track", "qprio", "site", "relink", "rules"])
+        .collect();
+    assert_eq!(decoded["features"], serde_json::json!(expected));
+}
+
+#[test]
+fn hello_json_keys_are_exact_superset_and_other_replies_omit_features() {
+    use sluice_core::CaptureMode;
+    use sluice_core::protocol::Reply;
+
+    let hello = Reply::Hello {
+        version: 1,
+        app_version: "0.2.0".into(),
+        capture: CaptureMode::Ask,
+        capture_min_bytes: 2 * 1024 * 1024,
+        capture_skip_ext: vec!["txt".into()],
+        features: Vec::new(),
+    };
+    let hello_val = match encode_reply_for_test(1, hello) {
+        Disposition::Reply(bytes) => parse_reply(&bytes),
+        _ => panic!("expected hello reply"),
+    };
+    let mut hello_keys: Vec<&str> = hello_val
+        .as_object()
+        .expect("hello must be json object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    hello_keys.sort_unstable();
+    assert_eq!(
+        hello_keys,
+        vec![
+            "app_version",
+            "capture",
+            "capture_min_bytes",
+            "capture_skip_ext",
+            "features",
+            "reply",
+            "seq",
+            "version",
+        ]
+    );
+
+    let others = vec![
+        Reply::Ok,
+        Reply::Declined,
+        Reply::Tasks { tasks: vec![] },
+        Reply::AwaitingLink {
+            page: None,
+            session: None,
+        },
+        Reply::Plugins { plugins: vec![] },
+    ];
+    for (idx, reply) in others.into_iter().enumerate() {
+        let val = match encode_reply_for_test(idx as u64 + 10, reply) {
+            Disposition::Reply(bytes) => parse_reply(&bytes),
+            _ => panic!("expected reply"),
+        };
+        assert!(
+            val.get("features").is_none(),
+            "non-hello reply unexpectedly carried features: {val}"
+        );
+    }
+}

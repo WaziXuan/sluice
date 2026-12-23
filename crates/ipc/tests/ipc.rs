@@ -91,6 +91,7 @@ impl Handler for TestHandler {
                     capture: CaptureMode::Ask,
                     capture_min_bytes: 1024,
                     capture_skip_ext: vec!["tmp".into()],
+                    features: Vec::new(),
                 },
                 Command::Probe { request } => Reply::Probe {
                     info: ProbeInfo {
@@ -148,6 +149,7 @@ impl Handler for SlowHandler {
                     capture: CaptureMode::Ask,
                     capture_min_bytes: 0,
                     capture_skip_ext: Vec::new(),
+                    features: Vec::new(),
                 };
             }
             tokio::time::sleep(delay).await;
@@ -538,6 +540,30 @@ async fn oversized_line_is_rejected_without_newline() {
         client.request(Command::List).await.unwrap(),
         Reply::Tasks { .. }
     ));
+    stop.cancel();
+    join.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_legacy_hello_keeps_list_and_pause_available_without_priority() {
+    let name = random_name("legacy-hello");
+    let (stop, join) = start_server(&name).await;
+    let client = Client::connect(&name).await.unwrap();
+    assert!(!client.supports("qprio"));
+    assert!(!client.supports("corr"));
+    assert!(!client.supports("track"));
+    assert!(matches!(
+        client.request(Command::List).await.unwrap(),
+        Reply::Tasks { .. }
+    ));
+    assert_eq!(
+        client
+            .request(Command::Pause { id: TaskId(1) })
+            .await
+            .unwrap(),
+        Reply::Ok
+    );
+    drop(client);
     stop.cancel();
     join.await.unwrap();
 }

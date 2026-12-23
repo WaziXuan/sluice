@@ -3,7 +3,9 @@ use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::{PieceView, ProbeInfo, RateLimiter, RequestSpec, Result, TaskId, TaskKind};
+use crate::{
+    Error, ErrorKind, PieceView, ProbeInfo, RateLimiter, RequestSpec, Result, TaskId, TaskKind,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -60,5 +62,22 @@ pub struct Outcome {
 pub trait Engine: Send + Sync {
     fn kind(&self) -> TaskKind;
     fn probe<'a>(&'a self, request: &'a RequestSpec) -> BoxFuture<'a, Result<ProbeInfo>>;
+    /// Read-only check that saved bytes belong to the selected new source.
+    /// Returns a replacement checkpoint to commit atomically with the request.
+    fn preflight_relink<'a>(
+        &'a self,
+        _request: &'a RequestSpec,
+        _variant: Option<&'a str>,
+        _checkpoint: &'a serde_json::Value,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async {
+            Err(Error::new(
+                ErrorKind::RemoteChanged,
+                "无法验证新链接与已保存的数据是否一致，已保留原进度",
+            ))
+        })
+    }
+
     fn run(&self, job: Job, ctx: JobContext) -> BoxFuture<'_, Result<Outcome>>;
 }

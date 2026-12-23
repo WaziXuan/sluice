@@ -32,6 +32,7 @@ pub struct MasterVariant {
     pub resolution: Option<(u32, u32)>,
     pub codecs: Option<String>,
     pub audio_group: Option<String>,
+    pub subtitle_group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +41,8 @@ pub struct MediaEntry {
     pub group_id: String,
     pub name: Option<String>,
     pub default: bool,
+    pub autoselect: bool,
+    pub forced: bool,
     pub language: Option<String>,
     pub uri: Option<Url>,
 }
@@ -59,23 +62,11 @@ impl MasterPlaylist {
             .collect()
     }
 
-    /// The separate audio rendition of `variant`, if it has one with its own URI.
+    /// Legacy convenience projection for parser tests.
+    #[cfg(test)]
     pub fn audio_playlist_uri(&self, variant: &MasterVariant) -> Option<Url> {
-        let group = variant.audio_group.as_deref()?;
-        let audio: Vec<&MediaEntry> = self
-            .media
-            .iter()
-            .filter(|entry| entry.media_type == "AUDIO" && entry.group_id == group)
-            .collect();
-        let chosen = audio
-            .iter()
-            .find(|entry| entry.default && entry.uri.is_some())
-            .or_else(|| audio.iter().find(|entry| entry.uri.is_some()))?;
-        let uri = chosen.uri.clone()?;
-        if uri == variant.uri {
-            return None;
-        }
-        Some(uri)
+        let track = crate::tracks::automatic_audio(self, variant).ok()?;
+        crate::tracks::external_audio(track, variant).ok()?.cloned()
     }
 }
 
@@ -169,6 +160,7 @@ impl MediaPlaylist {
         for piece in &self.pieces {
             hasher.write_str("p");
             hasher.write_str(&safe_url_of(&piece.uri));
+            hasher.write_u64(piece.duration.to_bits());
             hasher.write_range(piece.byte_range);
             hasher.write_u64(piece.map.map_or(u64::MAX, |m| m as u64));
             hasher.write_u64(piece.key.map_or(u64::MAX, |k| k as u64));
@@ -178,25 +170,98 @@ impl MediaPlaylist {
     }
 }
 
-struct Fnv128(u128);
+pub(crate) struct Fnv128(u128);
+
+#[cfg(test)]
+#[test]
+fn track_checkpoint_rejects_changed_piece_duration() {
+    let base = Url::parse("http://127.0.0.1/list.m3u8").expect("base");
+    let fingerprint = |input: &[u8]| match parse(input, &base).expect("playlist") {
+        Playlist::Media(media) => media.fingerprint(),
+        Playlist::Master(_) => panic!("expected media playlist"),
+    };
+    assert!(
+        fingerprint(b"#EXTM3U\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n")
+            != fingerprint(b"#EXTM3U\n#EXTINF:2,\nsegment.ts\n#EXT-X-ENDLIST\n")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn track_master_rejects_malformed_bindings_and_resolves_quoted_values() {
+    let base = Url::parse("http://127.0.0.1/redirected/final/master.m3u8").expect("base");
+    let source = |tag: &str, group: &str| {
+        format!(
+            "#EXTM3U\n{tag}\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO={group},SUBTITLES=\"s\"\n/v.m3u8\n"
+        )
+    };
+    let normal = "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio, commentary = main\",URI=\"../a.m3u8\",DEFAULT=YES";
+    for tag in [
+        normal.replace("NAME=\"Audio, commentary = main\"", "NAME=Audio"),
+        normal.replace("DEFAULT=YES", "DEFAULT=YES,DEFAULT=NO"),
+        normal.replace("../a.m3u8", "http://user@127.0.0.1/a.m3u8"),
+        normal.replace("../a.m3u8", "file:///a"),
+    ] {
+        assert!(parse(source(&tag, "\"a\"").as_bytes(), &base).is_err());
+    }
+    assert!(parse(source(normal, "a").as_bytes(), &base).is_err());
+    for group in ["\"A\"", "\"\""] {
+        let input = source(normal, group);
+        if let Ok(Playlist::Master(master)) = parse(input.as_bytes(), &base) {
+            assert!(crate::tracks::automatic_audio(&master, &master.variants[0]).is_err());
+        }
+    }
+    let ambiguous = format!(
+        "{normal}\n{}",
+        normal.replace("Audio, commentary = main", "Other")
+    );
+    let Playlist::Master(master) =
+        parse(source(&ambiguous, "\"a\"").as_bytes(), &base).expect("master")
+    else {
+        panic!("expected master");
+    };
+    assert!(crate::tracks::automatic_audio(&master, &master.variants[0]).is_err());
+    let subs = "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"Main\",URI=\"/sub.m3u8\",FORCED=YES\n\
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"Other\",URI=\"/other.m3u8\"";
+    let Playlist::Master(master) = parse(
+        source(&format!("{normal}\n{subs}"), "\"a\"").as_bytes(),
+        &base,
+    )
+    .expect("master") else {
+        panic!("expected master");
+    };
+    assert_eq!(
+        master.media[0].name.as_deref(),
+        Some("Audio, commentary = main")
+    );
+    assert_eq!(
+        master.media[0].uri.as_ref().map(Url::path),
+        Some("/redirected/a.m3u8")
+    );
+    assert_eq!(
+        master.media[1].uri.as_ref().map(Url::path),
+        Some("/sub.m3u8")
+    );
+    assert!(master.media[1].forced && !master.media[2].forced);
+}
 
 impl Fnv128 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // FNV-1a 128-bit offset basis.
         Self(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d)
     }
-    fn write(&mut self, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
         const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
         for byte in bytes {
             self.0 ^= u128::from(*byte);
             self.0 = self.0.wrapping_mul(PRIME);
         }
     }
-    fn write_str(&mut self, s: &str) {
+    pub(crate) fn write_str(&mut self, s: &str) {
         self.write(&(s.len() as u64).to_le_bytes());
         self.write(s.as_bytes());
     }
-    fn write_u64(&mut self, value: u64) {
+    pub(crate) fn write_u64(&mut self, value: u64) {
         self.write(&value.to_le_bytes());
     }
     fn write_range(&mut self, range: Option<ByteRange>) {
@@ -218,7 +283,7 @@ impl Fnv128 {
             }
         }
     }
-    fn finish(&self) -> String {
+    pub(crate) fn finish(&self) -> String {
         format!("{:032x}", self.0)
     }
 }
@@ -490,15 +555,15 @@ fn parse_master(lines: &[&str], base: &Url) -> Result<MasterPlaylist> {
             };
             match name {
                 "EXT-X-STREAM-INF" => {
-                    pending = Some(parse_attrs(value));
+                    pending = Some(track_attrs(value, &["AUDIO", "SUBTITLES"])?);
                 }
                 "EXT-X-MEDIA" => {
                     if let Some(entry) = parse_media_entry(value, base)? {
                         media.push(entry);
                     }
                 }
-                "EXT-X-SESSION-KEY" => {
-                    let attrs = parse_attrs(value);
+                "EXT-X-SESSION-KEY" | "EXT-X-KEY" => {
+                    let attrs = track_attrs(value, &["KEYFORMAT", "URI"])?;
                     let _ = check_key_method(&attrs)?;
                 }
                 _ => {}
@@ -528,6 +593,9 @@ fn parse_master(lines: &[&str], base: &Url) -> Result<MasterPlaylist> {
             resolution,
             codecs,
             audio_group,
+            subtitle_group: attr(&attrs, "SUBTITLES")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         });
     }
     if variants.is_empty() {
@@ -547,7 +615,7 @@ fn parse_master(lines: &[&str], base: &Url) -> Result<MasterPlaylist> {
 }
 
 fn parse_media_entry(value: &str, base: &Url) -> Result<Option<MediaEntry>> {
-    let attrs = parse_attrs(value);
+    let attrs = track_attrs(value, &["GROUP-ID", "NAME", "LANGUAGE", "URI"])?;
     let Some(media_type) = attr(&attrs, "TYPE") else {
         return Ok(None);
     };
@@ -566,6 +634,8 @@ fn parse_media_entry(value: &str, base: &Url) -> Result<Option<MediaEntry>> {
         group_id,
         name: attr(&attrs, "NAME").map(str::to_string),
         default: attr(&attrs, "DEFAULT").is_some_and(|v| v.eq_ignore_ascii_case("YES")),
+        autoselect: attr(&attrs, "AUTOSELECT").is_some_and(|v| v.eq_ignore_ascii_case("YES")),
+        forced: attr(&attrs, "FORCED").is_some_and(|v| v.eq_ignore_ascii_case("YES")),
         language: attr(&attrs, "LANGUAGE").map(str::to_string),
         uri,
     }))
@@ -625,7 +695,63 @@ fn resolve(base: &Url, reference: &str) -> Result<Url> {
             "无法解析播放列表：其中的地址不是 http 或 https",
         ));
     }
+    if !joined.username().is_empty() || joined.password().is_some() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "无法解析播放列表：子地址包含登录信息",
+        ));
+    }
     Ok(joined)
+}
+
+fn track_attrs(mut input: &str, quoted: &[&str]) -> Result<Vec<(String, String)>> {
+    let invalid = || {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "无法解析播放列表：音轨或变体属性格式无效",
+        )
+    };
+    let mut attrs = Vec::new();
+    let mut keys = std::collections::HashSet::new();
+    input = input.trim();
+    while !input.is_empty() {
+        let (key, rest) = input.split_once('=').ok_or_else(invalid)?;
+        let key = key.trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(invalid());
+        }
+        let key = key.to_ascii_uppercase();
+        if !keys.insert(key.clone()) {
+            return Err(invalid());
+        }
+        let rest = rest.trim_start();
+        let (value, tail) = if let Some(value) = rest.strip_prefix('"') {
+            value.split_once('"').ok_or_else(invalid)?
+        } else {
+            if quoted.contains(&key.as_str()) {
+                return Err(invalid());
+            }
+            let end = rest.find(',').unwrap_or(rest.len());
+            let value = rest[..end].trim_end();
+            if value.contains(['=', '"']) {
+                return Err(invalid());
+            }
+            (value, &rest[end..])
+        };
+        if value.is_empty() {
+            return Err(invalid());
+        }
+        attrs.push((key, value.to_string()));
+        let tail = tail.trim_start();
+        if tail.is_empty() {
+            break;
+        }
+        input = tail.strip_prefix(',').ok_or_else(invalid)?.trim_start();
+        if input.is_empty() {
+            return Err(invalid());
+        }
+    }
+    Ok(attrs)
 }
 
 fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures_util::FutureExt;
 use serde_json::Value;
 use sluice_core::engine::Progress;
-use sluice_core::protocol::{Capture, Reply};
+use sluice_core::protocol::Reply;
 use sluice_core::{
     CheckpointSink, Engine, Error, ErrorKind, Job, JobContext, ProbeInfo, RateLimiter, RequestSpec,
     Result, TaskId, TaskKind,
@@ -151,6 +151,13 @@ pub(crate) fn spawn_free_probe(
     })
 }
 
+pub(crate) type RelinkProbe = (ProbeInfo, Option<Value>);
+
+pub(crate) struct HlsRelink {
+    pub(crate) variant: Option<String>,
+    pub(crate) checkpoint: Option<Value>,
+}
+
 /// Re-probes a new link for `Relink`; replies with `Msg::RelinkDone`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_relink_probe(
@@ -160,20 +167,43 @@ pub(crate) fn spawn_relink_probe(
     id: TaskId,
     request: RequestSpec,
     old_probe: Option<ProbeInfo>,
-    fallback: Option<Box<Capture>>,
+    hls: Option<HlsRelink>,
     reply: tokio::sync::oneshot::Sender<Result<Reply>>,
 ) {
     tokio::spawn(async move {
-        let result = AssertUnwindSafe(run_probe(engines, kind, request.clone(), false))
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| Err(probe_panicked()));
+        let result = AssertUnwindSafe(async {
+            let checkpoint = if let Some(hls) = hls {
+                let checkpoint = hls.checkpoint.ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::RemoteChanged,
+                        "无法验证新链接：缺少播放列表检查点，已保留原进度",
+                    )
+                })?;
+                let engine = engines.get(TaskKind::Hls)?;
+                Some(
+                    engine
+                        .preflight_relink(
+                            &request,
+                            hls.variant.as_deref(),
+                            &checkpoint,
+                            &engines.stop,
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let probe = run_probe(engines, kind, request.clone(), false).await?;
+            Ok((probe, checkpoint))
+        })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(probe_panicked()));
         let _ = tx.send(Msg::RelinkDone {
             id,
             request,
             old_probe: Box::new(old_probe),
             result,
-            fallback,
             reply,
         });
     });

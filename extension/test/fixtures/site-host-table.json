@@ -1,0 +1,149 @@
+{
+  "$comment": "Shared exact-host validation table. The extension canonicalizes Unicode to ASCII before transmitting a host key. The manager rejects raw Unicode wire keys.",
+  "rows": [
+    {
+      "input": "example.test",
+      "host": "example.test"
+    },
+    {
+      "input": "EXAMPLE.com.",
+      "host": "example.com"
+    },
+    {
+      "input": "  Example.TEST  ",
+      "host": "example.test"
+    },
+    {
+      "input": "bücher.example",
+      "host": "xn--bcher-kva.example"
+    },
+    {
+      "input": "BÜCHER.example",
+      "host": "xn--bcher-kva.example"
+    },
+    {
+      "input": "xn--bcher-kva.example",
+      "host": "xn--bcher-kva.example"
+    },
+    {
+      "input": "faß.de",
+      "host": "xn--fa-hia.de"
+    },
+    {
+      "input": "www.site-a.test",
+      "host": "www.site-a.test"
+    },
+    {
+      "input": "a.b-c.d",
+      "host": "a.b-c.d"
+    },
+    {
+      "input": "127.0.0.1",
+      "host": "127.0.0.1"
+    },
+    {
+      "input": "1.2.3.4",
+      "host": "1.2.3.4"
+    },
+    {
+      "input": "[::1]",
+      "host": "::1"
+    },
+    {
+      "input": "[0:0::1]",
+      "host": "::1"
+    },
+    {
+      "input": "example.com:8080",
+      "host": null
+    },
+    {
+      "input": "example.com:443",
+      "host": null
+    },
+    {
+      "input": "user@host",
+      "host": null
+    },
+    {
+      "input": "user@example.com",
+      "host": null
+    },
+    {
+      "input": "a/b",
+      "host": null
+    },
+    {
+      "input": "a b.test",
+      "host": null
+    },
+    {
+      "input": "*.example.test",
+      "host": null
+    },
+    {
+      "input": "https://example.test/",
+      "host": null
+    },
+    {
+      "input": "example.test/watch",
+      "host": null
+    },
+    {
+      "input": ".example.test",
+      "host": null
+    },
+    {
+      "input": "example.test..",
+      "host": null
+    },
+    {
+      "input": "a..b.test",
+      "host": null
+    },
+    {
+      "input": "-a.test",
+      "host": null
+    },
+    {
+      "input": "a-.test",
+      "host": null
+    },
+    {
+      "input": "",
+      "host": null
+    },
+    {
+      "input": "   ",
+      "host": null
+    },
+    {
+      "input": "xn--",
+      "host": null
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "host": null
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test",
+      "host": null
+    },
+    {
+      "input": "<script>.test",
+      "host": null
+    },
+    {
+      "input": "::1",
+      "host": "::1"
+    },
+    {
+      "input": "[::::]",
+      "host": null
+    },
+    {
+      "input": "%65xample.test",
+      "host": null
+    }
+  ]
+}

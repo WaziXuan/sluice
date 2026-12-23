@@ -30,13 +30,28 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
                 format!("无法写入临时文件（{}）：{e}", parent.display()),
             )
         })?;
-    tmp.persist(path).map_err(|e| {
-        Error::new(
-            ErrorKind::Io,
-            format!("无法替换文件 {}：{}", path.display(), e.error),
-        )
-    })?;
-    Ok(())
+    // Concurrent Windows replacements may temporarily deny another rename.
+    // Retry the already-flushed temp file without opening the live file for writes.
+    for attempt in 0..=5 {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if cfg!(windows)
+                    && attempt < 5
+                    && matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) =>
+            {
+                tmp = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(2 << attempt));
+            }
+            Err(error) => {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("无法替换文件 {}：{}", path.display(), error.error),
+                ));
+            }
+        }
+    }
+    Err(Error::new(ErrorKind::Io, "无法替换文件：重试次数已用完"))
 }
 
 /// Reads a file, returning `Ok(None)` when it does not exist.

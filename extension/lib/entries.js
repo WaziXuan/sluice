@@ -34,6 +34,11 @@ function mergeEntry(existing, entry) {
     contentType: pick('contentType'),
     quality: entry.quality ?? existing.quality ?? null,
     name: entry.name || existing.name || null,
+    childUrls: Array.isArray(entry.childUrls) && entry.childUrls.length ? entry.childUrls : (existing.childUrls || []),
+    autoOnlyReason: entry.autoOnlyReason !== undefined ? entry.autoOnlyReason : (existing.autoOnlyReason || null),
+    etag: pick('etag'),
+    lastModified: pick('lastModified'),
+    frameId: entry.frameId !== undefined ? entry.frameId : existing.frameId,
     protected: existing.protected === true || entry.protected === true,
   };
 }
@@ -78,6 +83,7 @@ export function publicEntry(entry) {
     size,
     sizeLabel: formatBytes(size),
     quality: entry.quality || null,
+    choices: entry.protected ? [] : (entry.choices || []).map(({ id, label }) => ({ id, label })),
     protected: entry.protected === true,
     host,
   };

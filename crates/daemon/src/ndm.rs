@@ -374,6 +374,12 @@ fn parse(text: &str, user_agent: Option<&str>) -> Option<Capture> {
         file_name: if media { title.clone() } else { None },
         size,
         page_title: title,
+        site: None,
+        relink: None,
+        correlation: None,
+        save_anyway: false,
+        variant: None,
+        track: None,
         explicit: true,
     })
 }

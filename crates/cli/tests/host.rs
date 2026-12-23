@@ -83,6 +83,19 @@ async fn host_hello_is_checked_locally_and_whitelist_is_enforced() {
     assert_eq!(value["capture_min_bytes"], 2 * 1024 * 1024);
     assert_eq!(value["capture_skip_ext"], json!(["txt"]));
     assert!(value["app_version"].is_string());
+    assert_eq!(
+        value["features"],
+        json!([
+            "hello",
+            "capture",
+            "get",
+            "show_window",
+            "summary",
+            "summaries",
+            "task_action",
+            "diag"
+        ])
+    );
 
     // Wrong version -> error.
     write_frame_async(&mut stdin, br#"{"seq":2,"cmd":"hello","version":42}"#)
@@ -101,6 +114,8 @@ async fn host_hello_is_checked_locally_and_whitelist_is_enforced() {
         (6, "subscribe"),
         (7, "remove"),
         (8, "relink"),
+        (9, "get_queue_priorities"),
+        (10, "set_queue_priority"),
     ] {
         let frame = format!(r#"{{"seq":{seq},"cmd":"{cmd}"}}"#);
         write_frame_async(&mut stdin, frame.as_bytes())
@@ -127,6 +142,42 @@ async fn host_hello_is_checked_locally_and_whitelist_is_enforced() {
         .unwrap();
     assert_eq!(status.code(), Some(0));
     running.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_hello_missing_daemon_and_bad_versions_do_not_leak_paths() {
+    let home = tempfile::TempDir::new().unwrap();
+    let pipe = unique_pipe_name("host-hello-leak");
+    let origin = format!("chrome-extension://{}/", id());
+    let mut child = spawn_host(&pipe, home.path(), &origin);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    for (seq, frame) in [
+        (1, br#"{"seq":1,"cmd":"hello"}"# as &[u8]),
+        (2, br#"{"seq":2,"cmd":"hello","version":"1"}"#),
+        (3, br#"{"seq":3,"cmd":"hello","version":2}"#),
+        (4, br#"{"seq":4,"cmd":"hello","version":1}"#),
+    ] {
+        write_frame_async(&mut stdin, frame).await.unwrap();
+        let body = read_frame_async(&mut stdout).await.expect("hello reply");
+        let text = String::from_utf8(body.clone()).unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["seq"], seq);
+        assert_eq!(value["reply"], "error");
+        assert!(!text.contains(&pipe), "pipe name leaked: {text}");
+        assert!(
+            !text.contains(&home.path().to_string_lossy().to_string()),
+            "SLUICE_HOME leaked: {text}"
+        );
+    }
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("host exit")
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
 }
 
 #[tokio::test]
@@ -238,6 +289,138 @@ async fn host_forwards_capture_get_and_show_window_to_the_daemon() {
         .expect("host exit")
         .unwrap();
     assert_eq!(status.code(), Some(0));
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn capture_result_redacts_nested_failure_details() {
+    use sluice_core::protocol::Reply;
+    use sluice_core::{Error, ErrorKind, TaskState};
+    let secret = "receipt-private-marker";
+    let mut task = task_view(
+        8,
+        TaskState::Failed {
+            error: Error::new(
+                ErrorKind::Network,
+                format!("http://127.0.0.1/a?key={secret}"),
+            ),
+        },
+        &format!("http://127.0.0.1/a?key={secret}"),
+    );
+    task.dir = std::path::PathBuf::from(format!("private/{secret}"));
+    let wire = serde_json::to_string(&sluice_cli::output::sanitize_reply(Reply::CaptureResult {
+        correlation: Some("intent-8".into()),
+        disposition: "reused".into(),
+        task: Some(Box::new(task)),
+        reused: true,
+        possible_duplicate: false,
+        candidate: None,
+        reason: None,
+    }))
+    .unwrap();
+    assert!(!wire.contains(secret), "receipt leaked private material");
+    assert!(
+        !wire.contains("127.0.0.1"),
+        "receipt leaked its source address"
+    );
+}
+
+#[tokio::test]
+async fn native_host_forwards_correlated_track_capture_and_sanitizes_the_receipt() {
+    let home = tempfile::TempDir::new().unwrap();
+    let pipe = unique_pipe_name("host-wire");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    let mut child = spawn_host(&pipe, home.path(), id());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let frame = json!({
+        "seq": 1, "cmd": "capture",
+        "capture": { "request": { "url": "http://127.0.0.1/master.m3u8" },
+          "explicit": true, "correlation": "capture-1", "variant": "v1:0:version",
+          "track": "t1:0:version", "save_anyway": true, "site": "127.0.0.1" },
+    });
+    write_frame_async(&mut stdin, frame.to_string().as_bytes())
+        .await
+        .unwrap();
+    let body = read_frame_async(&mut stdout).await.unwrap();
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply["reply"], "capture_result");
+    assert_eq!(reply["correlation"], "capture-1");
+    assert_eq!(reply["task"]["url"], "");
+    assert_eq!(reply["task"]["dir"], "");
+    {
+        let state = lock(&running.daemon.state);
+        let capture = state
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                Command::Capture { capture } => Some(capture),
+                _ => None,
+            })
+            .unwrap();
+        assert!(capture.save_anyway && capture.explicit);
+        assert_eq!(capture.variant.as_deref(), Some("v1:0:version"));
+        assert_eq!(capture.track.as_deref(), Some("t1:0:version"));
+        assert_eq!(capture.site.as_deref(), Some("127.0.0.1"));
+    }
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_await_link_checks_task_ref_and_returns_only_the_session() {
+    let home = tempfile::TempDir::new().unwrap();
+    let pipe = unique_pipe_name("host-relink");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    let task = task_view(5, sluice_core::TaskState::Paused, "http://127.0.0.1/file");
+    let reference = sluice_cli::native::derive_task_ref(&task);
+    {
+        let mut state = lock(&running.daemon.state);
+        state.features = vec!["site".into(), "relink".into()];
+        state.tasks.insert(5, task);
+    }
+    let mut child = spawn_host(&pipe, home.path(), id());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    for (seq, reference, outcome) in [
+        (1, "t_11111111111111111111111111111111", "task_action"),
+        (2, reference.as_str(), "awaiting_link"),
+    ] {
+        let frame =
+            json!({"seq":seq,"cmd":"task_action","id":5,"ref":reference,"action":"await_link"});
+        write_frame_async(&mut stdin, frame.to_string().as_bytes())
+            .await
+            .unwrap();
+        let reply: Value =
+            serde_json::from_slice(&read_frame_async(&mut stdout).await.unwrap()).unwrap();
+        assert_eq!(reply["reply"], outcome);
+        if seq == 2 {
+            assert_eq!(reply["session"], "session_12345678");
+            assert!(reply.get("page").is_none());
+        }
+    }
+    let frame = json!({"seq":3,"cmd":"capture","capture":{
+        "request":{"url":"http://127.0.0.1/file"}, "site":"127.0.0.1","relink":"session_12345678",
+    }});
+    write_frame_async(&mut stdin, frame.to_string().as_bytes())
+        .await
+        .unwrap();
+    let _ = read_frame_async(&mut stdout).await.unwrap();
+    {
+        let state = lock(&running.daemon.state);
+        assert_eq!(
+            state
+                .commands
+                .iter()
+                .filter(|cmd| matches!(cmd, Command::AwaitLink { .. }))
+                .count(),
+            1
+        );
+        assert!(state.commands.iter().any(|cmd| matches!(cmd, Command::Capture { capture } if capture.relink.as_deref() == Some("session_12345678"))));
+    }
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
     running.shutdown().await;
 }
 
@@ -481,4 +664,93 @@ async fn host_survives_daemon_disappearing_between_frames() {
         .unwrap();
     assert_eq!(status.code(), Some(0));
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_host_blocks_owner_commands_and_hides_batch_ledger_feature() {
+    let home = tempfile::TempDir::new().unwrap();
+    let pipe = unique_pipe_name("host-owner-gate");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    {
+        let mut state = lock(&running.daemon.state);
+        state.features = [
+            "corr",
+            "track",
+            "qprio",
+            "site",
+            "relink",
+            "rules",
+            "batch_ledger",
+        ]
+        .map(String::from)
+        .to_vec();
+    }
+    let mut child = spawn_host(&pipe, home.path(), id());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    write_frame_async(&mut stdin, br#"{"seq":1,"cmd":"hello","version":1}"#)
+        .await
+        .unwrap();
+    let hello: Value =
+        serde_json::from_slice(&read_frame_async(&mut stdout).await.unwrap()).unwrap();
+    let features = hello["features"].as_array().unwrap();
+    assert!(features.iter().any(|f| f == "rules"));
+    assert!(!features.iter().any(|f| f == "batch_ledger"));
+
+    for (seq, cmd) in [
+        (2, "lookup_batch_row"),
+        (3, "set_settings"),
+        (4, "get_settings"),
+        (5, "get_queue_priorities"),
+        (6, "set_queue_priority"),
+    ] {
+        let frame = json!({ "seq": seq, "cmd": cmd });
+        write_frame_async(&mut stdin, frame.to_string().as_bytes())
+            .await
+            .unwrap();
+        let reply: Value =
+            serde_json::from_slice(&read_frame_async(&mut stdout).await.unwrap()).unwrap();
+        assert_eq!(reply["reply"], "error", "{cmd} must be rejected");
+    }
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_host_omits_rules_and_rejects_await_link_for_old_daemon() {
+    let home = tempfile::TempDir::new().unwrap();
+    let pipe = unique_pipe_name("host-old-daemon");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    let task = task_view(9, sluice_core::TaskState::Paused, "http://127.0.0.1/file");
+    let reference = sluice_cli::native::derive_task_ref(&task);
+    {
+        let mut state = lock(&running.daemon.state);
+        state.features.clear();
+        state.tasks.insert(9, task);
+    }
+    let mut child = spawn_host(&pipe, home.path(), id());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    write_frame_async(&mut stdin, br#"{"seq":1,"cmd":"hello","version":1}"#)
+        .await
+        .unwrap();
+    let hello: Value =
+        serde_json::from_slice(&read_frame_async(&mut stdout).await.unwrap()).unwrap();
+    let features = hello["features"].as_array().unwrap();
+    for absent in ["rules", "site", "relink", "corr", "track", "qprio"] {
+        assert!(!features.iter().any(|f| f == absent), "unexpected {absent}");
+    }
+    let frame = json!({ "seq": 2, "cmd": "task_action", "id": 9, "ref": reference, "action": "await_link" });
+    write_frame_async(&mut stdin, frame.to_string().as_bytes())
+        .await
+        .unwrap();
+    let reply: Value =
+        serde_json::from_slice(&read_frame_async(&mut stdout).await.unwrap()).unwrap();
+    assert_eq!(reply["reply"], "error");
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+    running.shutdown().await;
 }

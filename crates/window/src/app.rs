@@ -77,6 +77,7 @@ pub enum Intent {
 /// What a row, a menu or the details panel asks for.
 #[derive(Clone, Debug)]
 pub enum Act {
+    Priority(Vec<TaskId>, bool),
     Open(TaskId),
     OpenFolder(TaskId),
     CopyLink(TaskId),
@@ -131,6 +132,7 @@ impl FolderPick {
 /// The new-download dialog.
 #[derive(Default)]
 pub struct NewPanel {
+    pub(crate) batch: Option<crate::batch::Dialog>,
     pub links: String,
     pub focus: bool,
     pub probe_seq: Option<u64>,
@@ -326,6 +328,7 @@ pub struct App {
     pub updated: bool,
     pub backend: Option<Backend>,
     pub connected: bool,
+    pub priorities: Option<crate::priority_ui::Priorities>,
     /// `None` = still connecting; empty = the daemon simply isn't running.
     pub offline_reason: Option<String>,
     seq: Sequencer,
@@ -408,6 +411,7 @@ impl App {
             updated: opt.updated,
             backend: None,
             connected: demo,
+            priorities: None,
             offline_reason: None,
             seq: Sequencer::new(),
             pending: HashMap::new(),
@@ -629,6 +633,7 @@ impl App {
             }
             Incoming::Disconnected { reason } => {
                 self.connected = false;
+                self.priorities = None;
                 self.offline_reason = Some(reason);
                 // Their answers will not come any more.
                 self.pending.clear();
@@ -684,6 +689,9 @@ impl App {
             Incoming::Reply { seq, result } => self.on_reply(seq, result, ctx),
             // The worker reads the whole list again by itself.
             Incoming::Lagged => {}
+            Incoming::QueuePriorities(entries) => {
+                self.priorities = entries.map(crate::priority_ui::project);
+            }
         }
     }
 
@@ -790,7 +798,12 @@ impl App {
                 self.relink = None;
                 self.toast(self.lang.link_replaced(), Tone::Green);
             }
-            (Intent::AwaitLink, Reply::AwaitingLink { page: Some(page) }) => {
+            (
+                Intent::AwaitLink,
+                Reply::AwaitingLink {
+                    page: Some(page), ..
+                },
+            ) => {
                 crate::win::open_page(&page);
             }
             (Intent::Bridge, Reply::Bridge { status }) => self.bridge = Some(status),
@@ -872,8 +885,21 @@ impl App {
 
     // ------------------------------------------------------------ actions
 
+    pub fn priority_tier(&self, id: TaskId) -> Option<sluice_core::protocol::QueueTier> {
+        crate::priority_ui::tier(self.priorities.as_ref(), id, &self.task(id)?.state)
+    }
+
     pub fn act(&mut self, ctx: &egui::Context, act: Act) {
         match act {
+            Act::Priority(mut ids, prioritized) => {
+                ids.retain(|id| self.priority_tier(*id).is_some());
+                if !ids.is_empty() {
+                    self.request(
+                        Command::SetQueuePriority { ids, prioritized },
+                        Intent::Other,
+                    );
+                }
+            }
             Act::Open(id) => self.open(id),
             Act::OpenFolder(id) => {
                 if let Some(t) = self.task(id) {
@@ -1027,6 +1053,9 @@ impl App {
         };
         if let Some(folder) = p.folder.poll() {
             p.dir = Some(folder);
+        }
+        if p.batch.is_some() {
+            return;
         }
         let Some(at) = p.probe_at else {
             return;
@@ -1390,6 +1419,13 @@ impl App {
             return;
         }
         let chosen: Vec<TaskId> = self.selection.ids().collect();
+        if self.priorities.is_some() {
+            if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp) {
+                self.act(ctx, Act::Priority(chosen.clone(), true));
+            } else if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowDown) {
+                self.act(ctx, Act::Priority(chosen.clone(), false));
+            }
+        }
         if hit(Modifiers::NONE, Key::Space) {
             let states: Vec<(TaskId, TaskState)> = chosen
                 .iter()

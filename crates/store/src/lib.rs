@@ -3,6 +3,7 @@
 mod atomic;
 mod doc;
 mod dpapi;
+mod indexes;
 mod settings;
 mod tasks;
 
@@ -12,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sluice_core::{CheckpointSink, Error, ErrorKind, Result, Settings, TaskId, TaskRecord};
+
+pub use indexes::*;
 
 use crate::doc::Doc;
 use crate::tasks::{ExistingState, Loaded};
@@ -27,6 +30,7 @@ pub struct Store {
     /// read-modify-write under this lock keeps both.
     locks: Mutex<HashMap<TaskId, TaskLock>>,
     settings_lock: Mutex<()>,
+    index_lock: Mutex<()>,
 }
 
 /// Encrypts something for this Windows user, as text.
@@ -61,6 +65,7 @@ impl Store {
             next_id: Mutex::new(next),
             locks: Mutex::new(HashMap::new()),
             settings_lock: Mutex::new(()),
+            index_lock: Mutex::new(()),
         };
         store.persist_counter(next)?;
         Ok(store)
@@ -107,6 +112,16 @@ impl Store {
 
     /// Keeps the stored checkpoint when `record.checkpoint` is None.
     pub fn save_task(&self, record: &TaskRecord) -> Result<()> {
+        self.save_task_with_priority(record, None)
+    }
+
+    /// Queue metadata is optional in the version-one task document.
+    /// None keeps the existing tier, Some(false) removes it.
+    pub fn save_task_with_priority(
+        &self,
+        record: &TaskRecord,
+        priority: Option<bool>,
+    ) -> Result<()> {
         let id = record.view.id;
         let task_lock = self.task_lock(id);
         let _guard = lock(&task_lock);
@@ -127,13 +142,20 @@ impl Store {
         if stored.checkpoint.is_none() {
             stored.checkpoint = tasks::stored_checkpoint(&path)?;
         }
-        let bytes = tasks::encode(&stored)?;
+        let priority = priority.unwrap_or_else(|| tasks::stored_priority(&path));
+        let bytes = tasks::encode(&stored, priority)?;
         atomic::write_atomic(&path, &bytes)?;
 
         if id.0 >= *lock(&self.next_id) {
             self.reserve_id_above(id.0)?;
         }
         Ok(())
+    }
+
+    pub fn queue_priority(&self, id: TaskId) -> bool {
+        let task_lock = self.task_lock(id);
+        let _guard = lock(&task_lock);
+        tasks::stored_priority(&self.task_path(id))
     }
 
     pub fn remove_task(&self, id: TaskId) -> Result<()> {

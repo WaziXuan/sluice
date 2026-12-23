@@ -9,16 +9,80 @@
 <body>
   <header class="bar">
     <span class="title" id="title">Sluice</span>
+    <span class="version" id="version"></span>
     <span class="count" id="count" hidden></span>
   </header>
-  <p class="notice" id="notice" hidden></p>
-  <main id="list" class="list" aria-live="polite"></main>
-  <p class="empty" id="empty" hidden></p>
+  <details class="conn" id="connWrap" hidden>
+    <summary class="conn-summary" id="connSummary">
+      <span class="conn-badge" id="connBadge" role="status" aria-live="polite"></span>
+      <span class="conn-versions" id="connVersions"></span>
+    </summary>
+    <div class="conn-body">
+      <div class="conn-detail" id="connDetail"></div>
+      <p class="conn-hint" id="connHint"></p>
+      <button type="button" class="link conn-check" id="connCheck" hidden></button>
+      <section class="diag" id="diagWrap" hidden>
+        <button type="button" class="link diag-run" id="diagRun" hidden></button>
+        <p class="diag-meta" id="diagMeta"></p>
+        <div class="diag-checks" id="diagChecks" role="list"></div>
+        <div class="diag-repairs" id="diagRepairs" role="list"></div>
+        <p class="diag-notes" id="diagNotes"></p>
+        <p class="diag-fallback" id="diagFallback"></p>
+      </section>
+    </div>
+  </details>
+  <nav class="tabs" id="tabs" role="tablist" hidden>
+    <button type="button" class="tab" id="tabPage" role="tab" aria-controls="panelPage" aria-selected="true" tabindex="0"></button>
+    <button type="button" class="tab" id="tabTasks" role="tab" aria-controls="panelTasks" aria-selected="false" tabindex="-1">
+      <span id="tabTasksLabel"></span>
+      <span class="tab-dot" id="tabTasksBadge" hidden></span>
+    </button>
+  </nav>
+  <p class="notice" id="notice" aria-live="polite" hidden></p>
+  <section id="panelPage" class="panel" role="tabpanel" aria-labelledby="tabPage">
+    <main id="list" class="list" aria-live="polite"></main>
+    <p class="empty" id="empty" hidden></p>
+  </section>
+  <section id="panelTasks" class="panel" role="tabpanel" aria-labelledby="tabTasks" hidden>
+    <div class="recovery-banner" id="recoveryBanner" role="status" aria-live="polite" hidden></div>
+    <p class="banner" id="taskBanner" aria-live="polite" hidden></p>
+    <div id="taskList" class="list task-list" aria-live="polite"></div>
+    <p class="empty" id="taskEmpty" hidden></p>
+    <p class="task-foot">
+      <button type="button" class="link" id="taskOpenDesktop" hidden></button>
+    </p>
+  </section>
+  <section class="site" id="siteSection" aria-labelledby="siteHeading" hidden>
+    <h2 class="site-heading" id="siteHeading"></h2>
+    <p class="site-host" id="siteHost"></p>
+    <p class="site-mode" id="siteMode" aria-live="polite"></p>
+    <p class="site-reason" id="siteReason"></p>
+    <div class="site-row">
+      <label class="site-label" id="siteRuleLabel" for="siteRule"></label>
+      <select id="siteRule" class="site-select">
+        <option value="follow" data-msg="siteRuleFollow"></option>
+        <option value="direct" data-msg="siteRuleDirect"></option>
+        <option value="ask" data-msg="siteRuleAsk"></option>
+        <option value="browser" data-msg="siteRuleBrowser"></option>
+      </select>
+    </div>
+    <div class="site-actions">
+      <button type="button" class="link" id="sitePause"></button>
+      <button type="button" class="link" id="siteResume" hidden></button>
+      <button type="button" class="link" id="siteDelete" hidden></button>
+    </div>
+    <p class="site-pause-info" id="sitePauseInfo" hidden aria-live="polite"></p>
+    <p class="site-hint" id="sitePauseHint"></p>
+  </section>
   <p class="ask" id="ask" hidden><button type="button" class="action" id="askButton"></button></p>
   <footer class="foot" id="foot" hidden>
-    <button type="button" class="link" id="toggleButton"></button>
+    <div class="floating">
+      <label><input id="floating" type="checkbox" role="switch"><span id="floatingLabel"></span></label>
+      <button type="button" class="link" id="toggleButton" hidden></button>
+    </div>
     <button type="button" class="link" id="privacyButton"></button>
   </footer>
+  <script src="../content/media.js"></script>
   <script src="popup.js" type="module"></script>
 </body>
 </html>

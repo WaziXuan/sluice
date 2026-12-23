@@ -19,7 +19,7 @@ pub(crate) enum Loaded {
 }
 
 /// Builds the on-disk form of a task with secrets encrypted.
-pub(crate) fn encode(record: &TaskRecord) -> Result<Vec<u8>> {
+pub(crate) fn encode(record: &TaskRecord, priority: bool) -> Result<Vec<u8>> {
     let request_json = serde_json::to_vec(&record.request)
         .map_err(|e| Error::new(ErrorKind::Internal, format!("无法序列化任务请求：{e}")))?;
     let request_enc = dpapi::protect(&request_json)?;
@@ -53,6 +53,9 @@ pub(crate) fn encode(record: &TaskRecord) -> Result<Vec<u8>> {
         serde_json::to_value(&record.wish)
             .map_err(|e| Error::new(ErrorKind::Internal, format!("无法序列化任务：{e}")))?,
     );
+    if priority {
+        fields.insert("queue_priority".into(), Value::String("priority".into()));
+    }
     doc::encode(fields)
 }
 
@@ -198,4 +201,12 @@ pub(crate) fn future_error(path: &Path, version: u64) -> Error {
             path.display()
         ),
     )
+}
+
+pub(crate) fn stored_priority(path: &Path) -> bool {
+    let Ok(Some(bytes)) = atomic::read_optional(path) else {
+        return false;
+    };
+    matches!(doc::classify(&bytes), Doc::Current(value)
+        if value.get("queue_priority").and_then(Value::as_str) == Some("priority"))
 }

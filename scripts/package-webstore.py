@@ -7,14 +7,14 @@ ROOT = Path(__file__).resolve().parents[1]
 EXT = ROOT / "extension"
 FILES = """
 _locales/en/messages.json _locales/zh_CN/messages.json
-background.js host.js content/content.js
+background.js host.js content/media.js content/content.js content/feedback.js
 icons/icon16.png icons/icon32.png icons/icon48.png icons/icon128.png
-lib/capture.js lib/entries.js lib/format.js lib/m3u8.js lib/sniff.js
-popup/popup.css popup/popup.html popup/popup.js
-sw/consent.js sw/requests.js sw/tabstate.js
+lib/capture.js lib/connection.js lib/diag.js lib/entries.js lib/format.js lib/groups.js lib/m3u8.js lib/sites.js lib/sniff.js lib/tracks.js
+popup/connection.js popup/diag.js popup/popup.css popup/popup.html popup/popup.js popup/recovery.js popup/sites.js popup/tasks.js
+sw/consent.js sw/diag.js sw/feedback.js sw/recovery.js sw/requests.js sw/sites.js sw/tabstate.js sw/tasks.js
 welcome/welcome.css welcome/welcome.html welcome/welcome.js
 """.split()
-PERMISSIONS = {"downloads", "cookies", "webRequest", "nativeMessaging", "storage", "contextMenus"}
+PERMISSIONS = {"downloads", "downloads.ui", "scripting", "cookies", "webRequest", "nativeMessaging", "storage", "contextMenus"}
 
 
 def verify(path):
@@ -32,9 +32,6 @@ def verify(path):
 def build():
     manifest = json.loads((EXT / "manifest.json").read_text(encoding="utf-8"))
     manifest.pop("key", None)
-    if any(b"chrome.scripting" in (EXT / name).read_bytes() for name in FILES if name.endswith(".js")):
-        raise ValueError("Review scripting usage before removing this permission")
-    manifest["permissions"] = [p for p in manifest["permissions"] if p != "scripting"]
     output = ROOT / "target" / ("sluice-chrome-store-" + manifest["version"] + ".zip")
     output.parent.mkdir(exist_ok=True)
     with ZipFile(output, "w", ZIP_DEFLATED) as package:

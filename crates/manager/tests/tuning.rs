@@ -24,6 +24,12 @@ fn capture(url: &str) -> Capture {
         file_name: None,
         size: None,
         page_title: None,
+        site: None,
+        relink: None,
+        correlation: None,
+        save_anyway: false,
+        variant: None,
+        track: None,
         explicit: true,
     }
 }
@@ -168,79 +174,6 @@ async fn the_user_agent_setting_fills_in_but_never_replaces() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_waiting_task_takes_the_next_browser_link() {
-    let h = Harness::new(Settings {
-        capture: CaptureMode::Direct,
-        ..fast_settings()
-    })
-    .await;
-    h.http().set_run(RunScript::Hold);
-    let mut request = RequestSpec::new("https://example.test/file?sig=old");
-    request
-        .headers
-        .push(("Referer".into(), "https://example.test/page".into()));
-    let id = h.add_with(NewTask::new(request)).await;
-    h.wait_state(id, |s| matches!(s, TaskState::Running)).await;
-
-    // A running task has nothing to wait for.
-    let reply = h.cmd(Command::AwaitLink { id, on: true }).await;
-    assert!(matches!(reply, Reply::Error { error } if error.kind == ErrorKind::InvalidInput));
-
-    h.cmd(Command::Pause { id }).await;
-    h.wait_state(id, |s| matches!(s, TaskState::Paused)).await;
-    let reply = h.cmd(Command::AwaitLink { id, on: true }).await;
-    assert_eq!(
-        reply,
-        Reply::AwaitingLink {
-            page: Some("https://example.test/page".into())
-        }
-    );
-
-    // Another file becomes a download of its own, and the task keeps waiting.
-    let mut other = probe_info(TaskKind::Http);
-    other.total = Some(5);
-    h.http().set_probe(ProbeScript::Info(other));
-    let Reply::Task { task } = h
-        .cmd(Command::Capture {
-            capture: capture("https://example.test/other"),
-        })
-        .await
-    else {
-        panic!("not captured");
-    };
-    assert_ne!(task.id, id);
-    assert_eq!(h.get(id).await.unwrap().state, TaskState::Paused);
-
-    h.http()
-        .set_probe(ProbeScript::Info(probe_info(TaskKind::Http)));
-    let Reply::Task { task } = h
-        .cmd(Command::Capture {
-            capture: capture("https://example.test/file?sig=new"),
-        })
-        .await
-    else {
-        panic!("not captured");
-    };
-    assert_eq!(task.id, id);
-    h.wait_state(id, |s| matches!(s, TaskState::Running)).await;
-    assert_eq!(
-        h.http().jobs().last().unwrap().request.url,
-        "https://example.test/file?sig=new"
-    );
-
-    // It took its link, so the next one is a new download again.
-    let Reply::Task { task } = h
-        .cmd(Command::Capture {
-            capture: capture("https://example.test/third"),
-        })
-        .await
-    else {
-        panic!("not captured");
-    };
-    assert_ne!(task.id, id);
-}
-
-#[tokio::test(start_paused = true)]
 async fn waiting_for_a_link_can_be_called_off_and_runs_out() {
     let h = Harness::new(Settings {
         capture: CaptureMode::Direct,
@@ -298,4 +231,96 @@ async fn the_same_thing_can_be_downloaded_again() {
     assert_eq!(view.file_name, "file (2).bin");
     assert_eq!(view.speed_limit, 9);
     assert_eq!(h.http().jobs()[1].request, request);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_does_not_claim_unbound_capture_of_same_version() {
+    let h = Harness::new(Settings {
+        capture: CaptureMode::Direct,
+        ..fast_settings()
+    })
+    .await;
+    let mut original = NewTask::new(RequestSpec::new("http://127.0.0.1/old"));
+    original.paused = true;
+    let id = h.add_with(original).await;
+    h.wait_view(id, |v| !v.file_name.is_empty()).await;
+    assert!(matches!(
+        h.cmd(Command::AwaitLink { id, on: true }).await,
+        Reply::AwaitingLink { .. }
+    ));
+
+    let Reply::Task { task } = h
+        .cmd(Command::Capture {
+            capture: capture("http://127.0.0.1/new"),
+        })
+        .await
+    else {
+        panic!("unbound capture should proceed independently");
+    };
+    assert_ne!(task.id, id);
+    assert_eq!(h.get(id).await.unwrap().state, TaskState::Paused);
+}
+
+#[tokio::test(start_paused = true)]
+async fn await_link_reply_projects_only_a_safe_return_page() {
+    let h = Harness::new(fast_settings()).await;
+    let mut request = RequestSpec::new("http://127.0.0.1/file");
+    request.headers.push((
+        "Referer".into(),
+        ["http://127.0.0.1/page", "private=synthetic"].join("?"),
+    ));
+    let mut original = NewTask::new(request);
+    original.paused = true;
+    let id = h.add_with(original).await;
+    let Reply::AwaitingLink { page, .. } = h.cmd(Command::AwaitLink { id, on: true }).await else {
+        panic!("expected a waiting session");
+    };
+    assert!(
+        page.as_deref() == Some("http://127.0.0.1/page"),
+        "unsafe page projection"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_or_expire_during_manual_probe_preserves_original_task() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    for expired in [false, true] {
+        let h = Harness::new(fast_settings()).await;
+        let mut original = NewTask::new(RequestSpec::new("http://127.0.0.1/old"));
+        original.paused = true;
+        let id = h.add_with(original).await;
+        h.wait_view(id, |v| !v.file_name.is_empty()).await;
+        h.cmd(Command::AwaitLink { id, on: true }).await;
+
+        let gate = Arc::new(Notify::new());
+        let probe_count = h.http().probe_calls().len();
+        h.http()
+            .set_probe(ProbeScript::Gate(gate.clone(), probe_info(TaskKind::Http)));
+        let reply = tokio::join!(
+            h.cmd(Command::Relink {
+                id,
+                request: RequestSpec::new("http://127.0.0.1/replacement"),
+            }),
+            async {
+                h.wait_until_probe_calls(probe_count + 1).await;
+                if expired {
+                    tokio::time::advance(Duration::from_secs(601)).await;
+                } else {
+                    h.cmd(Command::AwaitLink { id, on: false }).await;
+                }
+                gate.notify_one();
+            }
+        )
+        .0;
+        assert!(
+            matches!(reply, Reply::Error { .. }),
+            "stale result committed"
+        );
+        let task = h.get(id).await.unwrap();
+        assert_eq!(task.url, "http://127.0.0.1/old");
+        assert_eq!(task.state, TaskState::Paused);
+    }
 }

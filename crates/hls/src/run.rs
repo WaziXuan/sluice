@@ -51,12 +51,15 @@ struct Checkpoint {
     /// Finished audio pieces, when there is a separate audio rendition.
     #[serde(default)]
     audio_done: Vec<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    relink_verified: bool,
 }
 
 /// State shared by every worker of one run. Pieces are numbered 0..n for the
 /// video stream and n.. for the optional audio stream, so one queue and one
 /// progress list cover both.
 struct Shared {
+    strict_relink: bool,
     client: reqwest::Client,
     /// Host that the browser's request went to: only it gets Cookie/Authorization.
     origin: Url,
@@ -168,35 +171,25 @@ pub async fn run(
         return Err(cancelled_error());
     }
 
-    let (initial, spec_headers) = origin_of(&job.request)?;
-    let initial_headers = build_headers(&spec_headers, &initial, Some(&initial), None);
-    let fetched = fetch_bytes(
-        client,
-        &initial,
-        &initial_headers,
-        playlist::MAX_PLAYLIST_BYTES,
-        "播放列表",
-        Some(&cancel),
-    )
-    .await?;
-    let final_url = fetched.final_url.clone();
-    let parsed = playlist::parse(&fetched.body, &final_url)?;
+    let ResolvedPlaylist {
+        video,
+        audio,
+        scope,
+        audio_only,
+        initial,
+        spec_headers,
+    } = resolve_playlist(client, &job.request, job.variant.as_deref(), &cancel).await?;
 
-    let (video, audio) = match parsed {
-        Playlist::Media(media) => (media, None),
-        Playlist::Master(master) => {
-            resolve_master(
-                client,
-                &master,
-                &initial,
-                &spec_headers,
-                job.variant.as_deref(),
-                &cancel,
-            )
-            .await?
-        }
-    };
-
+    let fingerprint = playlist_fingerprint(&video, audio.as_ref(), scope.as_deref());
+    let checkpoint = load_checkpoint(job.checkpoint.as_ref(), &fingerprint);
+    let strict_relink = job
+        .checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.get("relink_verified"))
+        .is_some_and(|flag| flag != false);
+    if strict_relink && checkpoint.is_none() {
+        return Err(relink_identity_changed());
+    }
     let part_dir = part_path(&job.target);
     let owner_file = part_dir.join(".sluice-owner");
     let expected_owner = job.id.0.to_string();
@@ -235,15 +228,11 @@ pub async fn run(
         }
     }
 
-    let fingerprint = match &audio {
-        Some(audio) => format!("{}:{}", video.fingerprint(), audio.fingerprint()),
-        None => video.fingerprint(),
-    };
-    let checkpoint = load_checkpoint(job.checkpoint.as_ref(), &fingerprint);
     let connections = job.connections.clamp(1, 32) as usize;
     let total_keys = video.keys.len();
     let audio_keys = audio.as_ref().map_or(0, |a| a.keys.len());
     let shared = Arc::new(Shared {
+        strict_relink,
         client: client.clone(),
         origin: initial,
         spec_headers,
@@ -287,15 +276,19 @@ pub async fn run(
         Some(_) => Some(stream_files(&shared, true)?),
         None => None,
     };
-    let produced = join::join(
-        &part_dir,
-        video_files,
-        audio_files,
-        ffmpeg,
-        job.remux_mp4,
-        &cancel,
-    )
-    .await?;
+    let produced = if audio_only {
+        join::join_audio_only(&part_dir, video_files, ffmpeg, &cancel).await?
+    } else {
+        join::join(
+            &part_dir,
+            video_files,
+            audio_files,
+            ffmpeg,
+            job.remux_mp4,
+            &cancel,
+        )
+        .await?
+    };
 
     let final_path = publish_unique(&produced.file, &job.target, produced.ext).await?;
     let bytes = tokio::fs::metadata(&final_path)
@@ -321,36 +314,142 @@ pub async fn run(
     })
 }
 
-async fn resolve_master(
+struct ResolvedPlaylist {
+    video: MediaPlaylist,
+    audio: Option<MediaPlaylist>,
+    scope: Option<String>,
+    audio_only: bool,
+    initial: Url,
+    spec_headers: Vec<(String, String)>,
+}
+
+async fn resolve_playlist(
     client: &reqwest::Client,
-    master: &playlist::MasterPlaylist,
-    origin: &Url,
-    spec_headers: &[(String, String)],
+    request: &sluice_core::RequestSpec,
     variant: Option<&str>,
     cancel: &CancellationToken,
-) -> Result<(MediaPlaylist, Option<MediaPlaylist>)> {
-    let chosen = match variant {
-        None => master.variants.first(),
-        Some(id) => master
-            .variants
-            .get(id.parse::<usize>().unwrap_or(usize::MAX)),
+) -> Result<ResolvedPlaylist> {
+    let (initial, spec_headers) = origin_of(request)?;
+    let initial_headers = build_headers(&spec_headers, &initial, Some(&initial), None);
+    let fetched = fetch_bytes(
+        client,
+        &initial,
+        &initial_headers,
+        playlist::MAX_PLAYLIST_BYTES,
+        "播放列表",
+        Some(cancel),
+    )
+    .await?;
+    let final_url = fetched.final_url.clone();
+    let parsed = playlist::parse(&fetched.body, &final_url)?;
+
+    let (video, audio, scope, audio_only) = match parsed {
+        Playlist::Media(media) if variant.is_none() => (media, None, None, false),
+        Playlist::Media(_) => return Err(crate::tracks::stale_selection()),
+        Playlist::Master(master) => {
+            let version = variant
+                .filter(|id| id.starts_with("v1:"))
+                .map(|_| crate::tracks::master_version(&final_url, &fetched.body));
+            let selection = crate::tracks::select(&master, variant, version.as_deref())?;
+            let audio_only = selection.audio_only;
+            let (video, audio, scope) = resolve_master(
+                client,
+                selection,
+                &final_url,
+                &initial,
+                &spec_headers,
+                cancel,
+            )
+            .await?;
+            (video, audio, Some(scope), audio_only)
+        }
+    };
+
+    Ok(ResolvedPlaylist {
+        video,
+        audio,
+        scope,
+        audio_only,
+        initial,
+        spec_headers,
+    })
+}
+
+pub(crate) async fn check_relink(
+    client: &reqwest::Client,
+    request: &sluice_core::RequestSpec,
+    variant: Option<&str>,
+    checkpoint: &serde_json::Value,
+    cancel: &CancellationToken,
+) -> Result<serde_json::Value> {
+    let selected = resolve_playlist(client, request, variant, cancel).await?;
+    let expected = playlist_fingerprint(
+        &selected.video,
+        selected.audio.as_ref(),
+        selected.scope.as_deref(),
+    );
+    let mut verified =
+        load_checkpoint(Some(checkpoint), &expected).ok_or_else(relink_identity_changed)?;
+    verified.relink_verified = true;
+    serde_json::to_value(verified).map_err(|_| relink_identity_changed())
+}
+
+fn playlist_fingerprint(
+    video: &MediaPlaylist,
+    audio: Option<&MediaPlaylist>,
+    scope: Option<&str>,
+) -> String {
+    let mut fingerprint = video.fingerprint();
+    if let Some(audio) = audio {
+        fingerprint.push(':');
+        fingerprint.push_str(&audio.fingerprint());
     }
-    .ok_or_else(|| {
-        Error::new(
+    if let Some(scope) = scope {
+        fingerprint.push(':');
+        fingerprint.push_str(scope);
+    }
+    fingerprint
+}
+
+async fn resolve_master(
+    client: &reqwest::Client,
+    selection: crate::tracks::Selection<'_>,
+    master_url: &Url,
+    origin: &Url,
+    spec_headers: &[(String, String)],
+    cancel: &CancellationToken,
+) -> Result<(MediaPlaylist, Option<MediaPlaylist>, String)> {
+    use crate::tracks::{checkpoint_scope, external_audio};
+
+    let chosen = selection.variant;
+    let audio_url = external_audio(selection.track, chosen)?;
+    let mut scope = checkpoint_scope(master_url, selection.index, chosen, selection.track);
+    if selection.explicit
+        && (audio_url.is_some_and(|url| url.origin() != master_url.origin())
+            || (!selection.audio_only && chosen.uri.origin() != master_url.origin()))
+    {
+        return Err(Error::new(
             ErrorKind::InvalidInput,
-            "无法下载：指定的清晰度不存在于播放列表中",
-        )
-    })?;
+            "无法选择：子播放列表与主播放列表不同源",
+        ));
+    }
+    if selection.audio_only {
+        scope.push_str(":audio-only");
+        let url = audio_url.ok_or_else(crate::tracks::stale_selection)?;
+        let headers = build_headers(spec_headers, url, Some(origin), None);
+        let audio = fetch_media_playlist(client, url, &headers, Some(cancel)).await?;
+        return Ok((audio, None, scope));
+    }
     let video_headers = build_headers(spec_headers, &chosen.uri, Some(origin), None);
     let video = fetch_media_playlist(client, &chosen.uri, &video_headers, Some(cancel)).await?;
-    let audio = match master.audio_playlist_uri(chosen) {
+    let audio = match audio_url {
         Some(audio_url) => {
-            let audio_headers = build_headers(spec_headers, &audio_url, Some(origin), None);
-            Some(fetch_media_playlist(client, &audio_url, &audio_headers, Some(cancel)).await?)
+            let audio_headers = build_headers(spec_headers, audio_url, Some(origin), None);
+            Some(fetch_media_playlist(client, audio_url, &audio_headers, Some(cancel)).await?)
         }
         None => None,
     };
-    Ok((video, audio))
+    Ok((video, audio, scope))
 }
 
 // ---------------------------------------------------------------------------
@@ -361,6 +460,39 @@ fn load_checkpoint(value: Option<&serde_json::Value>, fingerprint: &str) -> Opti
     let checkpoint: Checkpoint = serde_json::from_value(value.clone()).ok()?;
     (checkpoint.v == CHECKPOINT_VERSION && checkpoint.fingerprint == fingerprint)
         .then_some(checkpoint)
+}
+
+/// Verifies a relinked HLS playlist against an existing checkpoint before
+/// touching the `.part` folder. Any sequence, segment, key, map or variant
+/// change fails with `ErrorKind::RemoteChanged` so saved pieces remain intact.
+pub fn verify_relink_identity(
+    value: Option<&serde_json::Value>,
+    video: &playlist::MediaPlaylist,
+    audio: Option<&playlist::MediaPlaylist>,
+) -> Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let Ok(checkpoint) = serde_json::from_value::<Checkpoint>(value.clone()) else {
+        return Ok(());
+    };
+    if checkpoint.v != CHECKPOINT_VERSION {
+        return Ok(());
+    }
+    if checkpoint.done.is_empty() && checkpoint.audio_done.is_empty() {
+        return Ok(());
+    }
+    if checkpoint.fingerprint != playlist_fingerprint(video, audio, None) {
+        return Err(relink_identity_changed());
+    }
+    Ok(())
+}
+
+fn relink_identity_changed() -> Error {
+    Error::new(
+        ErrorKind::RemoteChanged,
+        "无法继续下载：播放列表序列或分片已改变，已保留原进度",
+    )
 }
 
 /// Reconciles the part folder with the checkpoint. A missing, unreadable or
@@ -478,6 +610,7 @@ async fn save_checkpoint(
         fingerprint: fingerprint.to_string(),
         done: done_video,
         audio_done: done_audio,
+        relink_verified: shared.strict_relink,
     };
     if let Ok(value) = serde_json::to_value(&checkpoint) {
         // A failed save only costs re-downloading a few pieces on resume.
@@ -1172,6 +1305,7 @@ mod tests {
             fingerprint: "abc".into(),
             done: vec![0, 2],
             audio_done: vec![1],
+            relink_verified: false,
         };
         let value = serde_json::to_value(&checkpoint).expect("json");
         assert_eq!(
@@ -1184,5 +1318,115 @@ mod tests {
         assert_eq!(load_checkpoint(Some(&garbage), "abc"), None);
         let older = serde_json::json!({"v": 0, "fingerprint": "abc", "done": []});
         assert_eq!(load_checkpoint(Some(&older), "abc"), None);
+    }
+
+    #[test]
+    fn hls_relink_rejects_sequence_or_segment_change_before_touching_part() {
+        let v1 = playlist::parse(
+            b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,\na.ts?token=s1\n#EXTINF:2.0,\nb.ts?token=s1\n#EXT-X-ENDLIST\n",
+            &Url::parse("http://127.0.0.1/live/index.m3u8?token=s1").unwrap(),
+        )
+        .unwrap();
+        let v1_new_token = playlist::parse(
+            b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,\na.ts?token=s2\n#EXTINF:2.0,\nb.ts?token=s2\n#EXT-X-ENDLIST\n",
+            &Url::parse("http://127.0.0.1/live/index.m3u8?token=s2").unwrap(),
+        )
+        .unwrap();
+        let v2_seq = playlist::parse(
+            b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:2.0,\na.ts?token=s2\n#EXTINF:2.0,\nb.ts?token=s2\n#EXT-X-ENDLIST\n",
+            &Url::parse("http://127.0.0.1/live/index.m3u8?token=s2").unwrap(),
+        )
+        .unwrap();
+        let (Playlist::Media(m1), Playlist::Media(m1t), Playlist::Media(m2)) =
+            (v1, v1_new_token, v2_seq)
+        else {
+            panic!("expected media playlists");
+        };
+        let fp = m1.fingerprint();
+        let cp = serde_json::json!({
+            "v": CHECKPOINT_VERSION,
+            "fingerprint": fp,
+            "done": [0],
+            "audio_done": [],
+        });
+        assert!(verify_relink_identity(Some(&cp), &m1t, None).is_ok());
+        let err = verify_relink_identity(Some(&cp), &m2, None).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::RemoteChanged);
+        assert!(err.message.starts_with("无法"));
+        assert!(!err.message.contains("s2"));
+    }
+
+    #[tokio::test]
+    async fn relink_preflight_checks_selected_checkpoint_without_fetching_pieces() {
+        use sluice_testserver::{Route, TestServer};
+
+        let server = TestServer::start().await;
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=200\nhigh.m3u8\n";
+        let media = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2,\npart.ts\n#EXT-X-ENDLIST\n";
+        for (path, body) in [
+            ("/master.m3u8", master),
+            ("/high.m3u8", media),
+            ("/low.m3u8", media),
+        ] {
+            server.set(
+                path,
+                Route {
+                    body: body.into(),
+                    ..Route::default()
+                },
+            );
+        }
+        let master_url = Url::parse(&server.url("/master.m3u8")).unwrap();
+        let playlist::Playlist::Master(parsed) =
+            playlist::parse(master.as_bytes(), &master_url).unwrap()
+        else {
+            panic!("expected master");
+        };
+        let selected = crate::tracks::select(&parsed, None, None).unwrap();
+        let scope = crate::tracks::checkpoint_scope(
+            &master_url,
+            selected.index,
+            selected.variant,
+            selected.track,
+        );
+        let playlist::Playlist::Media(parsed) = playlist::parse(
+            media.as_bytes(),
+            &Url::parse(&server.url("/high.m3u8")).unwrap(),
+        )
+        .unwrap() else {
+            panic!("expected media");
+        };
+        let checkpoint = serde_json::json!({
+            "v": CHECKPOINT_VERSION,
+            "fingerprint": format!("{}:{scope}", parsed.fingerprint()),
+            "done": [0],
+            "audio_done": [],
+        });
+
+        let engine =
+            crate::HlsEngine::new(reqwest::Client::builder().no_proxy().build().unwrap(), None);
+        let request = sluice_core::RequestSpec::new(master_url.as_str());
+        let cancel = CancellationToken::new();
+        let verifier: &dyn sluice_core::Engine = &engine;
+        let verified = verifier
+            .preflight_relink(&request, None, &checkpoint, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(verified["relink_verified"], true);
+        assert_eq!(verified["done"], checkpoint["done"]);
+
+        server.set(
+            "/high.m3u8",
+            Route {
+                body: media.replace("SEQUENCE:10", "SEQUENCE:11").into(),
+                ..Route::default()
+            },
+        );
+        let error = engine
+            .check_relink(&request, None, &checkpoint, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::RemoteChanged);
+        assert_eq!(server.seen().len(), 4);
     }
 }

@@ -170,6 +170,8 @@ impl Actor {
                 return Err(not_found(id));
             };
             task.record.probe = Some(info.clone());
+            task.bump_rev();
+            self.relinks.on_revision_changed(id, task.rev);
             if task.auto_kind {
                 task.record.view.kind = info.kind;
             }
@@ -470,6 +472,7 @@ impl Actor {
             return;
         }
         self.shutting_down = true;
+        let _ = self.relinks.on_restart();
         self.shutdown_deadline = Some(Instant::now() + SHUTDOWN_BUDGET);
         let ids = self.order.clone();
         for id in ids {
@@ -556,6 +559,7 @@ impl Actor {
             return;
         };
         if raced {
+            self.clear_queue_preference(id);
             self.force_view(id);
             self.persist(id);
             return;

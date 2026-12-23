@@ -1,0 +1,1127 @@
+{
+  "$comment": "Shared automatic takeover outcomes. The browser supplies the request safety and Alt checks, and the manager supplies the final size filter. Both test runners execute the site policy and compare every field.",
+  "pauseMs": 900000,
+  "clockSkewMs": 5000,
+  "rows": [
+    {
+      "name": "global-ask",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "ask",
+        "ruleSource": "global",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "global-direct",
+      "input": {
+        "globalMode": "direct",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "direct",
+        "ruleSource": "global",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "global-off",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "global-off"
+      }
+    },
+    {
+      "name": "site-browser-ask",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "browser",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": true,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "site",
+        "bypassReason": "site-browser"
+      }
+    },
+    {
+      "name": "site-browser-global-direct",
+      "input": {
+        "globalMode": "direct",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "browser",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": true,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "site",
+        "bypassReason": "site-browser"
+      }
+    },
+    {
+      "name": "site-browser-no-override",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "browser",
+        "originKnown": true,
+        "overrideSupported": false,
+        "hasSiteDeny": true,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "site",
+        "bypassReason": "site-browser"
+      }
+    },
+    {
+      "name": "site-browser-global-off",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "browser",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": true,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "global-off"
+      }
+    },
+    {
+      "name": "site-direct-ask",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "direct",
+        "ruleSource": "site",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "site-direct-direct",
+      "input": {
+        "globalMode": "direct",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "direct",
+        "ruleSource": "site",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "site-direct-no-override",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": false,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "ask",
+        "ruleSource": "global",
+        "bypassReason": "override-unsupported"
+      }
+    },
+    {
+      "name": "site-direct-no-override-global-direct",
+      "input": {
+        "globalMode": "direct",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": false,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "direct",
+        "ruleSource": "global",
+        "bypassReason": "override-unsupported"
+      }
+    },
+    {
+      "name": "site-direct-global-off",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "global-off"
+      }
+    },
+    {
+      "name": "site-ask-direct",
+      "input": {
+        "globalMode": "direct",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "ask",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "ask",
+        "ruleSource": "site",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "site-ask-ask",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "ask",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "ask",
+        "ruleSource": "site",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "site-ask-no-override",
+      "input": {
+        "globalMode": "direct",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "ask",
+        "originKnown": true,
+        "overrideSupported": false,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "direct",
+        "ruleSource": "global",
+        "bypassReason": "override-unsupported"
+      }
+    },
+    {
+      "name": "site-ask-global-off",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "ask",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "global-off"
+      }
+    },
+    {
+      "name": "no-consent-ask",
+      "input": {
+        "globalMode": "ask",
+        "consent": false,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "no-consent"
+      }
+    },
+    {
+      "name": "no-consent-direct-rule",
+      "input": {
+        "globalMode": "ask",
+        "consent": false,
+        "altHeld": false,
+        "pause": null,
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "no-consent"
+      }
+    },
+    {
+      "name": "no-consent-browser-rule",
+      "input": {
+        "globalMode": "ask",
+        "consent": false,
+        "altHeld": false,
+        "pause": null,
+        "rule": "browser",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": true,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "no-consent"
+      }
+    },
+    {
+      "name": "no-consent-pause",
+      "input": {
+        "globalMode": "ask",
+        "consent": false,
+        "altHeld": false,
+        "pause": {
+          "setAt": 2000,
+          "until": 902000
+        },
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 2500
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "no-consent"
+      }
+    },
+    {
+      "name": "no-consent-alt",
+      "input": {
+        "globalMode": "ask",
+        "consent": false,
+        "altHeld": true,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "no-consent"
+      }
+    },
+    {
+      "name": "alt-ask",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": true,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "alt"
+      }
+    },
+    {
+      "name": "alt-direct-rule",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": true,
+        "pause": null,
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "alt"
+      }
+    },
+    {
+      "name": "alt-global-off",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": true,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "alt"
+      }
+    },
+    {
+      "name": "alt-global-direct",
+      "input": {
+        "globalMode": "direct",
+        "consent": true,
+        "altHeld": true,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "alt"
+      }
+    },
+    {
+      "name": "pause-ask",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "setAt": 2000,
+          "until": 902000
+        },
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 2500
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "temporary-pause",
+        "bypassReason": "pause"
+      }
+    },
+    {
+      "name": "pause-direct-rule",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "setAt": 2000,
+          "until": 902000
+        },
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 2500
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "temporary-pause",
+        "bypassReason": "pause"
+      }
+    },
+    {
+      "name": "pause-global-off",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "setAt": 2000,
+          "until": 902000
+        },
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 2500
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "global-off"
+      }
+    },
+    {
+      "name": "pause-expired-direct-rule",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "setAt": 2000,
+          "until": 902000
+        },
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 902000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "direct",
+        "ruleSource": "site",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "pause-last-ms-direct-rule",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "setAt": 2000,
+          "until": 902000
+        },
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 901999
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "temporary-pause",
+        "bypassReason": "pause"
+      }
+    },
+    {
+      "name": "pause-expired-ask",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "setAt": 2000,
+          "until": 902000
+        },
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 902000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "ask",
+        "ruleSource": "global",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "pause-too-long-dropped",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "setAt": 2000,
+          "until": 9002000
+        },
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 2500
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "direct",
+        "ruleSource": "site",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "pause-missing-setat",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "until": 902000
+        },
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 2500
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "ask",
+        "ruleSource": "global",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "pause-rollback-far",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "setAt": 2000000,
+          "until": 2900000
+        },
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 2500
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "direct",
+        "ruleSource": "site",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "pause-negative",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": {
+          "setAt": 1,
+          "until": -5
+        },
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 2500
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "ask",
+        "ruleSource": "global",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "unknown-follows-global",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": false,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "ask",
+        "ruleSource": "global",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "unknown-global-direct",
+      "input": {
+        "globalMode": "direct",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": false,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "direct",
+        "ruleSource": "global",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "unknown-ask-with-deny",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": false,
+        "overrideSupported": true,
+        "hasSiteDeny": true,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "origin-unknown-restricted"
+      }
+    },
+    {
+      "name": "unknown-direct-with-deny",
+      "input": {
+        "globalMode": "direct",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": false,
+        "overrideSupported": true,
+        "hasSiteDeny": true,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "origin-unknown-restricted"
+      }
+    },
+    {
+      "name": "unknown-global-off-with-deny",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": false,
+        "overrideSupported": true,
+        "hasSiteDeny": true,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "global-off"
+      }
+    },
+    {
+      "name": "07B-post",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "download": {
+          "method": "POST"
+        }
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "safety"
+      }
+    },
+    {
+      "name": "07B-post-with-site-direct",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "download": {
+          "method": "POST"
+        }
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "safety"
+      }
+    },
+    {
+      "name": "07B-incognito",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "download": {
+          "incognito": true
+        }
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "safety"
+      }
+    },
+    {
+      "name": "07B-extension-initiated",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "download": {
+          "byExtensionId": "self"
+        }
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "safety"
+      }
+    },
+    {
+      "name": "07B-small-file",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "size": 99,
+        "minBytes": 100
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "filter"
+      }
+    },
+    {
+      "name": "07B-small-file-site-direct",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "direct",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "size": 99,
+        "minBytes": 100
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "filter"
+      }
+    },
+    {
+      "name": "07B-small-file-site-browser",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "browser",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": true,
+        "now": 3000,
+        "size": 99,
+        "minBytes": 100
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "site",
+        "bypassReason": "site-browser"
+      }
+    },
+    {
+      "name": "07B-small-file-global-off",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "size": 99,
+        "minBytes": 100
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "off",
+        "ruleSource": "global",
+        "bypassReason": "global-off"
+      }
+    },
+    {
+      "name": "07B-unknown-size",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "minBytes": 100
+      },
+      "expected": {
+        "take": true,
+        "effectiveMode": "ask",
+        "ruleSource": "global",
+        "bypassReason": null
+      }
+    },
+    {
+      "name": "07B-unknown-size-site-browser",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "browser",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": true,
+        "now": 3000,
+        "minBytes": 100
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "site",
+        "bypassReason": "site-browser"
+      }
+    },
+    {
+      "name": "07B-post-alt",
+      "input": {
+        "globalMode": "ask",
+        "consent": true,
+        "altHeld": true,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "download": {
+          "method": "POST"
+        }
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "safety"
+      }
+    },
+    {
+      "name": "07B-post-global-off",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": false,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000,
+        "download": {
+          "method": "POST"
+        }
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "safety"
+      }
+    },
+    {
+      "name": "07B-alt-global-off",
+      "input": {
+        "globalMode": "off",
+        "consent": true,
+        "altHeld": true,
+        "pause": null,
+        "rule": "follow",
+        "originKnown": true,
+        "overrideSupported": true,
+        "hasSiteDeny": false,
+        "now": 3000
+      },
+      "expected": {
+        "take": false,
+        "effectiveMode": "browser",
+        "ruleSource": "global",
+        "bypassReason": "alt"
+      }
+    }
+  ]
+}

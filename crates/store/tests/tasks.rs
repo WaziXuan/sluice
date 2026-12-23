@@ -550,3 +550,291 @@ fn remove_task_deletes_its_file() {
     // Removing an unknown task is not an error.
     store.remove_task(TaskId(1)).unwrap();
 }
+
+#[test]
+fn queue_priority_documents_are_compatible_in_both_directions() {
+    #[derive(serde::Deserialize, serde::Serialize, PartialEq, Debug)]
+    struct LegacyTaskDoc {
+        version: u64,
+        view: TaskView,
+        request_enc: String,
+        probe: Option<ProbeInfo>,
+        variant: Option<String>,
+        checkpoint: Option<serde_json::Value>,
+        wish: Wish,
+    }
+
+    let temp = TempDir::new().unwrap();
+    let store = Store::open(temp.path().to_owned()).unwrap();
+    let task = sample_record(1);
+    let id = task.view.id;
+    let path = temp.path().join("tasks/1.json");
+    store.save_task(&task).unwrap();
+    let legacy: LegacyTaskDoc = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(!store.queue_priority(id));
+
+    store.save_task_with_priority(&task, Some(true)).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let new: LegacyTaskDoc = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(new.version, legacy.version);
+    assert_eq!(new.view, legacy.view);
+    assert_eq!(new.probe, legacy.probe);
+    assert_eq!(new.variant, legacy.variant);
+    assert_eq!(new.checkpoint, legacy.checkpoint);
+    assert_eq!(new.wish, legacy.wish);
+    assert!(
+        sluice_store::unseal(&new.request_enc).unwrap()
+            == sluice_store::unseal(&legacy.request_enc).unwrap()
+    );
+    store.save(id, json!({"offset": 10})).unwrap();
+    assert!(store.queue_priority(id));
+
+    let new: LegacyTaskDoc = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(&new).unwrap()).unwrap();
+    let restored = store.load_tasks().unwrap().remove(0);
+    assert_eq!(restored.view.id, id);
+    assert_eq!(restored.checkpoint, Some(json!({"offset": 10})));
+    assert!(!store.queue_priority(id));
+}
+
+#[test]
+fn correlation_index_prunes_and_corruption_does_not_lose_tasks() {
+    use sluice_store::{
+        CORRELATION_TTL_MS, CorrelationDisposition, CorrelationRecord, MAX_STORED_CORRELATIONS,
+    };
+    let temp = TempDir::new().unwrap();
+    let store = Store::open(temp.path().to_owned()).unwrap();
+    let mut task = sample_record(1);
+    task.view.state = TaskState::Done;
+    store.save_task(&task).unwrap();
+    for i in 0..=MAX_STORED_CORRELATIONS as u64 {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&i.to_le_bytes());
+        store
+            .put_correlation(CorrelationRecord {
+                key,
+                request: [2; 32],
+                task: task.view.id,
+                disposition: CorrelationDisposition::Accepted,
+                created_ms: i,
+            })
+            .unwrap();
+    }
+    let rows = store.correlations(MAX_STORED_CORRELATIONS as u64).unwrap();
+    assert_eq!(rows.len(), MAX_STORED_CORRELATIONS);
+    assert!(rows.iter().all(|row| row.created_ms != 0));
+    assert!(
+        store
+            .correlations(CORRELATION_TTL_MS + MAX_STORED_CORRELATIONS as u64)
+            .unwrap()
+            .is_empty()
+    );
+
+    fs::write(temp.path().join("correlations.json"), b"{").unwrap();
+    assert!(store.correlations(0).unwrap().is_empty());
+    assert_eq!(store.load_tasks().unwrap().len(), 1);
+}
+
+#[test]
+fn malformed_and_oversized_indexes_leave_tasks_intact() {
+    let temp = TempDir::new().unwrap();
+    let store = Store::open(temp.path().to_owned()).unwrap();
+    let task = sample_record(1);
+    store.save_task(&task).unwrap();
+    for name in [
+        "correlations.json",
+        "batch-ledger.json",
+        "relink-sessions.json",
+    ] {
+        for bytes in [Vec::new(), b"{".to_vec(), b"invalid".to_vec()] {
+            fs::write(temp.path().join(name), bytes).unwrap();
+            assert!(store.correlations(100).unwrap().is_empty());
+            assert!(store.batch_rows().unwrap().unwrap_or_default().is_empty());
+            assert!(store.relink_sessions().unwrap().is_empty());
+            assert_eq!(store.load_tasks().unwrap().len(), 1);
+        }
+        // Start with a valid nonempty index; trailing whitespace counts toward
+        // the byte limit even though serde accepts it.
+        let row = match name {
+            "correlations.json" => serde_json::to_value(sluice_store::CorrelationRecord {
+                key: [7; 32],
+                request: [8; 32],
+                task: task.view.id,
+                disposition: sluice_store::CorrelationDisposition::Accepted,
+                created_ms: 100,
+            })
+            .unwrap(),
+            "batch-ledger.json" => serde_json::to_value(sluice_store::BatchRowRecord {
+                batch: [9; 16],
+                row: 1,
+                outcome: sluice_store::BatchRowOutcome::Created(task.view.id),
+            })
+            .unwrap(),
+            _ => serde_json::to_value(sluice_store::RelinkRecord {
+                reference: [4; 32],
+                task: task.view.id,
+                identity: [9; 32],
+                created_ms: 100,
+                deadline_ms: 120,
+                origin: None,
+                tab: None,
+                restart_lost: false,
+            })
+            .unwrap(),
+        };
+        let mut bytes = serde_json::to_vec(&json!({"version":1,"rows":[row]})).unwrap();
+        bytes.resize(4 * 1024 * 1024 + 1, b' ');
+        fs::write(temp.path().join(name), bytes).unwrap();
+        assert!(store.correlations(100).unwrap().is_empty());
+        assert!(store.batch_rows().unwrap().unwrap_or_default().is_empty());
+        assert!(store.relink_sessions().unwrap().is_empty());
+        assert_eq!(store.load_tasks().unwrap().len(), 1);
+        if name == "batch-ledger.json" {
+            assert!(store.batch_rows().unwrap().is_none());
+        }
+        fs::remove_file(temp.path().join(name)).unwrap();
+    }
+}
+
+#[test]
+fn correlation_prune_preserves_active_tasks_and_orders_ties() {
+    use sluice_store::{
+        CORRELATION_TTL_MS, CorrelationDisposition, CorrelationRecord, MAX_STORED_CORRELATIONS,
+    };
+    let temp = TempDir::new().unwrap();
+    let store = Store::open(temp.path().to_owned()).unwrap();
+    let mut active = sample_record(1);
+    active.view.state = TaskState::Probing;
+    let mut done = sample_record(2);
+    done.view.state = TaskState::Done;
+    store.save_task(&active).unwrap();
+    store.save_task(&done).unwrap();
+    let row = |number: usize, task: TaskId, created_ms| {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&(number as u64).to_be_bytes());
+        CorrelationRecord {
+            key,
+            request: [0; 32],
+            task,
+            disposition: CorrelationDisposition::Accepted,
+            created_ms,
+        }
+    };
+    let now = CORRELATION_TTL_MS + 100;
+    let protected = row(0, active.view.id, 1);
+    let mut rows = vec![protected];
+    rows.extend(
+        (1..=MAX_STORED_CORRELATIONS)
+            .rev()
+            .map(|n| row(n, done.view.id, now)),
+    );
+    fs::write(
+        temp.path().join("correlations.json"),
+        serde_json::to_vec(&json!({"version":1,"rows":rows})).unwrap(),
+    )
+    .unwrap();
+    let kept = store.correlations(now).unwrap();
+    assert_eq!(kept.len(), MAX_STORED_CORRELATIONS);
+    assert!(kept.contains(&protected));
+    assert!(!kept.contains(&row(1, done.view.id, now)));
+    assert!(kept.contains(&row(2, done.view.id, now)));
+    store.prune_correlations(now, |_| true).unwrap();
+    assert_eq!(kept, store.correlations(now).unwrap());
+}
+
+#[test]
+fn clock_rollback_does_not_expire_a_correlation_early() {
+    use sluice_store::{CORRELATION_TTL_MS, CorrelationDisposition, CorrelationRecord};
+    let temp = TempDir::new().unwrap();
+    let store = Store::open(temp.path().to_owned()).unwrap();
+    let mut task = sample_record(1);
+    task.view.state = TaskState::Done;
+    store.save_task(&task).unwrap();
+    let row = CorrelationRecord {
+        key: [1; 32],
+        request: [2; 32],
+        task: task.view.id,
+        disposition: CorrelationDisposition::Accepted,
+        created_ms: 1000,
+    };
+    store.put_correlation(row).unwrap();
+    store.prune_correlations(500, |_| true).unwrap();
+    assert_eq!(store.correlations(500).unwrap(), [row]);
+    assert!(
+        store
+            .correlations(1000 + CORRELATION_TTL_MS)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.correlations(500).unwrap().is_empty());
+}
+
+#[test]
+fn concurrent_store_instances_publish_complete_index_documents() {
+    use sluice_store::{
+        BatchRowOutcome, BatchRowRecord, CorrelationDisposition, CorrelationRecord, RelinkRecord,
+    };
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let stores = [
+        Store::open(root.to_owned()).unwrap(),
+        Store::open(root.to_owned()).unwrap(),
+    ];
+    let read_doc = |name| {
+        let bytes = fs::read(root.join(name)).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["version"], 1);
+        assert!(doc["rows"].as_array().is_some_and(|rows| !rows.is_empty()));
+    };
+    let barrier = Barrier::new(3);
+    std::thread::scope(|scope| {
+        for (index, store) in stores.iter().enumerate() {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let tag = index as u8 + 1;
+                let task = TaskId(u64::from(tag));
+                let write = || {
+                    store
+                        .put_correlation(CorrelationRecord {
+                            key: [tag; 32],
+                            request: [tag; 32],
+                            task,
+                            disposition: CorrelationDisposition::Accepted,
+                            created_ms: 10,
+                        })
+                        .unwrap();
+                    store
+                        .put_batch_row(BatchRowRecord {
+                            batch: [tag; 16],
+                            row: 1,
+                            outcome: BatchRowOutcome::Created(task),
+                        })
+                        .unwrap();
+                    store
+                        .save_relink_sessions(vec![RelinkRecord {
+                            reference: [tag; 32],
+                            task,
+                            identity: [tag; 32],
+                            created_ms: 10,
+                            deadline_ms: 100,
+                            origin: None,
+                            tab: None,
+                            restart_lost: false,
+                        }])
+                        .unwrap();
+                };
+                write();
+                barrier.wait();
+                for _ in 0..12 {
+                    write();
+                }
+            });
+        }
+        barrier.wait();
+        for _ in 0..64 {
+            read_doc("correlations.json");
+            read_doc("batch-ledger.json");
+            read_doc("relink-sessions.json");
+        }
+    });
+}

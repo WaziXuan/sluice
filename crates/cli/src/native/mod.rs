@@ -1,14 +1,19 @@
 //! Chrome native messaging framing and command forwarding for `sluice-host`.
-//! Only `hello`, `capture`, `get` and `show_window` are forwarded.
+//! `hello`, `capture`, `get` and `show_window` are forwarded; `summary`,
+//! `summaries`, `task_action` and the read-only `diag` are answered here.
 
+mod diag;
 mod io;
+mod summary;
 
 #[cfg(test)]
 mod tests;
 
+pub use summary::{MAX_BATCH, TaskSummary, derive_task_ref, sanitize_name, summary_from_task};
+
 pub use io::{
-    Host, MAX_INCOMING, MAX_OUTGOING, encode_json, origin_allowed, read_frame, read_frame_from,
-    safe_http_url, write_frame,
+    HOST_FEATURES, Host, MAX_INCOMING, MAX_OUTGOING, encode_json, origin_allowed, read_frame,
+    read_frame_from, safe_http_url, write_frame,
 };
 
 /// What to do after a frame was handled.

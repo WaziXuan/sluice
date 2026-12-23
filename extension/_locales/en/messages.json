@@ -1,37 +1,676 @@
 {
-  "extName": { "message": "Sluice Download Helper" },
-  "extDescription": { "message": "Hand browser downloads and page video or audio to Sluice." },
-  "actionTitle": { "message": "Sluice" },
-  "typeHls": { "message": "HLS" },
-  "typeVideo": { "message": "Video" },
-  "typeAudio": { "message": "Audio" },
-  "download": { "message": "Download" },
-  "downloadWith": { "message": "Download with Sluice" },
-  "protected": { "message": "Protected" },
-  "protectedHint": { "message": "This content is DRM protected and cannot be downloaded" },
-  "qualityLabel": { "message": "Quality" },
-  "empty": { "message": "No downloadable media found on this page" },
-  "sendOk": { "message": "Sent to Sluice" },
-  "sendFail": { "message": "Could not hand over to Sluice; the download may not have started" },
-  "hostMissing": { "message": "Could not reach Sluice. Check that the background app is running" },
-  "panelLabel": { "message": "Sluice" },
-  "panelHide": { "message": "Hide button" },
-  "showButton": { "message": "Show page button" },
-  "welcomeIntro": { "message": "Hands Chrome downloads and the video and audio on web pages to Sluice on this computer. The Sluice desktop app has to be installed." },
-  "welcomeUses": { "message": "What it uses for this" },
-  "welcomeRequests": { "message": "Requests made by the pages you open: address, referring page, file type and size, to find downloads and media." },
-  "welcomeCookies": { "message": "Cookies of the download address, which can include sign-ins, so that files behind a sign-in can be downloaded." },
-  "welcomePlaylists": { "message": "The contents of video playlists, to show the quality and to recognise protected video." },
-  "welcomeWhere": { "message": "Where it goes" },
-  "welcomeLocal": { "message": "Only to Sluice on this computer, which downloads from the site that has the file. Nothing is sent to the developer of Sluice. There are no ads or analytics. Downloads in incognito windows are left alone." },
-  "welcomeAllow": { "message": "Agree and turn on" },
-  "welcomeRefuse": { "message": "Not now" },
-  "welcomeStop": { "message": "Turn off and clear records" },
-  "welcomeOn": { "message": "Turned on. You can close this page." },
-  "welcomeOff": { "message": "Turned off. The extension does not look at pages or take over downloads." },
-  "welcomeInstall": { "message": "Get the Sluice desktop app" },
-  "welcomePolicy": { "message": "Privacy policy" },
-  "needsConsent": { "message": "Before turning it on, see which data Sluice uses" },
-  "needsConsentOpen": { "message": "Show me" },
-  "privacy": { "message": "Privacy and turning off" }
+  "extName": {
+    "message": "Sluice Download Helper"
+  },
+  "extDescription": {
+    "message": "Hand browser downloads and page video or audio to Sluice."
+  },
+  "actionTitle": {
+    "message": "Sluice"
+  },
+  "typeHls": {
+    "message": "Streaming video"
+  },
+  "typeVideo": {
+    "message": "Video"
+  },
+  "typeAudio": {
+    "message": "Audio"
+  },
+  "download": {
+    "message": "Download"
+  },
+  "downloadWith": {
+    "message": "Download with Sluice"
+  },
+  "protected": {
+    "message": "Protected, can't download"
+  },
+  "protectedHint": {
+    "message": "This content is protected and cannot be downloaded"
+  },
+  "qualityAuto": {
+    "message": "Auto"
+  },
+  "floatingLabel": {
+    "message": "Floating download button"
+  },
+  "floatingQuestion": {
+    "message": "Show a floating download button on web pages?"
+  },
+  "floatingHint": {
+    "message": "While a downloadable video plays, use the button at the top left of the player to choose a quality and download. The toolbar still works with this off."
+  },
+  "yes": {
+    "message": "Yes"
+  },
+  "no": {
+    "message": "No"
+  },
+  "qualityLabel": {
+    "message": "Quality"
+  },
+  "empty": {
+    "message": "No downloadable media found on this page"
+  },
+  "sendOk": {
+    "message": "Sent to Sluice"
+  },
+  "sendFail": {
+    "message": "Could not hand over to Sluice; the download may not have started"
+  },
+  "hostMissing": {
+    "message": "Could not reach Sluice. Check that the background app is running"
+  },
+  "panelLabel": {
+    "message": "Sluice"
+  },
+  "panelHide": {
+    "message": "Hide on this site"
+  },
+  "showButton": {
+    "message": "Show on this site"
+  },
+  "welcomeIntro": {
+    "message": "Hands Chrome downloads and the video and audio on web pages to Sluice on this computer. The Sluice desktop app has to be installed. Attachment handoffs may briefly hide download notifications in all windows of this Chrome profile."
+  },
+  "welcomeUses": {
+    "message": "What it uses for this"
+  },
+  "welcomeRequests": {
+    "message": "Requests made by the pages you open: address, referring page, file type and size, to find downloads and media."
+  },
+  "welcomeCookies": {
+    "message": "Cookies of the download address, which can include sign-ins, so that files behind a sign-in can be downloaded."
+  },
+  "welcomePlaylists": {
+    "message": "The contents of video playlists, to show the quality and to recognise protected video."
+  },
+  "welcomeWhere": {
+    "message": "Where it goes"
+  },
+  "welcomeLocal": {
+    "message": "Only to Sluice on this computer, which downloads from the site that has the file. Nothing is sent to the developer of Sluice. There are no ads or analytics. Downloads in incognito windows are left alone."
+  },
+  "welcomeAllow": {
+    "message": "Agree and turn on"
+  },
+  "welcomeRefuse": {
+    "message": "Not now"
+  },
+  "welcomeStop": {
+    "message": "Turn off and clear records"
+  },
+  "welcomeOn": {
+    "message": "Turned on. You can close this page."
+  },
+  "welcomeOff": {
+    "message": "Turned off. The extension does not look at pages or take over downloads."
+  },
+  "welcomeInstall": {
+    "message": "Get the Sluice desktop app"
+  },
+  "welcomePolicy": {
+    "message": "Privacy policy"
+  },
+  "needsConsent": {
+    "message": "Before turning it on, see which data Sluice uses"
+  },
+  "needsConsentOpen": {
+    "message": "Show me"
+  },
+  "privacy": {
+    "message": "Privacy and turning off"
+  },
+  "connStatusUnauthorized": {
+    "message": "Not enabled"
+  },
+  "connStatusUnchecked": {
+    "message": "Not checked"
+  },
+  "connStatusUnreachable": {
+    "message": "Unavailable"
+  },
+  "connStatusIncompatible": {
+    "message": "Incompatible"
+  },
+  "connStatusOff": {
+    "message": "Capture off"
+  },
+  "connStatusReady": {
+    "message": "Ready"
+  },
+  "connModeAsk": {
+    "message": "Ask first"
+  },
+  "connModeDirect": {
+    "message": "Start directly"
+  },
+  "connModeOff": {
+    "message": "Off"
+  },
+  "connExtLabel": {
+    "message": "Extension"
+  },
+  "connAppLabel": {
+    "message": "Desktop"
+  },
+  "connProtocolLabel": {
+    "message": "Protocol"
+  },
+  "connModeLabel": {
+    "message": "Capture mode"
+  },
+  "connFeaturesLabel": {
+    "message": "Capabilities"
+  },
+  "connFeaturesNone": {
+    "message": "None reported"
+  },
+  "connCheckedAtLabel": {
+    "message": "Last checked"
+  },
+  "connCheckAgain": {
+    "message": "Check again"
+  },
+  "connChecking": {
+    "message": "Checking..."
+  },
+  "connHintUnauthorized": {
+    "message": "Open privacy setup before checking the desktop connection."
+  },
+  "connHintUnchecked": {
+    "message": "Connection has not been checked yet. Select Check again to verify."
+  },
+  "connHintReady": {
+    "message": "Connected to Sluice on this computer."
+  },
+  "connHintOff": {
+    "message": "Connected, but browser download capture is turned off in Sluice settings."
+  },
+  "connHintIncompatible": {
+    "message": "The extension and desktop versions do not match. Update Sluice desktop or reload the extension, then check again."
+  },
+  "connHintTimeout": {
+    "message": "Sluice did not answer in time. Check again, or let Chrome download normally."
+  },
+  "connHintMissingHost": {
+    "message": "Sluice desktop may not be set up yet. Re-run the installer, then select Check again."
+  },
+  "connHintHostExited": {
+    "message": "The Sluice helper closed unexpectedly. Restart Sluice desktop, then select Check again."
+  },
+  "connHintForbidden": {
+    "message": "This extension is not permitted by Sluice on this computer. Re-run desktop setup, then select Check again."
+  },
+  "connHintDaemonStopped": {
+    "message": "Sluice background app is not running. Start Sluice and check again."
+  },
+  "connHintPipeUnavailable": {
+    "message": "Could not reach Sluice right now. Wait a moment, then select Check again."
+  },
+  "connHintMalformed": {
+    "message": "Received an unrecognized reply from Sluice desktop. Restart or update Sluice, then select Check again."
+  },
+  "connHintError": {
+    "message": "Could not check the connection. Chrome downloads continue normally."
+  },
+  "taskTabPage": {
+    "message": "This page"
+  },
+  "taskTabTasks": {
+    "message": "Tasks"
+  },
+  "taskEmpty": {
+    "message": "No downloads sent to Sluice from this browser profile yet"
+  },
+  "taskOpenDesktop": {
+    "message": "Open Sluice window"
+  },
+  "taskConnInterrupted": {
+    "message": "Connection interrupted; showing last known state"
+  },
+  "taskOldHost": {
+    "message": "This Sluice version does not support popup controls; open the main window"
+  },
+  "taskStateAwaiting": {
+    "message": "Awaiting confirmation"
+  },
+  "taskStateQueued": {
+    "message": "Queued"
+  },
+  "taskStateProbing": {
+    "message": "Checking"
+  },
+  "taskStateRunning": {
+    "message": "Downloading"
+  },
+  "taskStateMerging": {
+    "message": "Merging"
+  },
+  "taskStatePaused": {
+    "message": "Paused"
+  },
+  "taskStateFailed": {
+    "message": "Failed"
+  },
+  "taskStateDone": {
+    "message": "Done"
+  },
+  "taskStateUnknown": {
+    "message": "Unknown"
+  },
+  "taskActionConfirm": {
+    "message": "Confirm"
+  },
+  "taskActionPause": {
+    "message": "Pause"
+  },
+  "taskActionResume": {
+    "message": "Resume"
+  },
+  "taskActionRetry": {
+    "message": "Retry"
+  },
+  "taskActionCancel": {
+    "message": "Cancel"
+  },
+  "taskActionCancelHint": {
+    "message": "Removes the download before it starts"
+  },
+  "taskActionOpenDesktop": {
+    "message": "Open Sluice to remove"
+  },
+  "taskActionCheck": {
+    "message": "Check"
+  },
+  "taskActionDone": {
+    "message": "Already finished"
+  },
+  "taskActionFail": {
+    "message": "Action did not finish; check task state"
+  },
+  "taskActionDuplicate": {
+    "message": "Action already submitted; wait for the result"
+  },
+  "taskActionUnknown": {
+    "message": "No reply yet: it may or may not have gone through. Check the Sluice window."
+  },
+  "taskActionCanceled": {
+    "message": "Removed before the download started"
+  },
+  "taskBadgeAwaiting": {
+    "message": "Downloads awaiting confirmation"
+  },
+  "taskBadgeAttention": {
+    "message": "Downloads needing attention"
+  },
+  "taskBadgeActive": {
+    "message": "Downloads in progress"
+  },
+  "taskBadgePage": {
+    "message": "Downloadable media found on this page"
+  },
+  "feedbackModeStandard": {
+    "message": "Standard"
+  },
+  "feedbackModeQuiet": {
+    "message": "Quiet"
+  },
+  "feedbackModeSilent": {
+    "message": "Silent"
+  },
+  "feedbackAccepted": {
+    "message": "Added to Sluice"
+  },
+  "feedbackAwaiting": {
+    "message": "Waiting for confirmation"
+  },
+  "feedbackAwaitingHint": {
+    "message": "Open Sluice in the toolbar to confirm or cancel"
+  },
+  "feedbackReused": {
+    "message": "Already in Sluice"
+  },
+  "feedbackRefused": {
+    "message": "Chrome will download this instead"
+  },
+  "feedbackUnknown": {
+    "message": "Status unknown"
+  },
+  "feedbackUnknownHint": {
+    "message": "It may or may not have started. Check Sluice in the toolbar"
+  },
+  "feedbackAddedCount": {
+    "message": "Added $COUNT$ downloads",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "feedbackQueued": {
+    "message": "Queued"
+  },
+  "feedbackProbing": {
+    "message": "Checking file"
+  },
+  "feedbackRunning": {
+    "message": "Downloading"
+  },
+  "feedbackMerging": {
+    "message": "Merging"
+  },
+  "feedbackPaused": {
+    "message": "Paused"
+  },
+  "feedbackDone": {
+    "message": "Done"
+  },
+  "feedbackFailed": {
+    "message": "Failed"
+  },
+  "feedbackDesktopMayShow": {
+    "message": "The desktop window may still appear on this app version"
+  },
+  "feedbackAwaitingBadge": {
+    "message": "Sluice: waiting for confirmation"
+  },
+  "feedbackBadgeNotice": {
+    "message": "Sluice: download updated"
+  },
+  "feedbackUnknownFile": {
+    "message": "Download"
+  },
+  "groupCurrent": {
+    "message": "Current player"
+  },
+  "groupOthers": {
+    "message": "Other videos ($1)"
+  },
+  "groupUnconfirmed": {
+    "message": "May not be the video you are watching ($1)"
+  },
+  "groupMerged": {
+    "message": "$1 items"
+  },
+  "groupAudioOnly": {
+    "message": "Audio only"
+  },
+  "groupAutoOnlyExternalAudio": {
+    "message": "Auto quality only to keep sound."
+  },
+  "trackAutoOnly": {
+    "message": "The desktop app chooses the audio automatically."
+  },
+  "groupConfidenceHigh": {
+    "message": "Matched"
+  },
+  "groupConfidenceMedium": {
+    "message": "Likely match"
+  },
+  "groupDuplicate": {
+    "message": "Already sent a moment ago."
+  },
+  "dupReused": {
+    "message": "Already downloading in Sluice"
+  },
+  "dupPossible": {
+    "message": "Possible duplicate file"
+  },
+  "captureUnknown": {
+    "message": "Sluice might have received this download. Check Tasks before retrying."
+  },
+  "dupSaveAnyway": {
+    "message": "Download anyway"
+  },
+  "dupCompletedExists": {
+    "message": "Already downloaded and file is still present"
+  },
+  "dupPausedPartial": {
+    "message": "Paused download has partial data"
+  },
+  "dupViewExisting": {
+    "message": "View existing task"
+  },
+  "recoverWaitingTitle": {
+    "message": "Getting a new link for this task"
+  },
+  "recoverGetLink": {
+    "message": "Get a new link"
+  },
+  "recoverStopWaiting": {
+    "message": "Stop waiting"
+  },
+  "recoverContinued": {
+    "message": "Continued from saved position"
+  },
+  "recoverMustRedownload": {
+    "message": "Must re-download"
+  },
+  "recoverKeptProgress": {
+    "message": "Not replaced, original progress kept"
+  },
+  "recoverRestartLost": {
+    "message": "Background restarted, waiting stopped"
+  },
+  "recoverExpired": {
+    "message": "Waiting timed out"
+  },
+  "recoverCanceled": {
+    "message": "Stopped waiting"
+  },
+  "recoverSavedBytes": {
+    "message": "Saved $1"
+  },
+  "diagRun": {
+    "message": "Run full check"
+  },
+  "diagRunning": {
+    "message": "Checking..."
+  },
+  "diagNotRun": {
+    "message": "Full check not run yet"
+  },
+  "diagOwnLabel": {
+    "message": "Sluice desktop"
+  },
+  "diagOwnConnected": {
+    "message": "Connected"
+  },
+  "diagOwnDisconnected": {
+    "message": "Not connected"
+  },
+  "diagOwnIncompatible": {
+    "message": "Needs matching version"
+  },
+  "diagOwnUnknown": {
+    "message": "Not detected"
+  },
+  "diagCheckHost": {
+    "message": "Sluice helper"
+  },
+  "diagCheckPipe": {
+    "message": "Local connection"
+  },
+  "diagCheckDaemon": {
+    "message": "Sluice background app"
+  },
+  "diagCheckProtocol": {
+    "message": "Shared protocol"
+  },
+  "diagCheckVersion": {
+    "message": "Version match"
+  },
+  "diagCheckNdm": {
+    "message": "Neat Download Manager extension"
+  },
+  "diagStateOk": {
+    "message": "Passed"
+  },
+  "diagStateFail": {
+    "message": "Failed"
+  },
+  "diagStateUnknown": {
+    "message": "Not checked"
+  },
+  "diagNdmOff": {
+    "message": "Not detected"
+  },
+  "diagNdmBusy": {
+    "message": "Port in use by another program"
+  },
+  "diagNdmIdle": {
+    "message": "Ready, waiting for the browser"
+  },
+  "diagNdmConnected": {
+    "message": "Extension connected"
+  },
+  "diagNdmUnknown": {
+    "message": "Not detected"
+  },
+  "diagHostUnsupported": {
+    "message": "Diagnosis not supported by this host"
+  },
+  "diagInstallUnpacked": {
+    "message": "Loaded from folder (developer)"
+  },
+  "diagInstallStore": {
+    "message": "Installed from the store"
+  },
+  "diagInstallUnknown": {
+    "message": "Install source not detected"
+  },
+  "diagDoubleSluice": {
+    "message": "Another copy of the Sluice extension was active in this browser. Keep only one copy enabled."
+  },
+  "diagNdmDetected": {
+    "message": "Neat Download Manager extension activity was detected in this browser."
+  },
+  "diagVersionCompatNote": {
+    "message": "The versions differ but work together. No action needed."
+  },
+  "diagNoteDesktopUpdate": {
+    "message": "Updating the desktop app does not replace an extension that is already loaded in Chrome. After updating, reload the extension in chrome://extensions if something looks out of date."
+  },
+  "diagFallback": {
+    "message": "If nothing is connected, Chrome downloads normally. Nothing is lost."
+  },
+  "diagRepairConsent": {
+    "message": "Open Privacy and turning off, turn the extension on, then run the check again."
+  },
+  "diagRepairHostMissing": {
+    "message": "Sluice desktop does not look set up for this browser yet. Run the Sluice installer again, restart Chrome, then check again."
+  },
+  "diagRepairHostForbidden": {
+    "message": "Sluice on this computer does not allow this extension. Run the desktop setup again, then check again."
+  },
+  "diagRepairHostExited": {
+    "message": "The Sluice helper closed before it answered. Start Sluice desktop, then check again."
+  },
+  "diagRepairTimeout": {
+    "message": "Sluice did not answer in time. Check again; Chrome keeps downloading meanwhile."
+  },
+  "diagRepairStartDesktop": {
+    "message": "Start Sluice desktop, wait a moment, then check again."
+  },
+  "diagRepairPipeLost": {
+    "message": "The desktop app stopped answering. Restart Sluice desktop, then check again."
+  },
+  "diagRepairProtocol": {
+    "message": "Update Sluice desktop or the extension so both use the same shared protocol, then check again."
+  },
+  "diagRepairMalformed": {
+    "message": "Sluice desktop sent an answer this extension does not understand. Update or restart Sluice, then check again."
+  },
+  "diagRepairUpdateDesktop": {
+    "message": "Update Sluice desktop to see every check. Connecting and downloads keep working."
+  },
+  "diagRepairReloadExtension": {
+    "message": "If you updated the Chrome extension, reload it in chrome://extensions and check again."
+  },
+  "diagRepairReloadUnpacked": {
+    "message": "If you updated the extension files, reload the folder in chrome://extensions and check again."
+  },
+  "diagRepairSingleCopy": {
+    "message": "In chrome://extensions, keep only one Sluice extension enabled, then check again."
+  },
+  "diagRepairCheckAgain": {
+    "message": "Check again. If it still fails, let Chrome download normally."
+  },
+  "siteHeading": {
+    "message": "This site"
+  },
+  "siteRuleLabel": {
+    "message": "Takeover on this site"
+  },
+  "siteRuleFollow": {
+    "message": "Follow global"
+  },
+  "siteRuleDirect": {
+    "message": "Start directly"
+  },
+  "siteRuleAsk": {
+    "message": "Ask first"
+  },
+  "siteRuleBrowser": {
+    "message": "Leave to Chrome"
+  },
+  "siteModeAsk": {
+    "message": "Ask first"
+  },
+  "siteModeDirect": {
+    "message": "Start directly"
+  },
+  "siteModeBrowser": {
+    "message": "Left to Chrome"
+  },
+  "siteModeOff": {
+    "message": "Off"
+  },
+  "siteSourceGlobal": {
+    "message": "global setting"
+  },
+  "siteSourceSite": {
+    "message": "site rule"
+  },
+  "siteSourcePause": {
+    "message": "auto takeover paused"
+  },
+  "siteReasonNoConsent": {
+    "message": "Not allowed yet, so no rule applies"
+  },
+  "siteReasonGlobalOff": {
+    "message": "Global setting is off, so site rules do not apply"
+  },
+  "siteReasonPause": {
+    "message": "Auto takeover is paused for 15 minutes"
+  },
+  "siteReasonSiteBrowser": {
+    "message": "This site leaves downloads to Chrome"
+  },
+  "siteReasonUnknownRestricted": {
+    "message": "The page could not be identified, so this download stays in Chrome"
+  },
+  "siteReasonOverrideUnsupported": {
+    "message": "The desktop app does not support per-site overrides yet"
+  },
+  "sitePause": {
+    "message": "Pause auto takeover for 15 minutes"
+  },
+  "siteResume": {
+    "message": "Resume now"
+  },
+  "siteDelete": {
+    "message": "Delete site preference"
+  },
+  "sitePauseHint": {
+    "message": "Pausing applies to every site and is temporary. Downloads already running are not changed"
+  },
+  "sitePauseRemaining": {
+    "message": "{time} left"
+  },
+  "siteOverridePending": {
+    "message": "not available yet"
+  }
 }

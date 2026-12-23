@@ -29,6 +29,7 @@ impl Handler for SleepyHandler {
                     capture: sluice_core::CaptureMode::Ask,
                     capture_min_bytes: 0,
                     capture_skip_ext: Vec::new(),
+                    features: Vec::new(),
                 },
                 Command::Probe { .. } => {
                     tokio::time::sleep(delay).await;

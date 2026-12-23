@@ -268,6 +268,10 @@ pub struct Settings {
     pub capture_min_bytes: u64,
     /// Extensions never taken from the browser, lower case without dot.
     pub capture_skip_ext: Vec<String>,
+    /// Exact initiating hosts configured by the IPC owner. An empty map clears
+    /// the rules; an omitted map in a settings update preserves them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_site_rules: Option<std::collections::BTreeMap<String, SiteCaptureRule>>,
     pub proxy: ProxySetting,
     /// Go without a manual proxy on this computer while it is not running. When false,
     /// nothing goes around a manual proxy.
@@ -292,6 +296,14 @@ pub struct Settings {
     pub language: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteCaptureRule {
+    Ask,
+    Direct,
+    Browser,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -302,6 +314,7 @@ impl Default for Settings {
             capture: CaptureMode::Ask,
             capture_min_bytes: 1024 * 1024,
             capture_skip_ext: Vec::new(),
+            capture_site_rules: None,
             proxy: ProxySetting::None,
             proxy_fallback: true,
             remux_mp4: true,

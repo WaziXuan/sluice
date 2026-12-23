@@ -505,6 +505,7 @@ impl App {
                     sole,
                     focus: focus == Some(id),
                     line: !next.is_some_and(|id| self.selection.contains(*id)),
+                    priority: self.priority_tier(id),
                 };
                 let resp = row(ui, task, look, lang, &mut acts);
                 if resp.clicked() || (resp.secondary_clicked() && !selected) {
@@ -523,7 +524,8 @@ impl App {
                     } else {
                         vec![id]
                     };
-                    task_menu(ui, task, ids, lang, &mut acts);
+                    let tiers = ids.iter().filter_map(|id| self.priority_tier(*id));
+                    task_menu(ui, task, ids.clone(), lang, &mut acts, tiers);
                 });
             }
         });
@@ -780,7 +782,14 @@ impl App {
                     }
                 }
                 more_menu(ui, lang.more(), |ui| {
-                    task_menu(ui, t, ids.to_vec(), lang, acts);
+                    task_menu(
+                        ui,
+                        t,
+                        ids.to_vec(),
+                        lang,
+                        acts,
+                        ids.iter().filter_map(|id| self.priority_tier(*id)),
+                    );
                 });
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let fitting = |fits: fn(&TaskState) -> bool| {
@@ -1150,6 +1159,7 @@ fn status_icon(s: Status) -> char {
 /// How a row stands among the others.
 #[derive(Clone, Copy, Default)]
 struct Look {
+    priority: Option<sluice_core::protocol::QueueTier>,
     selected: bool,
     /// At most one is selected: it keeps its buttons and the bar on its left. With
     /// several, the bar below has the buttons and each has a tick.
@@ -1227,10 +1237,12 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     p.galley(egui::pos2(left, y - 10.0 - g.size().y / 2.0), g, text());
 
     let tone = tone_of(&t.state);
-    let state = match &t.state {
-        TaskState::Failed { error } => model::error_text(lang, error),
-        state => model::status_of(state).label(lang).to_string(),
-    };
+    let state = crate::priority_ui::waiting_text(lang, &t.state, look.priority)
+        .map(str::to_string)
+        .unwrap_or_else(|| match &t.state {
+            TaskState::Failed { error } => model::error_text(lang, error),
+            state => model::status_of(state).label(lang).to_string(),
+        });
     let color = match tone {
         Tone::Red | Tone::Yellow => tone.solid(),
         _ => text2(),
@@ -1295,7 +1307,7 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         ui.scope_builder(builder, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let more = more_menu(ui, lang.more(), |ui| {
-                task_menu(ui, t, vec![t.id], lang, acts);
+                task_menu(ui, t, vec![t.id], lang, acts, look.priority);
             });
             if more.clicked() {
                 let popup = egui::Popup::default_response_id(&more);
@@ -1303,7 +1315,7 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
             }
             let quick = if model::can_pause(&t.state) {
                 Some((I_PAUSE, lang.act_pause(), Act::Pause(vec![t.id])))
-            } else if model::link_expired(&t.state) {
+            } else if model::needs_relink(&t.state) {
                 Some((I_LINK, lang.act_relink(), Act::Relink(t.id)))
             } else if model::can_resume(&t.state) {
                 Some((I_PLAY, lang.act_resume(), Act::Resume(vec![t.id])))
@@ -1323,7 +1335,14 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
 }
 
 /// Everything that can be done with a task, or with all the chosen ones.
-fn task_menu(ui: &mut Ui, t: &TaskView, ids: Vec<TaskId>, lang: Lang, acts: &mut Vec<Act>) {
+fn task_menu(
+    ui: &mut Ui,
+    t: &TaskView,
+    ids: Vec<TaskId>,
+    lang: Lang,
+    acts: &mut Vec<Act>,
+    tiers: impl IntoIterator<Item = sluice_core::protocol::QueueTier>,
+) {
     menu_space(ui);
     let one = ids.len() == 1;
     let done = t.state == TaskState::Done;
@@ -1342,6 +1361,28 @@ fn task_menu(ui: &mut Ui, t: &TaskView, ids: Vec<TaskId>, lang: Lang, acts: &mut
     }
     if !one || stopped {
         item(ui, I_PLAY, lang.act_resume(), Act::Resume(ids.clone()));
+    }
+    use sluice_core::protocol::QueueTier;
+    let (mut normal, mut priority) = (false, false);
+    for tier in tiers {
+        normal |= tier == QueueTier::Normal;
+        priority |= tier == QueueTier::Priority;
+    }
+    if normal {
+        item(
+            ui,
+            I_CHEVRON_UP,
+            crate::priority_ui::label(lang, "priority.set_next"),
+            Act::Priority(ids.clone(), true),
+        );
+    }
+    if priority {
+        item(
+            ui,
+            I_CHEVRON_DOWN,
+            crate::priority_ui::label(lang, "priority.restore_normal"),
+            Act::Priority(ids.clone(), false),
+        );
     }
     if one {
         item(ui, I_FOLDER, lang.act_open_folder(), Act::OpenFolder(t.id));
@@ -1515,6 +1556,28 @@ mod tests {
         hand.go(320.0, middle(4));
         assert_eq!(hand.chosen(), [1, 2], "letting go must not click or go on");
         assert!(hand.app.pull.is_none());
+    }
+
+    #[test]
+    fn a_focused_editor_keeps_the_priority_shortcut() {
+        let mut hand = Hand::new(2);
+        let ctx = hand.ctx.clone();
+        let editor = egui::Id::new(crate::app::SEARCH_ID);
+        ctx.memory_mut(|memory| memory.request_focus(editor));
+        hand.app.priorities = Some(Default::default());
+        let key = egui::Event::Key {
+            key: egui::Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        };
+        ctx.input_mut(|input| input.events.push(key.clone()));
+        hand.app.handle_keys(&ctx);
+        assert!(ctx.input(|input| input.events.contains(&key)));
+        ctx.memory_mut(|memory| memory.surrender_focus(editor));
+        hand.app.handle_keys(&ctx);
+        assert!(!ctx.input(|input| input.events.contains(&key)));
     }
 
     #[test]

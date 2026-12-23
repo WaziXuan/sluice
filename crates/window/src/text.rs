@@ -31,6 +31,28 @@ texts! {
     settings: "设置", "Settings";
     // Buttons and menus
     act_new: "新建下载", "New download";
+    batch_add: "批量添加", "Batch add";
+    batch_back: "返回", "Back";
+    batch_paste: "粘贴链接，每行一条", "Paste one link per line";
+    batch_split_input: "请把输入拆成较小的批次", "Split the input into smaller batches";
+    batch_preview: "预览", "Preview";
+    batch_edit_links: "替换链接", "Replace links";
+    batch_name_template: "名称模板 {name} {index} {ext}", "Name template {name} {index} {ext}";
+    batch_template_invalid: "无法应用此模板", "Couldn't apply this template";
+    batch_scan: "正在检查已有名称", "Checking existing names";
+    batch_scan_invalid: "无法读取目录中的已有名称", "Couldn't read existing names in this folder";
+    batch_problems: "仅问题项", "Problems only";
+    batch_select_downloadable: "全选可下载", "Select downloadable";
+    batch_clear_selection: "取消选择", "Clear selection";
+    batch_summary: "已知至少 {size}，另有 {unknown} 项未知", "Known at least {size}, {unknown} unknown";
+    batch_reset: "恢复", "Reset";
+    batch_invalid_link: "无效链接", "Invalid link";
+    batch_duplicate: "重复", "Duplicate";
+    batch_needs_login: "需登录", "Sign-in required";
+    batch_unknown_size: "大小未知", "Unknown size";
+    batch_probe_failed: "无法探测", "Probe failed";
+    batch_ready: "可下载", "Ready";
+    batch_path_too_long: "目标路径过长", "Target path too long";
     act_download: "下载", "Download";
     act_later: "稍后下载", "Download later";
     act_cancel: "取消", "Cancel";
@@ -139,6 +161,11 @@ texts! {
     relink_browser: "在浏览器里重新点一次下载，新链接会自动用到这个任务上。", "Click the download in your browser again. Its new link goes to this task.";
     relink_waiting: "正在等待浏览器，请在网页上重新点击下载…", "Waiting for the browser. Click the download on the page again…";
     relink_checking: "正在检查新链接…", "Checking the new link…";
+    recover_open_folder: "打开目录", "Open folder";
+    recover_proxy: "代理设置", "Proxy settings";
+    recover_sign_in: "返回原站登录", "Sign in on site";
+    recover_save_new: "另存为新任务", "Save as new";
+    recover_explain: "查看说明", "Details";
     new_link: "新链接", "New link";
     // Delete
     delete_title: "删除文件？", "Delete the file?";
@@ -396,6 +423,43 @@ impl Lang {
 mod tests {
     use super::*;
 
+    #[test]
+    fn batch_keys_have_chinese_and_english() {
+        let required = [
+            "add",
+            "back",
+            "paste",
+            "split_input",
+            "preview",
+            "edit_links",
+            "name_template",
+            "template_invalid",
+            "scan",
+            "scan_invalid",
+            "problems",
+            "select_downloadable",
+            "clear_selection",
+            "summary",
+            "reset",
+            "invalid_link",
+            "duplicate",
+            "needs_login",
+            "unknown_size",
+            "probe_failed",
+            "ready",
+            "path_too_long",
+        ];
+        let entries: std::collections::HashMap<_, _> = ALL
+            .iter()
+            .filter_map(|(key, zh, en)| key.strip_prefix("batch_").map(|key| (key, (*zh, *en))))
+            .collect();
+        assert_eq!(entries.len(), required.len());
+        for key in required {
+            let (zh, en) = entries[key];
+            assert!(!zh.is_ascii());
+            assert!(en.is_ascii() && !en.is_empty());
+        }
+    }
     #[test]
     fn wording_rules() {
         for (name, zh, en) in ALL {

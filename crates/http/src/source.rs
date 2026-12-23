@@ -160,6 +160,13 @@ impl HttpSource {
         let headers = response.headers();
         match status {
             206 => {
+                if unexpected_html_for_target(
+                    meta.content_type.as_deref(),
+                    Some(&meta.target),
+                    headers,
+                ) {
+                    return Err(Failure::Fatal(login_page()));
+                }
                 let valid = headers
                     .get(reqwest::header::CONTENT_RANGE)
                     .and_then(|value| value.to_str().ok())
@@ -177,13 +184,6 @@ impl HttpSource {
                 if !valid || other_version {
                     return Err(Failure::Fatal(remote_changed()));
                 }
-                if unexpected_html_for_target(
-                    meta.content_type.as_deref(),
-                    Some(&meta.target),
-                    headers,
-                ) {
-                    return Err(Failure::Fatal(login_page()));
-                }
                 if headers
                     .get(reqwest::header::CONTENT_LENGTH)
                     .and_then(|value| value.to_str().ok())
@@ -195,8 +195,19 @@ impl HttpSource {
                 Ok(Body::Http(response))
             }
             // The server ignored the Range or the file changed under If-Range; writing
-            // this body at an offset would corrupt the file.
-            200 => Err(Failure::Fatal(remote_changed())),
+            // this body at an offset would corrupt the file. Report an HTML login wall
+            // distinctly so the user knows to sign in instead of blaming file changes.
+            200 => {
+                if unexpected_html_for_target(
+                    meta.content_type.as_deref(),
+                    Some(&meta.target),
+                    headers,
+                ) {
+                    Err(Failure::Fatal(login_page()))
+                } else {
+                    Err(Failure::Fatal(remote_changed()))
+                }
+            }
             416 => Err(Failure::Fatal(unexpected_status(416))),
             429 | 500..=599 => Err(Failure::Retry {
                 err: status_error(status),

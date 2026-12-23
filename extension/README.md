@@ -19,7 +19,7 @@ lib/                     没有 chrome.* 的纯逻辑，node --test 直接测
   format.js              大小、主机名、类型文案
 sw/tabstate.js           chrome.storage.session 里的每页状态与角标
 sw/requests.js           webRequest 观察到的请求方法 / Referer / UA / 大小（短时缓存）
-content/content.js       页面脚本：EME 监听、Alt 点击、播放时右上角按钮（closed shadow DOM）
+content/content.js       页面脚本：EME 监听、Alt 点击、播放时播放器左上角按钮（closed shadow DOM）
 popup/                   工具栏弹出页（列表、下载、页面按钮开关）
 _locales/zh_CN, en        中英文文案
 icons/                   16/32/48/128 PNG
@@ -52,7 +52,8 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 | `nativeMessaging` | 通过 `com.wazixuan.sluice`（`sluice-host`）发送 `Hello`、`Capture`、`Get` |
 | `storage` | `storage.session` 存每页嗅探列表、受保护标记、Alt 点击、最近错误；`storage.local` 存每个网站是否隐藏页面按钮 |
 | `contextMenus` | 右键菜单“用 Sluice 下载”（链接、图片、视频、音频） |
-| `scripting` | 预留：当前页面脚本通过静态 `content_scripts` 注入，未调用 `chrome.scripting`；保留它用于后续在不刷新页面时补充注入的修复 |
+| `scripting` | 在发起点击的文档的隔离环境里核对一次性凭据，读取用户实际点击的文件地址 |
+| `downloads.ui` | 网页跳转到附件时短暂隐藏下载提示，减少交接时闪现的“已取消”。Chrome 的开关影响该配置的全部窗口，每批最多请求隐藏 1.2 秒 |
 | `<all_urls>` | 嗅探与 Cookie 读取需要覆盖任意站点；只访问页面已经发出的请求与目标 URL |
 
 ## 行为要点
@@ -64,11 +65,15 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 
 ### 接管下载
 
+- 同意后，在普通页面直接左键点击常见压缩包、安装包或 ISO 链接时，先交给桌面端按自动接管设置处理。此时还没有响应头，大小未知。成功时不创建 Chrome 下载。拒绝、断开或超时则由 Chrome 下载，扩展无法响应时恢复原链接点击。
+- 自动跳转和其他未提前识别的下载仍经过浏览器。检测到附件响应时临时隐藏提示，交接结束或到期时恢复。浏览器可能抢先显示气泡。同一配置的其他窗口也可能短暂看不到提示。仅在桌面端确认接收并取消浏览器任务后，移除该 ID 对应的用户取消记录。
+- 手动检查时可分别测试普通 ISO 链接、自动跳转、Alt 点击、桌面端关闭接管和同时点击两个链接。确认成功时只有桌面任务，拒绝时只有 Chrome 下载，之后其他下载的提示正常。
+
 - 只处理 `http`/`https` 的 `chrome.downloads` 条目；`blob:`、`data:`、其他协议不接管。
 - 不接管：扩展触发的下载（`byExtensionId`，包括本扩展回退时发起的）、无痕窗口、
   `POST`（`DownloadItem.method` 不是 `GET`，或 `webRequest` 观察到该 URL 的请求不是 `GET`）、
   按住 Alt 点击（内容脚本上报，1.5 s 内生效）、已完成/中断的条目。
-- 顺序固定：先判定 → 补全上下文（Cookie、Referer、UA、大小、POST 标记）→ 再判定 →
+- 对已创建的 Chrome 下载，顺序固定：先判定 → 补全上下文（Cookie、Referer、UA、大小、POST 标记）→ 再判定 →
   `connectNative` 发送 `Command::Capture` → **只有回复 `ok` 或 `task` 才调用
   `chrome.downloads.cancel`**。
 - 3 秒超时、`connectNative` 抛错、端口断开、`declined`、`error`、无效消息：都不取消，
@@ -85,11 +90,12 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 - 忽略分片：`.ts`、`.m4s`、`.m2ts`、`.m4f` 与 `video/mp2t`、`video/iso.segment` 等类型。
 - 小于 512 KB 的媒体忽略（`content-length`；206 用 `content-range` 的总长）。
 - 每页列表存在 `chrome.storage.session`（key `tabs:<tabId>`），按 URL 去重，最多 50 条，
-  新的在前。导航（`tabs.onUpdated` 的 `url` 变化）、关闭（`tabs.onRemoved`）、替换
+  新的在前。导航及原址刷新（`tabs.onUpdated` 的 `url` 变化或 `status` 变为 `loading`）、关闭（`tabs.onRemoved`）、替换
   （`tabs.onReplaced`）时清除；浏览器启动时清掉已不存在的标签页。
-- 工具栏角标显示当前标签页的条目数。
-- m3u8 额外抓取一次（`credentials: 'include'`，内存中只去重不落盘）解析清晰度摘要
-  （如 `1080p, 720p`）；发现 DRM / 非 identity KEYFORMAT / 非 AES-128 加密时标记受保护。
+- 工具栏角标显示当前标签页的条目数。弹窗标题旁显示已加载的扩展版本。
+- 按完整 URL 去重，保留同页不同清晰度或不同资源参数。页面切换会隔离播放列表缓存，并忽略已跟踪的旧页面子请求。请求归属只在当前工作线程内有效。
+- 运行 `z3 extension/test/reload.smt2` 检查事件模型，预期两个 sat（旧行为反例）和六个 unsat。模型假定收到导航事件、能关联请求并且存储操作成功。实际 JS 的异步交错由 `test/consent.test.js` 测试。
+- m3u8 额外抓取一次（`credentials: 'include'`，内存中只去重不落盘）解析可选清晰度。默认“自动”发送主列表，手选时按条目 ID 和选项 ID 查找同源子列表。独立音轨保留主列表以免丢失声音；发现 DRM / 非 identity KEYFORMAT / 非 AES-128 加密时标记受保护。
 
 ### 受保护（EME）
 
@@ -100,12 +106,14 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 
 ### 页面内按钮
 
-- 有 `<video>` 正在播放时，右上角显示小按钮；closed shadow DOM，样式与页面隔离，
+- 首次设置可选择是否显示悬浮下载按钮，默认关闭。在扩展弹窗底部可随时更改，不影响下载接管或媒体列表。
+- 开启后，有 `<video>` 正在播放且列表含可下载视频或 HLS 时，播放器左上角显示小按钮；closed shadow DOM，样式与页面隔离，
   深浅色跟随 `prefers-color-scheme`。
+- 按钮跟随可见面积最大的播放中视频，滚动离开视口时隐藏。面板展开时固定到所选播放器，按 Esc 或点击外部收起。列表仍按标签页组织。
 - 点开显示与弹出页相同的列表（来自 service worker 的同一份每页数据）。
-- “隐藏按钮”只影响当前站点，存入 `chrome.storage.local`（键 `panel:<hostname>`），
-  该站点后续不再显示；弹出页底部的“显示页面按钮”可以恢复。
-- 内容脚本只能发送条目 `id`（`downloadEntry`），URL 永远由 service worker 从自己记录
+- “在本站隐藏”只影响当前站点，存入 `chrome.storage.local`（键 `hiddenSites`），
+  该站点后续不再显示；弹出页底部的“在本站显示”可以恢复。
+- 媒体面板只能发送条目和选项的 ID（`downloadEntry`），URL 永远由 service worker 从自己记录
   的列表里取；返回给页面的数据不含 URL 和查询串。
 - 标题、名称、清晰度等动态文本一律 `textContent`，不用 `innerHTML`。
 
@@ -151,8 +159,8 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
     里没有 `tabs:<id>` 残留；重启浏览器后旧标签页数据被清理。
 17. **弹出页下载**：点“下载”→ 发送 `Capture{explicit: true}`；测试 `capture = off`
     时仍会询问/下载（`explicit: true` 按 `ask` 处理，由 manager 决定）。
-18. **页面按钮**：播放一个视频 → 右上角出现小按钮；点开列表与弹出页一致；点“下载”
-    成功；点“隐藏按钮”→ 该站点不再出现；刷新后仍隐藏；弹出页底部“显示页面按钮”恢复。
+18. **页面按钮**：首次设置选“否”时不出现；在弹窗打开总开关，播放有可下载资源的视频 → 播放器左上角出现小按钮；点开列表与弹出页一致；点“下载”
+    成功；选择 720p，核对交给桌面端的地址；点“在本站隐藏”→ 该站点不再出现；刷新后仍隐藏；弹出页底部“在本站显示”恢复。
 19. **EME**：打开 DRM 视频（如 Widevine 测试页）→ 列表条目显示“受保护”，下载按钮禁用，
     直接向 service worker 发 `downloadEntry` 也无法下载。
 20. **右键菜单**：在链接、图片、视频、音频上右键 → “用 Sluice 下载”；后台不可用时

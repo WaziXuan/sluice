@@ -1,37 +1,676 @@
 {
-  "extName": { "message": "Sluice 下载助手" },
-  "extDescription": { "message": "把浏览器下载和网页里的视频、音频交给 Sluice 下载。" },
-  "actionTitle": { "message": "Sluice" },
-  "typeHls": { "message": "HLS" },
-  "typeVideo": { "message": "视频" },
-  "typeAudio": { "message": "音频" },
-  "download": { "message": "下载" },
-  "downloadWith": { "message": "用 Sluice 下载" },
-  "protected": { "message": "受保护" },
-  "protectedHint": { "message": "内容受 DRM 保护，不提供下载" },
-  "qualityLabel": { "message": "清晰度" },
-  "empty": { "message": "此页面没有发现可下载的媒体" },
-  "sendOk": { "message": "已交给 Sluice" },
-  "sendFail": { "message": "无法交给 Sluice，下载可能未开始" },
-  "hostMissing": { "message": "无法连接 Sluice，请确认后台程序已运行" },
-  "panelLabel": { "message": "Sluice" },
-  "panelHide": { "message": "隐藏按钮" },
-  "showButton": { "message": "显示页面按钮" },
-  "welcomeIntro": { "message": "把 Chrome 的下载和网页里的视频、音频交给电脑上的 Sluice 下载。需要先安装 Sluice 桌面版。" },
-  "welcomeUses": { "message": "为此它会用到" },
-  "welcomeRequests": { "message": "你打开的网页发出的请求：地址、来源页、文件类型和大小，用来发现下载和音视频。" },
-  "welcomeCookies": { "message": "下载地址对应的 Cookie，可能包含登录信息，这样要登录才能下载的文件也能下载。" },
-  "welcomePlaylists": { "message": "视频播放列表的内容，用来显示清晰度，并识别受保护的视频。" },
-  "welcomeWhere": { "message": "这些数据去哪里" },
-  "welcomeLocal": { "message": "只交给这台电脑上的 Sluice，由它向文件所在的网站下载。不会发给 Sluice 的开发者，没有广告和统计。无痕窗口里的下载不会接管。" },
-  "welcomeAllow": { "message": "同意并启用" },
-  "welcomeRefuse": { "message": "暂不启用" },
-  "welcomeStop": { "message": "停用并清除记录" },
-  "welcomeOn": { "message": "已启用。现在可以关闭这个页面。" },
-  "welcomeOff": { "message": "未启用。扩展不会查看网页，也不会接管下载。" },
-  "welcomeInstall": { "message": "下载 Sluice 桌面版" },
-  "welcomePolicy": { "message": "隐私政策" },
-  "needsConsent": { "message": "启用前请先看一下 Sluice 会用到哪些数据" },
-  "needsConsentOpen": { "message": "查看说明" },
-  "privacy": { "message": "隐私与停用" }
+  "extName": {
+    "message": "Sluice 下载助手"
+  },
+  "extDescription": {
+    "message": "把浏览器下载和网页里的视频、音频交给 Sluice 下载。"
+  },
+  "actionTitle": {
+    "message": "Sluice"
+  },
+  "typeHls": {
+    "message": "流媒体视频"
+  },
+  "typeVideo": {
+    "message": "视频"
+  },
+  "typeAudio": {
+    "message": "音频"
+  },
+  "download": {
+    "message": "下载"
+  },
+  "downloadWith": {
+    "message": "用 Sluice 下载"
+  },
+  "protected": {
+    "message": "受保护，不能下载"
+  },
+  "protectedHint": {
+    "message": "此内容受保护，无法下载"
+  },
+  "qualityAuto": {
+    "message": "自动"
+  },
+  "floatingLabel": {
+    "message": "悬浮下载按钮"
+  },
+  "floatingQuestion": {
+    "message": "在网页上显示悬浮下载按钮吗？"
+  },
+  "floatingHint": {
+    "message": "播放可下载的视频时，点击播放器左上角的按钮选择清晰度并下载。关闭后仍可使用工具栏里的 Sluice。"
+  },
+  "yes": {
+    "message": "是"
+  },
+  "no": {
+    "message": "否"
+  },
+  "qualityLabel": {
+    "message": "清晰度"
+  },
+  "empty": {
+    "message": "此页面没有发现可下载的媒体"
+  },
+  "sendOk": {
+    "message": "已交给 Sluice"
+  },
+  "sendFail": {
+    "message": "无法交给 Sluice，下载可能未开始"
+  },
+  "hostMissing": {
+    "message": "无法连接 Sluice，请确认后台程序已运行"
+  },
+  "panelLabel": {
+    "message": "Sluice"
+  },
+  "panelHide": {
+    "message": "在本站隐藏"
+  },
+  "showButton": {
+    "message": "在本站显示"
+  },
+  "welcomeIntro": {
+    "message": "把 Chrome 的下载和网页里的视频、音频交给电脑上的 Sluice 下载。需要先安装 Sluice 桌面版。接管附件时，同一 Chrome 配置的所有窗口可能短暂隐藏下载提示。"
+  },
+  "welcomeUses": {
+    "message": "为此它会用到"
+  },
+  "welcomeRequests": {
+    "message": "你打开的网页发出的请求：地址、来源页、文件类型和大小，用来发现下载和音视频。"
+  },
+  "welcomeCookies": {
+    "message": "下载地址对应的 Cookie，可能包含登录信息，这样要登录才能下载的文件也能下载。"
+  },
+  "welcomePlaylists": {
+    "message": "视频播放列表的内容，用来显示清晰度，并识别受保护的视频。"
+  },
+  "welcomeWhere": {
+    "message": "这些数据去哪里"
+  },
+  "welcomeLocal": {
+    "message": "只交给这台电脑上的 Sluice，由它向文件所在的网站下载。不会发给 Sluice 的开发者，没有广告和统计。无痕窗口里的下载不会接管。"
+  },
+  "welcomeAllow": {
+    "message": "同意并启用"
+  },
+  "welcomeRefuse": {
+    "message": "暂不启用"
+  },
+  "welcomeStop": {
+    "message": "停用并清除记录"
+  },
+  "welcomeOn": {
+    "message": "已启用。现在可以关闭这个页面。"
+  },
+  "welcomeOff": {
+    "message": "未启用。扩展不会查看网页，也不会接管下载。"
+  },
+  "welcomeInstall": {
+    "message": "下载 Sluice 桌面版"
+  },
+  "welcomePolicy": {
+    "message": "隐私政策"
+  },
+  "needsConsent": {
+    "message": "启用前请先看一下 Sluice 会用到哪些数据"
+  },
+  "needsConsentOpen": {
+    "message": "查看说明"
+  },
+  "privacy": {
+    "message": "隐私与停用"
+  },
+  "connStatusUnauthorized": {
+    "message": "未授权"
+  },
+  "connStatusUnchecked": {
+    "message": "未检测"
+  },
+  "connStatusUnreachable": {
+    "message": "连接失败"
+  },
+  "connStatusIncompatible": {
+    "message": "协议不兼容"
+  },
+  "connStatusOff": {
+    "message": "接管已关闭"
+  },
+  "connStatusReady": {
+    "message": "可用"
+  },
+  "connModeAsk": {
+    "message": "先确认"
+  },
+  "connModeDirect": {
+    "message": "直接开始"
+  },
+  "connModeOff": {
+    "message": "关闭"
+  },
+  "connExtLabel": {
+    "message": "扩展"
+  },
+  "connAppLabel": {
+    "message": "桌面"
+  },
+  "connProtocolLabel": {
+    "message": "协议"
+  },
+  "connModeLabel": {
+    "message": "接管方式"
+  },
+  "connFeaturesLabel": {
+    "message": "能力"
+  },
+  "connFeaturesNone": {
+    "message": "未声明"
+  },
+  "connCheckedAtLabel": {
+    "message": "检测时间"
+  },
+  "connCheckAgain": {
+    "message": "重新检查"
+  },
+  "connChecking": {
+    "message": "检查中..."
+  },
+  "connHintUnauthorized": {
+    "message": "请先完成启用说明，再检测桌面端连接。"
+  },
+  "connHintUnchecked": {
+    "message": "尚未检测连接，可点击“重新检查”。"
+  },
+  "connHintReady": {
+    "message": "已连接到本机 Sluice。"
+  },
+  "connHintOff": {
+    "message": "已连接，但桌面设置中已关闭浏览器下载接管。"
+  },
+  "connHintIncompatible": {
+    "message": "扩展和桌面端版本不匹配，更新 Sluice 桌面端或重新加载扩展后再点“重新检查”。"
+  },
+  "connHintTimeout": {
+    "message": "桌面端响应超时，可重试，或继续由 Chrome 下载。"
+  },
+  "connHintMissingHost": {
+    "message": "Sluice 桌面端可能没装好，重新运行安装后再点“重新检查”。"
+  },
+  "connHintHostExited": {
+    "message": "Sluice 连接组件意外退出了，重启 Sluice 桌面端后再点“重新检查”。"
+  },
+  "connHintForbidden": {
+    "message": "当前扩展未被本机 Sluice 许可，重新运行桌面端安装后再点“重新检查”。"
+  },
+  "connHintDaemonStopped": {
+    "message": "Sluice 后台程序未运行，启动后重试。"
+  },
+  "connHintPipeUnavailable": {
+    "message": "暂时联系不上 Sluice 后台程序，稍等几秒再点“重新检查”。"
+  },
+  "connHintMalformed": {
+    "message": "收到的桌面端返回无法识别，重启或更新 Sluice 后再点“重新检查”。"
+  },
+  "connHintError": {
+    "message": "连接检查失败，Chrome 下载仍可正常进行。"
+  },
+  "taskTabPage": {
+    "message": "当前网页"
+  },
+  "taskTabTasks": {
+    "message": "下载任务"
+  },
+  "taskEmpty": {
+    "message": "还没有从此浏览器配置交给 Sluice 的下载"
+  },
+  "taskOpenDesktop": {
+    "message": "打开 Sluice 主窗口"
+  },
+  "taskConnInterrupted": {
+    "message": "连接中断，以下为上次状态"
+  },
+  "taskOldHost": {
+    "message": "当前 Sluice 版本不支持在弹窗内操作，请打开主窗口"
+  },
+  "taskStateAwaiting": {
+    "message": "等待确认"
+  },
+  "taskStateQueued": {
+    "message": "排队中"
+  },
+  "taskStateProbing": {
+    "message": "检查中"
+  },
+  "taskStateRunning": {
+    "message": "下载中"
+  },
+  "taskStateMerging": {
+    "message": "合并中"
+  },
+  "taskStatePaused": {
+    "message": "已暂停"
+  },
+  "taskStateFailed": {
+    "message": "失败"
+  },
+  "taskStateDone": {
+    "message": "已完成"
+  },
+  "taskStateUnknown": {
+    "message": "状态未知"
+  },
+  "taskActionConfirm": {
+    "message": "确认下载"
+  },
+  "taskActionPause": {
+    "message": "暂停"
+  },
+  "taskActionResume": {
+    "message": "继续"
+  },
+  "taskActionRetry": {
+    "message": "重试"
+  },
+  "taskActionCancel": {
+    "message": "取消"
+  },
+  "taskActionCancelHint": {
+    "message": "移除尚未开始的下载"
+  },
+  "taskActionOpenDesktop": {
+    "message": "在 Sluice 中移除"
+  },
+  "taskActionCheck": {
+    "message": "重新检查"
+  },
+  "taskActionDone": {
+    "message": "任务已完成，无需操作"
+  },
+  "taskActionFail": {
+    "message": "操作未完成，请稍后检查状态"
+  },
+  "taskActionDuplicate": {
+    "message": "操作已提交，请等待结果"
+  },
+  "taskActionUnknown": {
+    "message": "未收到回复：操作可能已执行，也可能未执行，请查看 Sluice 主窗口"
+  },
+  "taskActionCanceled": {
+    "message": "已在下载开始前移除"
+  },
+  "taskBadgeAwaiting": {
+    "message": "有下载等待确认"
+  },
+  "taskBadgeAttention": {
+    "message": "有下载需要处理"
+  },
+  "taskBadgeActive": {
+    "message": "正在下载"
+  },
+  "taskBadgePage": {
+    "message": "当前页面发现的可下载媒体"
+  },
+  "feedbackModeStandard": {
+    "message": "标准"
+  },
+  "feedbackModeQuiet": {
+    "message": "免打扰"
+  },
+  "feedbackModeSilent": {
+    "message": "静默"
+  },
+  "feedbackAccepted": {
+    "message": "已交给 Sluice"
+  },
+  "feedbackAwaiting": {
+    "message": "等待确认"
+  },
+  "feedbackAwaitingHint": {
+    "message": "请打开工具栏里的 Sluice 确认或取消"
+  },
+  "feedbackReused": {
+    "message": "Sluice 中已有该任务"
+  },
+  "feedbackRefused": {
+    "message": "将由 Chrome 下载"
+  },
+  "feedbackUnknown": {
+    "message": "状态未知"
+  },
+  "feedbackUnknownHint": {
+    "message": "下载可能已开始或未开始，请在工具栏查看 Sluice"
+  },
+  "feedbackAddedCount": {
+    "message": "已添加 $COUNT$ 个下载",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "feedbackQueued": {
+    "message": "已排队"
+  },
+  "feedbackProbing": {
+    "message": "正在检查文件"
+  },
+  "feedbackRunning": {
+    "message": "下载中"
+  },
+  "feedbackMerging": {
+    "message": "正在合并"
+  },
+  "feedbackPaused": {
+    "message": "已暂停"
+  },
+  "feedbackDone": {
+    "message": "已完成"
+  },
+  "feedbackFailed": {
+    "message": "失败"
+  },
+  "feedbackDesktopMayShow": {
+    "message": "当前桌面版仍可能弹出窗口"
+  },
+  "feedbackAwaitingBadge": {
+    "message": "Sluice：等待确认"
+  },
+  "feedbackBadgeNotice": {
+    "message": "Sluice：下载状态已更新"
+  },
+  "feedbackUnknownFile": {
+    "message": "下载"
+  },
+  "groupCurrent": {
+    "message": "当前播放器"
+  },
+  "groupOthers": {
+    "message": "其他视频（$1）"
+  },
+  "groupUnconfirmed": {
+    "message": "可能不是正在看的视频（$1）"
+  },
+  "groupMerged": {
+    "message": "$1 项"
+  },
+  "groupAudioOnly": {
+    "message": "仅音频"
+  },
+  "groupAutoOnlyExternalAudio": {
+    "message": "仅自动清晰度，以保留声音。"
+  },
+  "trackAutoOnly": {
+    "message": "桌面端会自动选择音轨。"
+  },
+  "groupConfidenceHigh": {
+    "message": "已匹配"
+  },
+  "groupConfidenceMedium": {
+    "message": "可能匹配"
+  },
+  "groupDuplicate": {
+    "message": "刚才已发送，请勿重复点击。"
+  },
+  "dupReused": {
+    "message": "Sluice 中正在下载该任务"
+  },
+  "dupPossible": {
+    "message": "可能与已有任务重复"
+  },
+  "captureUnknown": {
+    "message": "Sluice 可能已接收这次下载，请先查看任务再重试"
+  },
+  "dupSaveAnyway": {
+    "message": "仍然下载"
+  },
+  "dupCompletedExists": {
+    "message": "已下载且原文件仍在"
+  },
+  "dupPausedPartial": {
+    "message": "已有未完成的下载数据"
+  },
+  "dupViewExisting": {
+    "message": "查看已有任务"
+  },
+  "recoverWaitingTitle": {
+    "message": "正在为此任务获取新链接"
+  },
+  "recoverGetLink": {
+    "message": "获取新链接"
+  },
+  "recoverStopWaiting": {
+    "message": "停止等待"
+  },
+  "recoverContinued": {
+    "message": "已从保存位置继续"
+  },
+  "recoverMustRedownload": {
+    "message": "需要重新下载"
+  },
+  "recoverKeptProgress": {
+    "message": "未更换，已保留原进度"
+  },
+  "recoverRestartLost": {
+    "message": "后台已重启，等待已停止"
+  },
+  "recoverExpired": {
+    "message": "等待已超时"
+  },
+  "recoverCanceled": {
+    "message": "已停止等待"
+  },
+  "recoverSavedBytes": {
+    "message": "已保存 $1"
+  },
+  "diagRun": {
+    "message": "运行完整检查"
+  },
+  "diagRunning": {
+    "message": "正在检查…"
+  },
+  "diagNotRun": {
+    "message": "还没有运行完整检查"
+  },
+  "diagOwnLabel": {
+    "message": "Sluice 桌面端"
+  },
+  "diagOwnConnected": {
+    "message": "已连接"
+  },
+  "diagOwnDisconnected": {
+    "message": "未连接"
+  },
+  "diagOwnIncompatible": {
+    "message": "需要版本匹配"
+  },
+  "diagOwnUnknown": {
+    "message": "未检测到"
+  },
+  "diagCheckHost": {
+    "message": "Sluice 助手"
+  },
+  "diagCheckPipe": {
+    "message": "本机连接"
+  },
+  "diagCheckDaemon": {
+    "message": "Sluice 后台程序"
+  },
+  "diagCheckProtocol": {
+    "message": "共享协议"
+  },
+  "diagCheckVersion": {
+    "message": "版本是否一致"
+  },
+  "diagCheckNdm": {
+    "message": "Neat Download Manager 扩展"
+  },
+  "diagStateOk": {
+    "message": "通过"
+  },
+  "diagStateFail": {
+    "message": "未通过"
+  },
+  "diagStateUnknown": {
+    "message": "未检查"
+  },
+  "diagNdmOff": {
+    "message": "未检测到"
+  },
+  "diagNdmBusy": {
+    "message": "端口被其他程序占用"
+  },
+  "diagNdmIdle": {
+    "message": "已就绪，等待浏览器连接"
+  },
+  "diagNdmConnected": {
+    "message": "扩展已连接"
+  },
+  "diagNdmUnknown": {
+    "message": "未检测到"
+  },
+  "diagHostUnsupported": {
+    "message": "此宿主不支持完整诊断"
+  },
+  "diagInstallUnpacked": {
+    "message": "从文件夹加载（开发者）"
+  },
+  "diagInstallStore": {
+    "message": "从商店安装"
+  },
+  "diagInstallUnknown": {
+    "message": "无法确定安装方式"
+  },
+  "diagDoubleSluice": {
+    "message": "这个浏览器里还有另一份 Sluice 扩展在运行。请只保留一份启用。"
+  },
+  "diagNdmDetected": {
+    "message": "曾在此浏览器中检测到 Neat Download Manager 扩展活动。"
+  },
+  "diagVersionCompatNote": {
+    "message": "两边版本号不同，但可以配合使用，不需要处理。"
+  },
+  "diagNoteDesktopUpdate": {
+    "message": "更新桌面端不会替换 Chrome 里已经加载的扩展。更新后如果看起来还是旧状态，请在 chrome://extensions 里重新加载扩展。"
+  },
+  "diagFallback": {
+    "message": "没有连上时，Chrome 会照常下载，不会丢文件。"
+  },
+  "diagRepairConsent": {
+    "message": "打开“隐私与停用”，启用扩展后重新检查。"
+  },
+  "diagRepairHostMissing": {
+    "message": "Sluice 桌面端可能还没有为这个浏览器做好设置。请重新运行 Sluice 安装程序，重启 Chrome 后再检查。"
+  },
+  "diagRepairHostForbidden": {
+    "message": "这台电脑上的 Sluice 不允许这个扩展。请重新运行桌面端设置后再检查。"
+  },
+  "diagRepairHostExited": {
+    "message": "Sluice 助手没有回答就退出了。请启动 Sluice 桌面端后再检查。"
+  },
+  "diagRepairTimeout": {
+    "message": "Sluice 没有及时回应。请重新检查，期间 Chrome 会照常下载。"
+  },
+  "diagRepairStartDesktop": {
+    "message": "请启动 Sluice 桌面端，稍等片刻后再检查。"
+  },
+  "diagRepairPipeLost": {
+    "message": "桌面端停止回应了。请重新启动 Sluice 桌面端后再检查。"
+  },
+  "diagRepairProtocol": {
+    "message": "请更新 Sluice 桌面端或扩展，让两边使用相同的共享协议，然后再检查。"
+  },
+  "diagRepairMalformed": {
+    "message": "Sluice 桌面端发来了这个扩展看不懂的回答。请更新或重启 Sluice 后再检查。"
+  },
+  "diagRepairUpdateDesktop": {
+    "message": "更新 Sluice 桌面端后才能查看全部检查项；连接和下载仍然照常工作。"
+  },
+  "diagRepairReloadExtension": {
+    "message": "如果更新了 Chrome 扩展，请在 chrome://extensions 里重新加载扩展，然后再检查。"
+  },
+  "diagRepairReloadUnpacked": {
+    "message": "如果更新了扩展文件，请在 chrome://extensions 里重新加载文件夹，然后再检查。"
+  },
+  "diagRepairSingleCopy": {
+    "message": "请在 chrome://extensions 里只保留一份启用中的 Sluice 扩展，然后再检查。"
+  },
+  "diagRepairCheckAgain": {
+    "message": "请重新检查。如果仍然失败，就让 Chrome 照常下载。"
+  },
+  "siteHeading": {
+    "message": "本站"
+  },
+  "siteRuleLabel": {
+    "message": "本站接管方式"
+  },
+  "siteRuleFollow": {
+    "message": "跟随全局"
+  },
+  "siteRuleDirect": {
+    "message": "直接接管"
+  },
+  "siteRuleAsk": {
+    "message": "每次询问"
+  },
+  "siteRuleBrowser": {
+    "message": "留给 Chrome"
+  },
+  "siteModeAsk": {
+    "message": "每次询问"
+  },
+  "siteModeDirect": {
+    "message": "直接接管"
+  },
+  "siteModeBrowser": {
+    "message": "留给 Chrome"
+  },
+  "siteModeOff": {
+    "message": "关闭"
+  },
+  "siteSourceGlobal": {
+    "message": "全局设置"
+  },
+  "siteSourceSite": {
+    "message": "本站规则"
+  },
+  "siteSourcePause": {
+    "message": "自动接管已暂停"
+  },
+  "siteReasonNoConsent": {
+    "message": "尚未允许使用，本站规则不生效"
+  },
+  "siteReasonGlobalOff": {
+    "message": "全局接管已关闭，本站规则不生效"
+  },
+  "siteReasonPause": {
+    "message": "已暂停自动接管 15 分钟"
+  },
+  "siteReasonSiteBrowser": {
+    "message": "本站的下载留给 Chrome"
+  },
+  "siteReasonUnknownRestricted": {
+    "message": "无法确认来源页面，这次下载留给 Chrome"
+  },
+  "siteReasonOverrideUnsupported": {
+    "message": "桌面端还不支持按网站覆盖，暂不生效"
+  },
+  "sitePause": {
+    "message": "暂停自动接管 15 分钟"
+  },
+  "siteResume": {
+    "message": "立即恢复"
+  },
+  "siteDelete": {
+    "message": "删除本站偏好"
+  },
+  "sitePauseHint": {
+    "message": "暂停对所有网站生效且是临时的，不会改变正在下载的任务"
+  },
+  "sitePauseRemaining": {
+    "message": "剩余 {time}"
+  },
+  "siteOverridePending": {
+    "message": "暂未生效"
+  }
 }

@@ -424,6 +424,154 @@ async fn remove_stops_task_deletes_part_and_only_own_finished_file() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn remove_without_delete_file_part_behavior_by_state() {
+    // Paused with progress/checkpoint: manager removes owned `.part` per manager spec
+    // ("先停再删 .part；delete_file 才删成品"), even when delete_file is false.
+    let h_paused = Harness::new(fast_settings()).await;
+    h_paused.http().set_probe(ProbeScript::Info(http_probe_with(
+        "paused.bin",
+        Some(1000),
+        Some("\"a\""),
+    )));
+    h_paused.http().set_run(RunScript::HoldWithProgress {
+        done: 200,
+        checkpoint: serde_json::json!({"pos": 200}),
+    });
+    let pid = h_paused.add("https://example.test/paused.bin").await;
+    h_paused
+        .wait_state(pid, |s| matches!(s, TaskState::Running))
+        .await;
+    let p_part = h_paused.downloads.join("paused.bin.part");
+    fs::write(&p_part, b"partial-paused").unwrap();
+    h_paused.cmd(Command::Pause { id: pid }).await;
+    h_paused
+        .wait_state(pid, |s| matches!(s, TaskState::Paused))
+        .await;
+    let r = h_paused
+        .cmd(Command::Remove {
+            id: pid,
+            delete_file: false,
+        })
+        .await;
+    assert_eq!(r, Reply::Ok);
+    assert!(
+        !p_part.exists(),
+        "manager deletes owned .part on Remove even with delete_file=false"
+    );
+
+    // Failed with progress/checkpoint: owned `.part` is also deleted.
+    let h_failed = Harness::new(fast_settings()).await;
+    h_failed.http().set_probe(ProbeScript::Info(http_probe_with(
+        "failed.bin",
+        Some(1000),
+        Some("\"a\""),
+    )));
+    h_failed.http().set_run(RunScript::HoldWithProgress {
+        done: 150,
+        checkpoint: serde_json::json!({"pos": 150}),
+    });
+    let fid = h_failed.add("https://example.test/failed.bin").await;
+    h_failed
+        .wait_state(fid, |s| matches!(s, TaskState::Running))
+        .await;
+    let f_part = h_failed.downloads.join("failed.bin.part");
+    fs::write(&f_part, b"partial-failed").unwrap();
+    h_failed.http().set_run(RunScript::Fail(ErrorKind::Network));
+    h_failed.cmd(Command::Pause { id: fid }).await;
+    h_failed
+        .wait_state(fid, |s| matches!(s, TaskState::Paused))
+        .await;
+    h_failed.cmd(Command::Resume { id: fid }).await;
+    h_failed
+        .wait_state(fid, |s| matches!(s, TaskState::Failed { .. }))
+        .await;
+    let r = h_failed
+        .cmd(Command::Remove {
+            id: fid,
+            delete_file: false,
+        })
+        .await;
+    assert_eq!(r, Reply::Ok);
+    assert!(
+        !f_part.exists(),
+        "manager deletes owned .part on Failed Remove even with delete_file=false"
+    );
+
+    // AwaitingConfirm (no checkpoint, done=0): any same-named `.part` is left untouched.
+    let mut ask_settings = fast_settings();
+    ask_settings.capture = CaptureMode::Ask;
+    let h_ask = Harness::new(ask_settings).await;
+    h_ask.http().set_probe(ProbeScript::Info(http_probe_with(
+        "ask.bin",
+        Some(1000),
+        Some("\"a\""),
+    )));
+    let cap = h_ask
+        .cmd(Command::Capture {
+            capture: Capture {
+                request: RequestSpec::new("https://example.test/ask.bin"),
+                kind: None,
+                file_name: Some("ask.bin".into()),
+                size: None,
+                page_title: None,
+                site: None,
+                relink: None,
+                correlation: None,
+                save_anyway: false,
+                variant: None,
+                track: None,
+                explicit: true,
+            },
+        })
+        .await;
+    let ask_id = match cap {
+        Reply::Task { task } => task.id,
+        other => panic!("expected Task reply, got {other:?}"),
+    };
+    h_ask
+        .wait_state(ask_id, |s| matches!(s, TaskState::AwaitingConfirm))
+        .await;
+    let a_part = h_ask.downloads.join("ask.bin.part");
+    fs::write(&a_part, b"foreign-ask").unwrap();
+    let r = h_ask
+        .cmd(Command::Remove {
+            id: ask_id,
+            delete_file: false,
+        })
+        .await;
+    assert_eq!(r, Reply::Ok);
+    assert!(
+        a_part.exists(),
+        "AwaitingConfirm has no file ownership so .part stays untouched"
+    );
+
+    // Probing (no checkpoint, done=0): any same-named `.part` is left untouched.
+    let h_probe = Harness::new(fast_settings()).await;
+    let probe_gate = Arc::new(Notify::new());
+    h_probe.http().set_probe(ProbeScript::Gate(
+        probe_gate,
+        http_probe_with("probe.bin", Some(1000), Some("\"a\"")),
+    ));
+    let pr_id = h_probe.add("https://example.test/probe.bin").await;
+    h_probe
+        .wait_state(pr_id, |s| matches!(s, TaskState::Probing))
+        .await;
+    let pr_part = h_probe.downloads.join("probe.bin.part");
+    fs::write(&pr_part, b"foreign-probe").unwrap();
+    let r = h_probe
+        .cmd(Command::Remove {
+            id: pr_id,
+            delete_file: false,
+        })
+        .await;
+    assert_eq!(r, Reply::Ok);
+    assert!(
+        pr_part.exists(),
+        "Probing has no file ownership so .part stays untouched"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn remove_deletes_hls_part_folder() {
     let h = Harness::new(fast_settings()).await;
     h.hls()
@@ -855,6 +1003,12 @@ fn capture(url: &str, title: Option<&str>) -> Command {
             file_name: title.map(str::to_string),
             size: None,
             page_title: title.map(str::to_string),
+            site: None,
+            relink: None,
+            correlation: None,
+            save_anyway: false,
+            variant: None,
+            track: None,
             explicit: true,
         },
     }
@@ -1068,4 +1222,99 @@ async fn forbidding_direct_connections_also_stops_looks_under_way() {
     assert!(
         matches!(free.await.unwrap(), Reply::Error { error } if error.kind == ErrorKind::Cancelled)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn relink_rejects_equal_validators_on_another_resource_with_saved_bytes() {
+    let h = Harness::new(fast_settings()).await;
+    h.http().set_run(RunScript::Hold);
+    let id = h.add("http://127.0.0.1/old").await;
+    h.wait_state(id, |state| matches!(state, TaskState::Running))
+        .await;
+    h.cmd(Command::Pause { id }).await;
+    h.wait_state(id, |state| matches!(state, TaskState::Paused))
+        .await;
+    wait_until(|| h.store.load_tasks().unwrap()[0].checkpoint.is_some()).await;
+
+    let before = h.store.load_tasks().unwrap().remove(0);
+    let reply = h
+        .cmd(Command::Relink {
+            id,
+            request: RequestSpec::new("http://127.0.0.1/other"),
+        })
+        .await;
+    assert!(matches!(reply, Reply::Error { error } if error.kind == ErrorKind::RemoteChanged));
+    let after = h.store.load_tasks().unwrap().remove(0);
+    assert!(before.request.url == after.request.url);
+    assert!(before.checkpoint == after.checkpoint);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hls_relink_preserves_parts_when_no_selected_playlist_identity_is_available() {
+    let h = Harness::new(fast_settings()).await;
+    let mut original = NewTask::new(RequestSpec::new("http://127.0.0.1/video.m3u8"));
+    original.kind = Some(TaskKind::Hls);
+    original.paused = true;
+    let id = h.add_with(original).await;
+    let task = h.wait_view(id, |view| !view.file_name.is_empty()).await;
+    let part_dir = task.dir.join(format!("{}.part", task.file_name));
+    fs::create_dir_all(&part_dir).unwrap();
+    fs::write(part_dir.join("piece"), b"saved").unwrap();
+    let before = h.store.load_tasks().unwrap().remove(0);
+    assert!(before.checkpoint.is_none());
+
+    let reply = h
+        .cmd(Command::Relink {
+            id,
+            request: RequestSpec::new(["http://127.0.0.1/video.m3u8", "new=1"].join("?")),
+        })
+        .await;
+    assert!(matches!(reply, Reply::Error { error } if error.kind == ErrorKind::RemoteChanged));
+    let after = h.store.load_tasks().unwrap().remove(0);
+    assert!(before.request.url == after.request.url);
+    assert_eq!(fs::read(part_dir.join("piece")).unwrap(), b"saved");
+}
+
+#[tokio::test(start_paused = true)]
+async fn relink_refuses_while_the_previous_run_can_still_write() {
+    let h = Harness::new(fast_settings()).await;
+    h.http().set_run(RunScript::Hang);
+    let id = h.add("http://127.0.0.1/old").await;
+    h.wait_state(id, |state| matches!(state, TaskState::Running))
+        .await;
+    h.cmd(Command::Pause { id }).await;
+    let reply = h
+        .cmd(Command::Relink {
+            id,
+            request: RequestSpec::new("http://127.0.0.1/replacement"),
+        })
+        .await;
+    assert!(matches!(reply, Reply::Error { error } if error.kind == ErrorKind::InvalidInput));
+    assert_eq!(h.get(id).await.unwrap().url, "http://127.0.0.1/old");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hls_relink_with_checkpoint_rejects_engine_without_preflight_support() {
+    let h = Harness::new(fast_settings()).await;
+    h.hls().set_run(RunScript::HoldWithProgress {
+        done: 5,
+        checkpoint: serde_json::json!({"fixture": "saved"}),
+    });
+    let mut original = NewTask::new(RequestSpec::new("http://127.0.0.1/video.m3u8"));
+    original.kind = Some(TaskKind::Hls);
+    let id = h.add_with(original).await;
+    h.wait_state(id, |state| matches!(state, TaskState::Running))
+        .await;
+    h.cmd(Command::Pause { id }).await;
+    wait_until(|| h.store.load_tasks().unwrap()[0].checkpoint.is_some()).await;
+    let before = h.store.load_tasks().unwrap().remove(0);
+    let reply = h
+        .cmd(Command::Relink {
+            id,
+            request: RequestSpec::new("http://127.0.0.1/replacement.m3u8"),
+        })
+        .await;
+    assert!(matches!(reply, Reply::Error { error } if error.kind == ErrorKind::RemoteChanged));
+    let after = h.store.load_tasks().unwrap().remove(0);
+    assert!(before.request.url == after.request.url && before.checkpoint == after.checkpoint);
 }

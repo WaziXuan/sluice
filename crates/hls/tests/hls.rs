@@ -67,6 +67,516 @@ async fn probe_media_playlist_reports_name_and_unknown_size() {
 }
 
 #[tokio::test]
+async fn explicit_track_token_cannot_be_transplanted_to_current_variant() {
+    let server = track_selection_server().await;
+    let (url, variant) = track_selection_variant(&server, "/master.m3u8").await;
+    let (_, other) = track_selection_variant(&server, "/other.m3u8").await;
+    let (_, foreign_version) = other.rsplit_once(':').expect("version");
+    let (_, version) = variant.rsplit_once(':').expect("version");
+    let dir = tempfile::tempdir().expect("dir");
+    let invalid = format!("{variant}:audio:t1:1:{foreign_version}");
+    let before = server.seen().len();
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "v.mp4",
+        1,
+        false,
+        None,
+        Some(&invalid),
+    );
+    assert!(
+        run_job(&engine(None), job, job_context(None))
+            .await
+            .is_err()
+    );
+    assert_eq!(server.seen().len() - before, 1);
+    let valid = format!("{variant}:audio:t1:1:{version}");
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "v.mp4",
+        1,
+        false,
+        None,
+        Some(&valid),
+    );
+    assert!(run_job(&engine(None), job, job_context(None)).await.is_ok());
+}
+
+#[tokio::test]
+async fn explicit_audio_only_transport_stream_keeps_ts_and_rejects_video() {
+    let server = track_selection_server().await;
+    let (url, variant) = track_selection_variant(&server, "/master.m3u8").await;
+    let explicit = explicit_track_id(&variant, "audio", 1);
+    let dir = tempfile::tempdir().expect("dir");
+    let audio_ts = track_ts_audio(0x03);
+    server.set("/b.aac", route(audio_ts.clone()));
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "v.mp4",
+        1,
+        false,
+        None,
+        Some(&explicit),
+    );
+    let outcome = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect("audio-only TS");
+    assert_eq!(
+        outcome.path.extension().and_then(|ext| ext.to_str()),
+        Some("ts")
+    );
+    assert_eq!(
+        std::fs::read(outcome.path).expect("transport stream"),
+        audio_ts
+    );
+    server.set("/b.aac", route(track_ts_audio(0x1b)));
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "video.mp4",
+        1,
+        false,
+        None,
+        Some(&explicit),
+    );
+    assert!(
+        run_job(&engine(None), job, job_context(None))
+            .await
+            .is_err()
+    );
+    assert!(!dir.path().join("video.ts").exists());
+}
+
+fn track_ts_audio(stream_type: u8) -> Vec<u8> {
+    fn psi(pid: u8, section: &[u8]) -> [u8; 188] {
+        let mut packet = [0xff; 188];
+        packet[..5].copy_from_slice(&[0x47, 0x40, pid, 0x10, 0]);
+        packet[5..5 + section.len()].copy_from_slice(section);
+        let crc = section.iter().fold(u32::MAX, |mut crc, byte| {
+            crc ^= u32::from(*byte) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x80000000 == 0 {
+                    crc << 1
+                } else {
+                    (crc << 1) ^ 0x04c11db7
+                };
+            }
+            crc
+        });
+        packet[5 + section.len()..9 + section.len()].copy_from_slice(&crc.to_be_bytes());
+        packet
+    }
+    let pat = psi(0, &[0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe0, 32]);
+    let pmt = psi(
+        32,
+        &[
+            2,
+            0xb0,
+            18,
+            0,
+            1,
+            0xc1,
+            0,
+            0,
+            0xe0,
+            33,
+            0xf0,
+            0,
+            stream_type,
+            0xe0,
+            33,
+            0xf0,
+            0,
+        ],
+    );
+    let mut data = [0xff; 188];
+    data[..10].copy_from_slice(&[0x47, 0x40, 33, 0x10, 0, 0, 1, 0xc0, 0, 0]);
+    [pat, pmt, data].concat()
+}
+
+#[tokio::test]
+async fn explicit_track_selection_fetches_only_selected_language() {
+    let server = track_selection_server().await;
+    let (url, variant) = track_selection_variant(&server, "/master.m3u8").await;
+    let explicit = explicit_track_id(&variant, "av", 1);
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "v.mp4",
+        1,
+        false,
+        None,
+        Some(&explicit),
+    );
+    let before = server.seen().len();
+    let error = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect_err("requires ffmpeg");
+    assert!(error.message.contains("ffmpeg"));
+    let requests = server.seen();
+    let paths: Vec<_> = requests[before..].iter().map(|r| r.path.as_str()).collect();
+    assert!(paths.contains(&"/b.m3u8") && paths.contains(&"/b.aac"));
+    assert!(!paths.contains(&"/a.m3u8") && !paths.contains(&"/a.aac"));
+    assert!(!dir.path().join("v.mp4").exists());
+}
+
+#[tokio::test]
+async fn explicit_audio_only_uses_real_extension_and_never_fetches_video() {
+    let server = track_selection_server().await;
+    let (url, variant) = track_selection_variant(&server, "/master.m3u8").await;
+    let explicit = explicit_track_id(&variant, "audio", 1);
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "v.mp4",
+        1,
+        false,
+        None,
+        Some(&explicit),
+    );
+    let before = server.seen().len();
+    let result = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect("raw audio");
+    assert_eq!(
+        result.path.extension().and_then(|ext| ext.to_str()),
+        Some("aac")
+    );
+    assert_eq!(
+        std::fs::read(&result.path).expect("audio bytes"),
+        track_adts()
+    );
+    assert!(
+        !server.seen()[before..]
+            .iter()
+            .any(|r| r.path.starts_with("/video"))
+    );
+}
+
+#[tokio::test]
+async fn explicit_audio_only_refuses_unknown_format_without_ffmpeg() {
+    let server = track_selection_server().await;
+    server.set("/b.aac", route(pattern(500, 17)));
+    let (url, variant) = track_selection_variant(&server, "/master.m3u8").await;
+    let explicit = explicit_track_id(&variant, "audio", 1);
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "v.mp4",
+        1,
+        false,
+        None,
+        Some(&explicit),
+    );
+    let before = server.seen().len();
+    let error = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect_err("unknown format");
+    assert!(error.message.contains("ffmpeg"));
+    assert!(
+        !server.seen()[before..]
+            .iter()
+            .any(|r| r.path.starts_with("/video"))
+    );
+    for name in ["v.mp4", "v.ts", "v.aac", "v.mka"] {
+        assert!(!dir.path().join(name).exists());
+    }
+}
+
+#[tokio::test]
+async fn explicit_track_rejects_foreign_group_master_and_version_before_children() {
+    let server = track_selection_server().await;
+    let (url, variant) = track_selection_variant(&server, "/master.m3u8").await;
+    let (other_url, _) = track_selection_variant(&server, "/other.m3u8").await;
+    let (rotated_url, _) = track_selection_variant(&server, "/master.m3u8?revision=two").await;
+    for (address, id) in [
+        (&url, explicit_track_id(&variant, "audio", 2)),
+        (&other_url, explicit_track_id(&variant, "audio", 1)),
+        (&rotated_url, explicit_track_id(&variant, "audio", 1)),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let job = make_job(
+            address,
+            vec![],
+            dir.path(),
+            "v.mp4",
+            1,
+            false,
+            None,
+            Some(&id),
+        );
+        let before = server.seen().len();
+        let error = run_job(&engine(None), job, job_context(None))
+            .await
+            .expect_err("stale choice");
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert_eq!(server.seen().len() - before, 1);
+    }
+}
+
+#[tokio::test]
+async fn explicit_track_preserves_numeric_auto_for_audio_group() {
+    let server = track_selection_server().await;
+    let url = server.url("/master.m3u8");
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, None, Some("0"));
+    let error = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect_err("requires ffmpeg");
+    assert!(error.message.contains("ffmpeg"));
+    assert!(server.seen().iter().any(|r| r.path == "/a.m3u8"));
+    assert!(!server.seen().iter().any(|r| r.path == "/b.m3u8"));
+}
+
+async fn track_selection_variant(server: &TestServer, path: &str) -> (String, String) {
+    let url = server.url(path);
+    let info = engine(None)
+        .probe(&RequestSpec::new(&url))
+        .await
+        .expect("probe");
+    (url, info.variants[0].id.clone())
+}
+
+fn explicit_track_id(variant: &str, mode: &str, index: usize) -> String {
+    let (_, version) = variant.rsplit_once(':').expect("version");
+    format!("{variant}:{mode}:t1:{index}:{version}")
+}
+
+fn track_adts() -> Vec<u8> {
+    // Two synthetic, 9-byte ADTS frames with monotonically adjacent headers.
+    [0xff, 0xf1, 0x50, 0x80, 0x01, 0x3f, 0xfc, 0x11, 0x22].repeat(2)
+}
+
+async fn track_selection_server() -> TestServer {
+    let server = TestServer::start().await;
+    let master = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"main\",NAME=\"A\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"a.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"main\",NAME=\"B\",LANGUAGE=\"zh\",URI=\"b.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"elsewhere\",NAME=\"B\",LANGUAGE=\"zh\",URI=\"b.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"main\"\nvideo.m3u8\n";
+    server.set("/master.m3u8", route(master));
+    server.set("/other.m3u8", route(master));
+    server.set(
+        "/video.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\nvideo.ts\n#EXT-X-ENDLIST\n"),
+    );
+    server.set(
+        "/a.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\na.aac\n#EXT-X-ENDLIST\n"),
+    );
+    server.set(
+        "/b.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\nb.aac\n#EXT-X-ENDLIST\n"),
+    );
+    server.set("/a.aac", route(track_adts()));
+    server.set("/b.aac", route(track_adts()));
+    server.set("/video.ts", route(pattern(500, 16)));
+    server
+}
+
+#[tokio::test]
+async fn track_checkpoint_binds_variant_audio_and_timeline() {
+    let server = TestServer::start().await;
+    let master = |language| {
+        format!(
+            "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Main\",LANGUAGE=\"{language}\",DEFAULT=YES\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=200,AUDIO=\"a\"\nvideo.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"a\"\nvideo.m3u8\n"
+        )
+    };
+    let media = |duration| format!("#EXTM3U\n#EXTINF:{duration},\npiece.ts\n#EXT-X-ENDLIST\n");
+    server.set("/master.m3u8", route(master("en")));
+    server.set("/video.m3u8", route(media(1)));
+    server.set("/piece.ts", route(pattern(500, 91)));
+    let hls = engine(None);
+    let url = server.url("/master.m3u8");
+    let dir = tempfile::tempdir().expect("dir");
+    let record = |index: usize| {
+        let hls = &hls;
+        let url = &url;
+        let dir = &dir;
+        async move {
+            let info = hls.probe(&RequestSpec::new(url)).await.expect("probe");
+            let job = make_job(
+                url,
+                vec![],
+                dir.path(),
+                "v.mp4",
+                1,
+                false,
+                None,
+                Some(&info.variants[index].id),
+            );
+            let parts = job_context(None);
+            let sink = parts.sink.clone();
+            run_job(hls, job, parts).await.expect("run");
+            sink.last().expect("checkpoint")["fingerprint"]
+                .as_str()
+                .expect("digest")
+                .to_owned()
+        }
+    };
+    let high = record(0).await;
+    let low = record(1).await;
+    assert_ne!(high, low);
+    server.set("/master.m3u8", route(master("zh")));
+    let other_language = record(1).await;
+    assert_ne!(low, other_language);
+    server.set("/video.m3u8", route(media(2)));
+    assert_ne!(other_language, record(1).await);
+}
+
+#[tokio::test]
+async fn track_external_audio_without_ffmpeg_cannot_publish_silent_video() {
+    let server = TestServer::start().await;
+    server.set(
+        "/master.m3u8",
+        route(
+            "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio\",URI=\"audio.m3u8\",DEFAULT=YES\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"a\"\nvideo.m3u8\n",
+        ),
+    );
+    server.set(
+        "/video.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\nvideo.ts\n#EXT-X-ENDLIST\n"),
+    );
+    server.set(
+        "/audio.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\naudio.ts\n#EXT-X-ENDLIST\n"),
+    );
+    server.set("/video.ts", route(pattern(500, 91)));
+    server.set("/audio.ts", route(pattern(500, 92)));
+    let url = server.url("/master.m3u8");
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, None, None);
+    let err = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect_err("requires mux");
+    assert!(err.message.contains("ffmpeg"));
+    assert!(
+        server
+            .seen()
+            .iter()
+            .any(|request| request.path == "/audio.ts")
+    );
+    assert!(!dir.path().join("v.mp4").exists());
+    assert!(!dir.path().join("v.ts").exists());
+}
+
+#[tokio::test]
+async fn track_probe_selection_expires_when_master_changes() {
+    let server = TestServer::start().await;
+    let master = |language| {
+        format!(
+            "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Main\",LANGUAGE=\"{language}\",DEFAULT=YES\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"a\"\nvideo.m3u8\n"
+        )
+    };
+    server.set("/master.m3u8", route(master("en")));
+    server.set(
+        "/video.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\npiece.ts\n#EXT-X-ENDLIST\n"),
+    );
+    server.set("/piece.ts", route(pattern(500, 91)));
+    let hls = engine(None);
+    let url = server.url("/master.m3u8");
+    let info = hls.probe(&RequestSpec::new(&url)).await.expect("probe");
+    let count = server.seen().len();
+    server.set("/master.m3u8", route(master("zh")));
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "v.mp4",
+        1,
+        false,
+        None,
+        Some(&info.variants[0].id),
+    );
+    let result = run_job(&hls, job, job_context(None)).await;
+    assert!(result.is_err());
+    assert_eq!(server.seen().len() - count, 1);
+    assert!(!dir.path().join("v.ts").exists());
+}
+
+#[tokio::test]
+async fn track_missing_audio_group_stops_before_video_fetch() {
+    let server = TestServer::start().await;
+    server.set(
+        "/master.m3u8",
+        route("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"missing\"\nvideo.m3u8\n"),
+    );
+    server.set(
+        "/video.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\npiece.ts\n#EXT-X-ENDLIST\n"),
+    );
+    let url = server.url("/master.m3u8");
+    assert!(engine(None).probe(&RequestSpec::new(&url)).await.is_err());
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, None, None);
+    assert!(
+        run_job(&engine(None), job, job_context(None))
+            .await
+            .is_err()
+    );
+    assert!(
+        !server
+            .seen()
+            .iter()
+            .any(|request| request.path == "/video.m3u8")
+    );
+}
+
+#[tokio::test]
+async fn track_default_embedded_beats_external_fallback() {
+    let server = TestServer::start().await;
+    server.set(
+        "/master.m3u8",
+        route(
+            "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",DEFAULT=YES\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Other\",URI=\"other.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"a\"\nvideo.m3u8\n",
+        ),
+    );
+    server.set(
+        "/video.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\npiece.ts\n#EXT-X-ENDLIST\n"),
+    );
+    server.set("/piece.ts", route(pattern(500, 91)));
+    let hls = engine(None);
+    let url = server.url("/master.m3u8");
+    let probe = hls.probe(&RequestSpec::new(&url)).await;
+    assert!(probe.is_ok());
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, None, None);
+    assert!(run_job(&hls, job, job_context(None)).await.is_ok());
+    assert!(
+        !server
+            .seen()
+            .iter()
+            .any(|request| request.path == "/other.m3u8")
+    );
+}
+
+#[tokio::test]
 async fn probe_master_lists_variants_best_first() {
     let server = TestServer::start().await;
     let low = "#EXTM3U\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n";
@@ -1710,4 +2220,43 @@ async fn a_sign_in_in_the_link_reaches_every_piece() {
             request.path
         );
     }
+}
+
+#[tokio::test]
+async fn playlist_change_after_relink_preflight_preserves_checkpointed_pieces() {
+    let server = TestServer::start().await;
+    server.set(
+        "/relink.m3u8",
+        route("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:2\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n"),
+    );
+    server.set("/a.ts", route(pattern(1000, 500)));
+    let dir = tempfile::tempdir().unwrap();
+    let job = make_job(
+        &server.url("/relink.m3u8"),
+        vec![],
+        dir.path(),
+        "relink.mp4",
+        2,
+        false,
+        Some(serde_json::json!({
+            "v": 2,
+            "fingerprint": "previously-verified-version",
+            "done": [0],
+            "relink_verified": true,
+        })),
+        None,
+    );
+    let part = part_dir_for(&job.target);
+    std::fs::create_dir_all(&part).unwrap();
+    std::fs::write(part.join(".sluice-owner"), job.id.0.to_string()).unwrap();
+    std::fs::write(part.join("piece_000000.seg"), b"saved").unwrap();
+    let error = run_job(&engine(None), job, job_context(None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::RemoteChanged);
+    assert_eq!(
+        std::fs::read(part.join("piece_000000.seg")).unwrap(),
+        b"saved"
+    );
+    assert_eq!(server.seen().len(), 1);
 }

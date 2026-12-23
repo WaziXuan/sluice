@@ -13,6 +13,7 @@ use sluice_core::{
 };
 use sluice_ipc::{Client, Handler};
 use sluice_manager::Manager;
+use sluice_manager::identity::{CaptureIntent, CaptureRequest, DuplicateOutcome};
 use sluice_plugin::{Registry, Tried};
 use sluice_store::Store;
 use tokio::sync::{broadcast, mpsc};
@@ -419,7 +420,16 @@ impl Progress {
     /// Looks at the answer to a capture. One that still waits for its confirm window
     /// shows the progress there.
     fn follow(&self, reply: &Reply) {
-        if let Reply::Task { task } = reply
+        let task = match reply {
+            Reply::Task { task } => Some(task),
+            Reply::CaptureResult {
+                task,
+                reused: false,
+                ..
+            } => task.as_ref(),
+            _ => None,
+        };
+        if let Some(task) = task
             && self.on.load(Ordering::SeqCst)
             && !matches!(task.state, TaskState::AwaitingConfirm | TaskState::Done)
         {
@@ -431,6 +441,117 @@ impl Progress {
     fn shows(&self, id: TaskId) -> bool {
         self.on.load(Ordering::SeqCst) && self.windows.is_open(id)
     }
+}
+
+async fn capture_reply(manager: &Manager, mut capture: Capture) -> Reply {
+    if capture.correlation.as_deref().is_some_and(|correlation| {
+        correlation.is_empty()
+            || correlation.len() > 128
+            || !correlation
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
+    }) {
+        return Reply::Error {
+            error: Error::new(
+                ErrorKind::InvalidInput,
+                "无法执行操作：请求关联号格式不正确",
+            ),
+        };
+    }
+    if capture.relink.is_some() {
+        // The manager owns session authentication and candidate validation.
+        return manager.handle(Command::Capture { capture }).await;
+    }
+    if capture.variant.as_ref().is_some_and(|variant| {
+        variant.is_empty()
+            || variant.len() > 128
+            || !variant
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b':')
+    }) {
+        return Reply::Error {
+            error: invalid_track(),
+        };
+    }
+    if let Some(track) = &capture.track {
+        let Some(variant) = capture.variant.as_mut() else {
+            return Reply::Error {
+                error: invalid_track(),
+            };
+        };
+        let Some((index, version)) = track.strip_prefix("t1:").and_then(|id| id.split_once(':'))
+        else {
+            return Reply::Error {
+                error: invalid_track(),
+            };
+        };
+        if index.parse::<usize>().is_err()
+            || version.len() != 32
+            || !version.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !variant.starts_with("v1:")
+            || variant
+                .rsplit_once(':')
+                .is_none_or(|(_, hash)| hash != version)
+        {
+            return Reply::Error {
+                error: invalid_track(),
+            };
+        }
+        variant.push_str(":av:");
+        variant.push_str(track);
+    }
+    let Some(correlation) = capture.correlation.take() else {
+        return manager.handle(Command::Capture { capture }).await;
+    };
+    let intent = if capture.save_anyway && capture.explicit {
+        CaptureIntent::SaveAnyway
+    } else {
+        CaptureIntent::Normal
+    };
+    let result = manager
+        .capture_checked(CaptureRequest {
+            variant: capture.variant.take(),
+            track: capture.track.take(),
+            capture,
+            correlation: Some(correlation.clone()),
+            intent,
+            probe: None,
+            playlist_digest: None,
+        })
+        .await;
+    if let Some(error) = result.error {
+        return Reply::Error { error };
+    }
+    let candidate_only =
+        result.task.is_some() && !result.decision.creates_task && !result.decision.swallows_click;
+    let possible_duplicate =
+        candidate_only || result.decision.outcome == DuplicateOutcome::PossibleDuplicate;
+    let task = if candidate_only { None } else { result.task };
+    let reused = task.is_some() && !result.decision.creates_task;
+    let disposition = match task.as_deref() {
+        _ if result.declined => "declined",
+        Some(_) if reused => "reused",
+        _ if possible_duplicate => "possible_duplicate",
+        Some(task) if task.state == TaskState::AwaitingConfirm => "pending_confirm",
+        Some(_) => "accepted",
+        None => "unknown",
+    };
+    Reply::CaptureResult {
+        correlation: Some(correlation),
+        disposition: disposition.into(),
+        task,
+        reused,
+        possible_duplicate,
+        candidate: result.decision.candidate_id,
+        reason: result.reason,
+    }
+}
+
+fn invalid_track() -> Error {
+    Error::new(
+        ErrorKind::InvalidInput,
+        "无法下载：音轨选择无效，请重新选择",
+    )
 }
 
 impl Live {
@@ -730,8 +851,8 @@ impl Handler for ServiceHandler {
                 self.quit.request_after_reply();
                 Box::pin(async { Reply::Ok })
             }
-            capture @ Command::Capture { .. } => Box::pin(async move {
-                let reply = self.manager.handle(capture).await;
+            Command::Capture { capture } => Box::pin(async move {
+                let reply = capture_reply(&self.manager, capture).await;
                 self.progress.follow(&reply);
                 reply
             }),

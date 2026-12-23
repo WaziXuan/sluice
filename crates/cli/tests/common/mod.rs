@@ -70,6 +70,7 @@ pub struct FakeState {
     pub last_remove_delete_file: Option<bool>,
     pub quit_received: bool,
     pub show_window_received: bool,
+    pub features: Vec<String>,
 }
 
 pub struct FakeDaemon {
@@ -112,6 +113,7 @@ impl Handler for FakeDaemon {
                     capture: state.settings.capture,
                     capture_min_bytes: state.settings.capture_min_bytes,
                     capture_skip_ext: state.settings.capture_skip_ext.clone(),
+                    features: state.features.clone(),
                 },
                 Command::Add { task } => {
                     let view = add_task(state, &task.request.url, TaskState::Queued);
@@ -124,9 +126,29 @@ impl Handler for FakeDaemon {
                         Reply::Declined
                     } else {
                         let view = add_task(state, &capture.request.url, TaskState::Queued);
-                        Reply::Task {
-                            task: Box::new(view),
+                        if capture.correlation.is_some() {
+                            Reply::CaptureResult {
+                                correlation: capture.correlation,
+                                disposition: "accepted".into(),
+                                task: Some(Box::new(view)),
+                                reused: false,
+                                possible_duplicate: false,
+                                candidate: None,
+                                reason: None,
+                            }
+                        } else {
+                            Reply::Task {
+                                task: Box::new(view),
+                            }
                         }
+                    }
+                }
+                Command::AwaitLink { on: true, .. }
+                    if state.features.iter().any(|f| f == "relink") =>
+                {
+                    Reply::AwaitingLink {
+                        page: Some("http://127.0.0.1/private".into()),
+                        session: Some("session_12345678".into()),
                     }
                 }
                 Command::List => Reply::Tasks {

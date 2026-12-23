@@ -20,6 +20,14 @@ pub(crate) fn relink_keeps_progress(old: &ProbeInfo, new: &ProbeInfo) -> bool {
     if old.kind != new.kind {
         return false;
     }
+    if old.resumable && !new.resumable {
+        return false;
+    }
+    if is_html_content_type(new.content_type.as_deref())
+        && !is_html_content_type(old.content_type.as_deref())
+    {
+        return false;
+    }
     if old.total != new.total {
         return false;
     }
@@ -37,6 +45,19 @@ pub(crate) fn relink_keeps_progress(old: &ProbeInfo, new: &ProbeInfo) -> bool {
     true
 }
 
+fn is_html_content_type(ct: Option<&str>) -> bool {
+    let Some(raw) = ct else {
+        return false;
+    };
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base == "text/html" || base == "application/xhtml+xml"
+}
+
 /// Whether a task must not go on because the file is another one now. Only saved HTTP
 /// ranges can end up mixed: other HTTP downloads start from zero anyway, and the HLS
 /// engine compares the playlist itself.
@@ -50,7 +71,28 @@ pub(crate) fn resume_refused(old: &ProbeInfo, new: &ProbeInfo) -> bool {
 /// link can only be swapped when there is no progress to protect.
 pub(crate) fn relink_allowed(old: Option<&ProbeInfo>, new: &ProbeInfo, has_progress: bool) -> bool {
     match old {
-        Some(old) => relink_keeps_progress(old, new),
+        Some(old) => {
+            if !relink_keeps_progress(old, new) {
+                return false;
+            }
+            if has_progress && old.kind == TaskKind::Http {
+                let strong_old = crate::recovery::is_strong_etag(old.etag.as_deref());
+                let strong_new = crate::recovery::is_strong_etag(new.etag.as_deref());
+                if strong_old && strong_new {
+                    return old.etag.as_deref().map(str::trim)
+                        == new.etag.as_deref().map(str::trim);
+                }
+                if old.etag.is_some() || new.etag.is_some() {
+                    return false;
+                }
+                return old
+                    .last_modified
+                    .as_deref()
+                    .is_some_and(|lm| !lm.trim().is_empty())
+                    && old.total.is_some();
+            }
+            true
+        }
         None => !has_progress,
     }
 }
@@ -153,5 +195,39 @@ mod tests {
         lm_new.last_modified = Some("Tue, 02 Jan 2024 00:00:00 GMT".into());
         assert!(!relink_keeps_progress(&lm_old, &lm_new));
         assert!(relink_keeps_progress(&lm_old, &lm_old));
+    }
+
+    #[test]
+    fn relink_rejects_range_becoming_200() {
+        let old = probe(TaskKind::Http, Some(1000), Some("\"a\""));
+        let mut new = probe(TaskKind::Http, Some(1000), Some("\"a\""));
+        new.resumable = false;
+        assert!(!relink_keeps_progress(&old, &new));
+        assert!(resume_refused(&old, &new));
+    }
+
+    #[test]
+    fn relink_rejects_login_page_content_type() {
+        let mut old = probe(TaskKind::Http, Some(1000), Some("\"a\""));
+        old.content_type = Some("application/zip".into());
+        let mut new = probe(TaskKind::Http, Some(1000), Some("\"a\""));
+        new.content_type = Some("text/html; charset=utf-8".into());
+        assert!(!relink_keeps_progress(&old, &new));
+        assert!(resume_refused(&old, &new));
+    }
+
+    #[test]
+    fn relink_rejects_weak_etag_as_proof() {
+        let old = probe(TaskKind::Http, Some(1000), Some("W/\"a\""));
+        let new = probe(TaskKind::Http, Some(1000), Some("W/\"a\""));
+        assert!(!relink_allowed(Some(&old), &new, true));
+    }
+
+    #[test]
+    fn relink_allowed_rejects_missing_validators_with_progress() {
+        let old = probe(TaskKind::Http, Some(1000), None);
+        let new = probe(TaskKind::Http, Some(1000), None);
+        assert!(!relink_allowed(Some(&old), &new, true));
+        assert!(relink_allowed(Some(&old), &new, false));
     }
 }

@@ -14,6 +14,18 @@ function show(allowed, answered) {
   $('status').textContent = allowed ? msg('welcomeOn') : answered ? msg('welcomeOff') : '';
 }
 
+function showFloating(enabled) {
+  $('floatingYes').checked = enabled;
+  $('floatingNo').checked = !enabled;
+}
+showFloating((await chrome.storage.local.get('floating')).floating === true);
+for (const id of ['floatingYes', 'floatingNo']) {
+  $(id).addEventListener('change', () => chrome.storage.local.set({ floating: $('floatingYes').checked }));
+}
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.floating) showFloating(changes.floating.newValue === true);
+});
+
 async function answer(allowed) {
   const result = await chrome.runtime.sendMessage({ type: 'setConsent', allowed });
   show(!!(result && result.allowed), true);

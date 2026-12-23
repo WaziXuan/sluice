@@ -1,0 +1,1 @@
+{"app_version":"0.2.0","capture":"ask","capture_min_bytes":2097152,"capture_skip_ext":["txt"],"features":["hello","capture","get","show_window","summary","summaries","task_action","diag"],"reply":"hello","seq":1,"version":1}

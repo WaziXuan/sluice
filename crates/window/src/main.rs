@@ -4,6 +4,7 @@
 
 mod app;
 mod backend;
+pub mod batch;
 mod demo;
 mod dialogs;
 mod fmt;
@@ -14,6 +15,7 @@ mod motion;
 mod play;
 mod plugins;
 mod png;
+mod priority_ui;
 mod scripts;
 mod settings;
 mod shot;

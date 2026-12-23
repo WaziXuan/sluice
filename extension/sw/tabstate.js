@@ -8,6 +8,10 @@ const ENTRIES_PREFIX = 'tabs:';
 const PROTECTED_PREFIX = 'protected:';
 const ALT_PREFIX = 'alt:';
 const ERROR_PREFIX = 'error:';
+const GEN_PREFIX = 'gen:';
+const PLAYERS_PREFIX = 'players:';
+const ACTIVE_PLAYER_PREFIX = 'activePlayer:';
+const TITLE_PREFIX = 'title:';
 const HIDDEN_SITES_KEY = 'hiddenSites';
 
 const session = chrome.storage.session;
@@ -96,8 +100,9 @@ export function updateTabEntries(tabId, updater) {
 }
 
 export async function addTabEntry(tabId, entry) {
-  const protectedTab = await isTabProtected(tabId);
-  return updateTabEntries(tabId, (list) => {
+  // Enqueue before the first await so a later navigation cannot overtake this write.
+  return updateTabEntries(tabId, async (list) => {
+    const protectedTab = await isTabProtected(tabId);
     const next = addEntry(list, entry);
     return protectedTab ? markProtected(next) : next;
   });
@@ -112,16 +117,108 @@ export function markTabProtected(tabId) {
   });
 }
 
+export async function getTabGen(tabId) {
+  if (typeof tabId !== 'number' || tabId < 0) return '1';
+  try {
+    const key = `${GEN_PREFIX}${tabId}`;
+    const stored = await session.get(key);
+    const n = typeof stored[key] === 'number' && stored[key] > 0 ? stored[key] : 1;
+    return String(n);
+  } catch {
+    return '1';
+  }
+}
+
+export async function readPlayers(tabId) {
+  if (typeof tabId !== 'number' || tabId < 0) return [];
+  try {
+    const key = `${PLAYERS_PREFIX}${tabId}`;
+    const stored = await session.get(key);
+    return Array.isArray(stored[key]) ? stored[key] : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function readActivePlayerId(tabId) {
+  if (typeof tabId !== 'number' || tabId < 0) return null;
+  try {
+    const key = `${ACTIVE_PLAYER_PREFIX}${tabId}`;
+    const stored = await session.get(key);
+    return typeof stored[key] === 'string' && stored[key] ? stored[key] : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function readPageTitle(tabId) {
+  if (typeof tabId !== 'number' || tabId < 0) return '';
+  try {
+    const key = `${TITLE_PREFIX}${tabId}`;
+    const stored = await session.get(key);
+    return typeof stored[key] === 'string' ? stored[key] : '';
+  } catch {
+    return '';
+  }
+}
+
+export function writeFramePlayers(tabId, { gen, frameId = 0, players = [], activePlayerId = null, pageTitle = '' } = {}) {
+  if (typeof tabId !== 'number' || tabId < 0) return Promise.resolve(false);
+  return serialize(async () => {
+    const currentGen = await getTabGen(tabId);
+    if (gen !== undefined && gen !== null && String(gen) !== '' && String(gen) !== currentGen) {
+      return false;
+    }
+    const safeFrame = typeof frameId === 'number' ? frameId : 0;
+    const existing = await readPlayers(tabId);
+    const kept = existing.filter((p) => p && p.frameId !== safeFrame);
+    const normalized = (Array.isArray(players) ? players : []).slice(0, 24).map((p) => ({
+      playerId: typeof p.playerId === 'string' ? p.playerId.slice(0, 64) : '',
+      frameId: safeFrame,
+      title: typeof p.title === 'string' ? p.title.slice(0, 120) : '',
+      srcHint: typeof p.srcHint === 'string' && /^https?:\/\//i.test(p.srcHint) ? p.srcHint.slice(0, 2048) : '',
+      sources: Array.isArray(p.sources)
+        ? p.sources.filter((s) => typeof s === 'string' && /^https?:\/\//i.test(s)).slice(0, 8).map((s) => s.slice(0, 2048))
+        : [],
+      playing: p.playing === true,
+      area: typeof p.area === 'number' && Number.isFinite(p.area) ? Math.max(0, p.area) : 0,
+      isBlob: p.isBlob === true,
+      isCrossOrigin: safeFrame !== 0 || p.isCrossOrigin === true,
+      playTs: typeof p.playTs === 'number' && Number.isFinite(p.playTs) ? p.playTs : 0,
+    })).filter((p) => p.playerId);
+    const patch = { [`${PLAYERS_PREFIX}${tabId}`]: [...kept, ...normalized].slice(-48) };
+    if (safeFrame === 0) {
+      if (typeof activePlayerId === 'string' && normalized.some((p) => p.playerId === activePlayerId)) {
+        patch[`${ACTIVE_PLAYER_PREFIX}${tabId}`] = activePlayerId.slice(0, 64);
+      } else {
+        patch[`${ACTIVE_PLAYER_PREFIX}${tabId}`] = '';
+      }
+      if (typeof pageTitle === 'string' && pageTitle) {
+        patch[`${TITLE_PREFIX}${tabId}`] = pageTitle.slice(0, 120);
+      }
+    }
+    await session.set(patch);
+    return true;
+  });
+}
+
 export function clearTab(tabId) {
   if (typeof tabId !== 'number' || tabId < 0) return Promise.resolve();
   return serialize(async () => {
     try {
+      const genKey = `${GEN_PREFIX}${tabId}`;
+      const stored = await session.get(genKey);
+      const nextGen = (typeof stored[genKey] === 'number' && stored[genKey] > 0 ? stored[genKey] : 1) + 1;
       await session.remove([
         entriesKey(tabId),
         `${PROTECTED_PREFIX}${tabId}`,
         `${ALT_PREFIX}${tabId}`,
         `${ERROR_PREFIX}${tabId}`,
+        `${PLAYERS_PREFIX}${tabId}`,
+        `${ACTIVE_PLAYER_PREFIX}${tabId}`,
+        `${TITLE_PREFIX}${tabId}`,
       ]);
+      await session.set({ [genKey]: nextGen });
     } catch {
       // nothing to clear
     }
@@ -149,11 +246,15 @@ export async function noteAltClick(tabId, windowMs) {
   }
 }
 
+// Headers must decide synchronously, before onCreated can claim a handoff.
+export function recentAltClick(tabId) {
+  return altMemory.get(tabId) > Date.now();
+}
+
 export async function isAltSkip(tabId) {
   if (typeof tabId !== 'number' || tabId < 0) return false;
   const now = Date.now();
-  const mem = altMemory.get(tabId);
-  if (mem && mem > now) return true;
+  if (recentAltClick(tabId)) return true;
   try {
     const key = `${ALT_PREFIX}${tabId}`;
     const stored = await session.get(key);
@@ -231,6 +332,10 @@ export async function clearStaleTabs(liveTabIds) {
         || key.startsWith(PROTECTED_PREFIX)
         || key.startsWith(ALT_PREFIX)
         || key.startsWith(ERROR_PREFIX)
+        || key.startsWith(GEN_PREFIX)
+        || key.startsWith(PLAYERS_PREFIX)
+        || key.startsWith(ACTIVE_PLAYER_PREFIX)
+        || key.startsWith(TITLE_PREFIX)
       ) {
         const id = Number(key.slice(key.indexOf(':') + 1));
         if (!liveTabIds.has(id)) remove.push(key);
