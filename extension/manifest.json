@@ -3,7 +3,7 @@
   "name": "__MSG_extName__",
   "short_name": "Sluice",
   "description": "__MSG_extDescription__",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "default_locale": "zh_CN",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyxIhFmMRBmX8Ev1EsFnuik7/7KZkJy/yCRlwuz5E8pkoGKTJbGvqwAS95Igsz22uamW+8RRgwf+1GuDgMLZNvRKDFelPrd9tQpWRMLm4BQGtjsB/RBFMB4MqZvJXwSTN92VXWmNfvc9351DHK9Of4PBlD/NGFbtB7g5c57xxI2AXg2w82MOLd8oge9BuG+pUjpN06s0CO/yfSpGdCaL1m6LbpBkppiqEAmNx2qkR2qGcctKKt336s44f7yktctyrJdSuQuJZkgR/DzsLKbYmIOjlLggpMkQYZy6ehY0U3mrJdLz1cocXSJ2V22SOxY+a/blZClzIg3/j+3ENoA5oEQIDAQAB",

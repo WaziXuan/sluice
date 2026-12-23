@@ -362,6 +362,29 @@ async fn a_download_from_the_browser_opens_the_progress_window() {
     assert_eq!(text.matches("--progress").count(), 1, "{text}");
 }
 
+#[tokio::test]
+async fn a_download_the_browser_tells_about_itself_opens_no_progress_window() {
+    let server = TestServer::start().await;
+    let running = Running::start(free_port(), |_| {}).await;
+    for (n, quiet) in [(1, true), (2, false)] {
+        let path = format!("/{n}.bin");
+        server.set(&path, Route::default());
+        let capture = serde_json::json!({
+            "request": sluice_core::RequestSpec::new(server.url(&path)),
+            "explicit": true,
+            "quiet": quiet,
+        });
+        let command = serde_json::json!({ "cmd": "capture", "capture": capture });
+        let command = serde_json::from_value::<IpcCommand>(command).expect("command");
+        let reply = running.client.request(command).await;
+        assert!(matches!(reply, Ok(Reply::Task { .. })), "{reply:?}");
+        running.wait_done(n).await;
+    }
+    // Windows open in order, so the first one would be there by now.
+    let text = windows(&running, "--progress 2").await;
+    assert!(!text.contains("--progress 1"), "{text}");
+}
+
 /// Finishes one download with the finished window on, and waits until `seen` is in the
 /// windows opened or the service's log. Returns the windows.
 async fn finish_one(desktop: &str, seen: &str) -> String {
