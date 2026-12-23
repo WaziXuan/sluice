@@ -6,12 +6,21 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CaptureMode, Error, NewTask, PluginView, ProbeInfo, RequestSpec, Resolved, Settings, TaskId,
-    TaskKind, TaskView,
+    CaptureMode, Error, NewTask, PluginView, ProbeInfo, RequestSpec, Resolved, Settings,
+    SiteCaptureRule, TaskId, TaskKind, TaskView,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const CAPTURE_FEATURES: &[&str] = &["corr", "track", "qprio", "site", "relink", "rules"];
+pub const CAPTURE_FEATURES: &[&str] = &[
+    "corr",
+    "track",
+    "qprio",
+    "site",
+    "relink",
+    "rules",
+    "site_override",
+    "quiet",
+];
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
 
 fn is_false(value: &bool) -> bool {
@@ -42,6 +51,13 @@ pub struct Capture {
     pub explicit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// What the user chose for `site` in the extension. Counts only where the settings
+    /// here have no rule for that site, and never turns taking over back on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_mode: Option<SiteCaptureRule>,
+    /// The browser itself tells the user, so no progress window opens for this one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quiet: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relink: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,9 +521,13 @@ mod tests {
         let old_round_trip = serde_json::to_value(parsed).unwrap();
         assert!(old_round_trip.get("site").is_none());
         assert!(old_round_trip.get("relink").is_none());
+        assert!(old_round_trip.get("site_mode").is_none());
+        assert!(old_round_trip.get("quiet").is_none());
         let mut new = old;
         new["site"] = "127.0.0.1".into();
         new["relink"] = "session_12345678".into();
+        new["site_mode"] = "direct".into();
+        new["quiet"] = true.into();
         assert!(
             serde_json::from_value::<OldCapture>(new.clone())
                 .unwrap()
@@ -517,6 +537,8 @@ mod tests {
             serde_json::to_value(serde_json::from_value::<Capture>(new.clone()).unwrap()).unwrap();
         assert_eq!(wire["site"], new["site"]);
         assert_eq!(wire["relink"], new["relink"]);
+        assert_eq!(wire["site_mode"], new["site_mode"]);
+        assert_eq!(wire["quiet"], new["quiet"]);
         let reply =
             serde_json::json!({"reply":"awaiting_link","page":null,"session":"session_12345678"});
         assert_eq!(

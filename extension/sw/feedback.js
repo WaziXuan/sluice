@@ -144,7 +144,7 @@ function isRestrictedUrl(url) {
 
 function outcomeDetail(outcome, summary, getMessage) {
   if (outcome === 'awaiting') {
-    return getMessage('feedbackAwaitingHint', 'Open Sluice in the toolbar to confirm or cancel');
+    return getMessage('feedbackAwaitingHint', 'Confirm or cancel it in the Sluice window or the toolbar');
   }
   if (outcome === 'unknown') {
     return getMessage('feedbackUnknownHint', 'It may or may not have started. Check Sluice in the toolbar');

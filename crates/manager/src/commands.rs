@@ -1534,6 +1534,8 @@ mod tests {
                 size: Some(1000),
                 page_title: None,
                 site: None,
+                site_mode: None,
+                quiet: false,
                 relink: None,
                 correlation: None,
                 save_anyway: false,

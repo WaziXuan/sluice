@@ -449,7 +449,14 @@ impl Updater {
                 TaskState::Paused | TaskState::Done | TaskState::Failed { .. }
             )
         });
-        !busy && !self.0.windows.any_open()
+        // One taken off the list has nothing left to disturb either.
+        let finished = |id| {
+            tasks
+                .iter()
+                .find(|task| task.id == id)
+                .is_none_or(|task| task.state == TaskState::Done)
+        };
+        !busy && !self.0.windows.in_use(finished)
     }
 
     /// Downloads and checks all programs. What an earlier try left is used again.

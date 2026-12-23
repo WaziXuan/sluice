@@ -52,6 +52,8 @@ impl BatchSink for ManagerSink {
                 size: None,
                 page_title: None,
                 site: None,
+                site_mode: None,
+                quiet: false,
                 relink: None,
                 correlation: None,
                 save_anyway: false,

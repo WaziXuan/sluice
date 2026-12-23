@@ -46,6 +46,11 @@ impl Row {
         self.status.downloadable() && !self.target.is_empty()
     }
 
+    /// Nothing the user has to look at. Not knowing the size yet is normal.
+    fn fine(&self) -> bool {
+        matches!(self.status, Status::Ready | Status::UnknownSize) && !self.target.is_empty()
+    }
+
     /// For the trusted adapter only. URL credentials and queries are sensitive.
     pub fn source(&self) -> Option<&Url> {
         self.source.as_ref()
@@ -117,7 +122,7 @@ impl Preview {
     pub fn visible(&self, problems_only: bool) -> impl Iterator<Item = &Row> {
         self.rows
             .iter()
-            .filter(move |r| !problems_only || r.status != Status::Ready || r.target.is_empty())
+            .filter(move |r| !problems_only || !r.fine())
     }
 
     pub fn summary(&self) -> (u64, usize) {
@@ -128,6 +133,24 @@ impl Preview {
                 Some(size) => (known.saturating_add(size), unknown),
                 None => (known, unknown + 1),
             })
+    }
+
+    /// The links to download, each with the name it must get. Unless the user chose one,
+    /// by hand or with a template of their own, the server's name is the better one.
+    pub fn chosen(&self, own_template: bool) -> Vec<(String, Option<String>)> {
+        self.rows
+            .iter()
+            .filter(|r| r.selected && r.downloadable())
+            .filter_map(|r| {
+                let named = own_template || r.manual.is_some();
+                let name = named.then(|| match split_extension(&r.target) {
+                    // The page that sends the file, not the kind of file it sends.
+                    (stem, ext) if r.manual.is_none() && says_nothing(ext) => stem.to_owned(),
+                    _ => r.target.clone(),
+                });
+                Some((r.source()?.to_string(), name))
+            })
+            .collect()
     }
 
     /// Reapplies the template, preserving manual names. Returns false on a bad
@@ -216,6 +239,13 @@ fn split_extension(name: &str) -> (&str, &str) {
     name.rsplit_once('.')
         .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
         .unwrap_or((name, ""))
+}
+
+/// Extensions of links that say how a file is served and not what it is.
+fn says_nothing(ext: &str) -> bool {
+    ["php", "asp", "aspx", "jsp", "do", "cgi", "m3u8"]
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(ext))
 }
 
 fn truncate(text: &str, budget: usize) -> &str {
@@ -684,6 +714,31 @@ mod tests {
         assert!(!p.retarget("../{name}", &[]));
         assert!(!p.retarget("{index:script}", &[]));
         assert_eq!(p.rows[0].target, "_LPT¹.txt");
+    }
+
+    #[test]
+    fn only_chosen_names_are_sent_along() {
+        let mut p = Preview::parse(
+            "http://127.0.0.1/download.php?id=1\nhttp://127.0.0.1/download.php?id=2\nbad\nhttp://127.0.0.1/c.pdf\nhttp://127.0.0.1/c.pdf",
+        );
+        p.rows[3].manual = Some("mine.pdf".into());
+        assert!(p.retarget(DEFAULT_TEMPLATE, &[]));
+        p.rows[1].selected = false;
+        let link = |s: &str| format!("http://127.0.0.1/{s}");
+        assert_eq!(
+            p.chosen(false),
+            [
+                (link("download.php?id=1"), None),
+                (link("c.pdf"), Some("mine.pdf".into())),
+            ]
+        );
+        assert!(p.retarget("Lesson-{index}.{ext}", &[]));
+        assert_eq!(p.chosen(true)[0].1.as_deref(), Some("Lesson-01"));
+        // The problems are the broken link and the repeated one.
+        let shown: Vec<_> = p.visible(true).map(|r| r.number).collect();
+        assert_eq!(shown, [3, 5]);
+        p.cancel_selection();
+        assert!(p.chosen(true).is_empty());
     }
 
     #[test]

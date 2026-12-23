@@ -114,6 +114,7 @@ pub(crate) fn decide_request(
     let rule = match rules
         .zip(host.as_ref())
         .and_then(|(rules, host)| lookup_site_rule(rules, host))
+        .or(capture.site_mode.filter(|_| host.is_some()))
     {
         Some(SiteCaptureRule::Browser) => SiteRule::Browser,
         Some(SiteCaptureRule::Ask) => SiteRule::Ask,
@@ -297,6 +298,56 @@ mod tests {
                 "mode {mode:?} size {size:?} ext {ext:?} explicit {explicit}"
             );
         }
+    }
+
+    #[test]
+    fn a_choice_made_in_the_extension_counts_for_its_site_only() {
+        use sluice_core::SiteCaptureRule as Rule;
+        use sluice_core::protocol::CaptureReason as Why;
+        let capture = |site: Option<&str>, mode: &str, size: u64| {
+            serde_json::from_value::<sluice_core::protocol::Capture>(serde_json::json!({
+                "request": RequestSpec::new("http://127.0.0.1/a.zip"),
+                "file_name": "a.zip", "size": size, "site": site, "site_mode": mode,
+            }))
+            .unwrap()
+        };
+        let mut settings = settings_with(CaptureMode::Ask, 1024, &[]);
+        let check = |s: &Settings, c: sluice_core::protocol::Capture| {
+            let (decision, why) = decide_request(&c, s);
+            (decision_name(&decision), why)
+        };
+        let site = Some("a.test");
+        assert_eq!(
+            check(&settings, capture(site, "direct", 4096)),
+            ("direct", Why::SiteDirect)
+        );
+        // Size and type filters stay in force.
+        assert_eq!(
+            check(&settings, capture(site, "direct", 1)),
+            ("decline", Why::SizeFilter)
+        );
+        // Without a site there is nothing the choice could be about.
+        assert_eq!(
+            check(&settings, capture(None, "direct", 4096)),
+            ("ask", Why::GlobalAsk)
+        );
+        // A rule in the app itself comes first.
+        settings.capture_site_rules = Some([("a.test".to_string(), Rule::Browser)].into());
+        assert_eq!(
+            check(&settings, capture(site, "direct", 4096)),
+            ("decline", Why::SiteBrowser)
+        );
+        settings.capture_site_rules = None;
+        settings.capture = CaptureMode::Direct;
+        assert_eq!(
+            check(&settings, capture(site, "ask", 4096)),
+            ("ask", Why::SiteAsk)
+        );
+        settings.capture = CaptureMode::Off;
+        assert_eq!(
+            check(&settings, capture(site, "direct", 4096)),
+            ("decline", Why::GlobalOff)
+        );
     }
 
     #[test]

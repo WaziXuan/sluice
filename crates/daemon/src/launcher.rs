@@ -58,9 +58,11 @@ impl WindowLauncher {
         self.open().contains(&id)
     }
 
-    /// Whether the user has any window open, the main one included.
-    pub fn any_open(&self) -> bool {
-        !self.open().is_empty() || (!self.disabled && main_window_open())
+    /// Whether a window is open that an update would get in the way of. The window of a
+    /// task in `finished` only says so and may stay up for days.
+    pub fn in_use(&self, finished: impl Fn(TaskId) -> bool) -> bool {
+        let small = self.open().iter().any(|id| !finished(*id));
+        small || (!self.disabled && main_window_open())
     }
 
     fn open(&self) -> std::sync::MutexGuard<'_, HashSet<TaskId>> {
@@ -181,6 +183,20 @@ mod tests {
         assert!(!launcher.claim(TaskId(99), MAX_PROGRESS));
         launcher.release(Some(TaskId(1)));
         assert!(launcher.claim(TaskId(99), MAX_PROGRESS));
+    }
+
+    #[test]
+    fn the_window_of_a_finished_task_does_not_hold_up_an_update() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = Arc::new(Log::open(dir.path().join("logs")).expect("log"));
+        let mut launcher = WindowLauncher::new(None, false, log);
+        assert!(launcher.claim(TaskId(1), MAX_PROGRESS));
+        // Leaves the main window of the computer the test runs on out of it.
+        launcher.disabled = true;
+        assert!(launcher.in_use(|_| false));
+        assert!(!launcher.in_use(|id| id == TaskId(1)));
+        assert!(launcher.claim(TaskId(2), MAX_PROGRESS));
+        assert!(launcher.in_use(|id| id == TaskId(1)));
     }
 
     #[test]

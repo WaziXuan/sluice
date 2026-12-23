@@ -311,14 +311,17 @@
   "taskBadgePage": {
     "message": "当前页面发现的可下载媒体"
   },
+  "feedbackModeLabel": {
+    "message": "开始下载时显示"
+  },
   "feedbackModeStandard": {
-    "message": "标准"
+    "message": "桌面小窗"
   },
   "feedbackModeQuiet": {
-    "message": "免打扰"
+    "message": "网页上的卡片"
   },
   "feedbackModeSilent": {
-    "message": "静默"
+    "message": "只用工具栏图标"
   },
   "feedbackAccepted": {
     "message": "已交给 Sluice"
@@ -327,7 +330,7 @@
     "message": "等待确认"
   },
   "feedbackAwaitingHint": {
-    "message": "请打开工具栏里的 Sluice 确认或取消"
+    "message": "请在 Sluice 的窗口或工具栏里确认或取消"
   },
   "feedbackReused": {
     "message": "Sluice 中已有该任务"

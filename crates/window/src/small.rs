@@ -267,6 +267,12 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             s.title = title;
         }
+        let in_use = ctx.input(|i| i.pointer.has_pointer() || !i.events.is_empty());
+        match done_time_left(s, self.now, in_use) {
+            Some(left) if left <= 0.0 => s.closing = true,
+            Some(left) => crate::app::wake(ctx, left),
+            None => {}
+        }
     }
 
     pub fn progress_ui(&mut self, ui: &mut Ui) {
@@ -438,6 +444,22 @@ impl App {
     }
 }
 
+/// Seconds a finished progress window is shown once nobody is using it.
+const DONE_STAYS: f64 = 8.0;
+
+/// How long a progress window still stays, or `None` if it does not close by itself.
+fn done_time_left(s: &mut crate::app::Small, now: f64, in_use: bool) -> Option<f64> {
+    let done = s.task.as_ref().is_some_and(|t| t.state == TaskState::Done);
+    if !done || s.error.is_some() || s.gone {
+        s.idle_since = None;
+        return None;
+    }
+    if in_use {
+        s.idle_since = Some(now);
+    }
+    Some(s.idle_since.get_or_insert(now).max(0.0) + DONE_STAYS - now)
+}
+
 fn host(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
     let host = rest.split(['/', '?', '#']).next()?;
@@ -453,6 +475,76 @@ mod tests {
         assert_eq!(host("https://me:x@a.test:81/b@c?d"), Some("a.test:81"));
         assert_eq!(host("nonsense"), None);
     }
+    #[test]
+    fn a_finished_progress_window_closes_once_it_is_left_alone() {
+        use crate::app::{Options, Small};
+        use sluice_core::TaskId;
+        let id = TaskId(1);
+        let window = |mode| {
+            let ctx = egui::Context::default();
+            let mut app = App::new(
+                &eframe::CreationContext::_new_kittest(ctx.clone()),
+                Options {
+                    mode,
+                    lang: Some("zh-CN".into()),
+                    shot: Some(".".into()),
+                    ..Default::default()
+                },
+            );
+            app.demo = false;
+            let mut s = Small::new(id);
+            let mut task = crate::demo::demo_progress_task(id, ".");
+            task.state = TaskState::Done;
+            s.apply(&task);
+            app.small = Some(s);
+            (ctx, app)
+        };
+        let frame = |ctx: &egui::Context, app: &mut App, now: f64, events| {
+            let input = egui::RawInput {
+                time: Some(now),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                app.now = now;
+                app.settle_small(ui.ctx());
+            });
+            app.small.as_ref().unwrap().closing
+        };
+        let over = || vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))];
+        let left = || vec![egui::Event::PointerGone];
+
+        let (ctx, mut app) = window(Mode::Progress(id));
+        for n in 0..5 {
+            assert!(!frame(&ctx, &mut app, 1.0 + f64::from(n) * 0.01, vec![]));
+        }
+        assert!(!frame(&ctx, &mut app, 5.0, over()));
+        // The mouse rests on the window for as long as it likes.
+        assert!(!frame(&ctx, &mut app, 60.0, vec![]));
+        assert!(!frame(&ctx, &mut app, 61.0, left()));
+        assert!(!frame(&ctx, &mut app, 68.0, vec![]));
+        assert!(frame(&ctx, &mut app, 69.1, vec![]));
+
+        // One that is not finished, or has something to say, stays.
+        for (state, error) in [
+            (TaskState::Paused, None),
+            (TaskState::Done, Some("x".to_string())),
+        ] {
+            let (ctx, mut app) = window(Mode::Progress(id));
+            let s = app.small.as_mut().unwrap();
+            s.task.as_mut().unwrap().state = state;
+            s.error = error;
+            for n in 0..6 {
+                assert!(!frame(&ctx, &mut app, 1.0 + f64::from(n) * 100.0, vec![]));
+            }
+        }
+        // So does the window the user asked for in the settings.
+        let (ctx, mut app) = window(Mode::Done(id));
+        for n in 0..6 {
+            assert!(!frame(&ctx, &mut app, 1.0 + f64::from(n) * 100.0, vec![]));
+        }
+    }
+
     #[test]
     fn mouse_dialogs_have_no_permanent_hide_option() {
         use crate::app::Options;

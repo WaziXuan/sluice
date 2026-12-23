@@ -375,6 +375,8 @@ fn parse(text: &str, user_agent: Option<&str>) -> Option<Capture> {
         size,
         page_title: title,
         site: None,
+        site_mode: None,
+        quiet: false,
         relink: None,
         correlation: None,
         save_anyway: false,

@@ -158,6 +158,25 @@ pub struct NewPanel {
 
 impl NewPanel {
     /// The request for one link, with what was filled in under "more options".
+    /// One task for each link chosen in the batch dialog.
+    fn batch_tasks(&self) -> Vec<NewTask> {
+        let Some(batch) = &self.batch else {
+            return Vec::new();
+        };
+        let dir = batch.dir().map(PathBuf::from).or_else(|| self.dir.clone());
+        let chosen = batch.chosen().into_iter();
+        chosen
+            .map(|(link, name)| {
+                let mut task = NewTask::new(self.request(&link));
+                task.dir = dir.clone();
+                task.file_name = name;
+                task.connections = Some(self.connections);
+                task.speed_limit = (self.speed_limit > 0).then_some(self.speed_limit);
+                task
+            })
+            .collect()
+    }
+
     pub fn request(&self, link: &str) -> RequestSpec {
         let url = model::with_sign_in(link, self.user.trim(), &self.password);
         let mut request = RequestSpec::new(url);
@@ -220,10 +239,12 @@ pub struct Small {
     pub cancelling: bool,
     /// The title last given to the window.
     pub title: String,
+    /// Since when a finished progress window has been left alone.
+    pub idle_since: Option<f64>,
 }
 
 impl Small {
-    fn new(id: TaskId) -> Self {
+    pub(crate) fn new(id: TaskId) -> Self {
         Small {
             id,
             task: None,
@@ -240,6 +261,7 @@ impl Small {
             follow: false,
             cancelling: false,
             title: String::new(),
+            idle_since: None,
         }
     }
 
@@ -1203,6 +1225,19 @@ impl App {
                 task
             })
             .collect();
+        self.add_tasks(tasks, paused);
+    }
+
+    /// Adds what was chosen in the batch dialog.
+    pub fn submit_batch(&mut self, paused: bool) {
+        let tasks = self.new_panel.as_ref().map(NewPanel::batch_tasks);
+        let own = self.settings.connections;
+        let tasks = tasks.unwrap_or_default().into_iter().map(|mut task| {
+            task.connections = task.connections.filter(|n| *n != own);
+            task.paused = paused;
+            task
+        });
+        let tasks: Vec<NewTask> = tasks.collect();
         self.add_tasks(tasks, paused);
     }
 

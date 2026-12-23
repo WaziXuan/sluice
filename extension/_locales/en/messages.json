@@ -311,14 +311,17 @@
   "taskBadgePage": {
     "message": "Downloadable media found on this page"
   },
+  "feedbackModeLabel": {
+    "message": "When a download starts"
+  },
   "feedbackModeStandard": {
-    "message": "Standard"
+    "message": "Desktop window"
   },
   "feedbackModeQuiet": {
-    "message": "Quiet"
+    "message": "Card on the page"
   },
   "feedbackModeSilent": {
-    "message": "Silent"
+    "message": "Toolbar icon only"
   },
   "feedbackAccepted": {
     "message": "Added to Sluice"
@@ -327,7 +330,7 @@
     "message": "Waiting for confirmation"
   },
   "feedbackAwaitingHint": {
-    "message": "Open Sluice in the toolbar to confirm or cancel"
+    "message": "Confirm or cancel it in the Sluice window or the toolbar"
   },
   "feedbackReused": {
     "message": "Already in Sluice"

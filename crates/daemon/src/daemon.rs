@@ -852,8 +852,11 @@ impl Handler for ServiceHandler {
                 Box::pin(async { Reply::Ok })
             }
             Command::Capture { capture } => Box::pin(async move {
+                let quiet = capture.quiet;
                 let reply = capture_reply(&self.manager, capture).await;
-                self.progress.follow(&reply);
+                if !quiet {
+                    self.progress.follow(&reply);
+                }
                 reply
             }),
             command @ (Command::Plugins

@@ -45,6 +45,7 @@ texts! {
     batch_select_downloadable: "全选可下载", "Select downloadable";
     batch_clear_selection: "取消选择", "Clear selection";
     batch_summary: "已知至少 {size}，另有 {unknown} 项未知", "Known at least {size}, {unknown} unknown";
+    batch_download: "下载 {n} 项", "Download {n}";
     batch_reset: "恢复", "Reset";
     batch_invalid_link: "无效链接", "Invalid link";
     batch_duplicate: "重复", "Duplicate";
@@ -440,6 +441,7 @@ mod tests {
             "select_downloadable",
             "clear_selection",
             "summary",
+            "download",
             "reset",
             "invalid_link",
             "duplicate",

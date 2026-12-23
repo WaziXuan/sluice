@@ -75,7 +75,10 @@ impl App {
             return;
         };
         if p.batch.is_some() {
-            return crate::batch::show(ctx, lang, p, &dir);
+            if let Some(paused) = crate::batch::show(ctx, lang, p, &dir, online) {
+                self.submit_batch(paused);
+            }
+            return;
         }
         let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let (mut go, mut close) = (None, false);

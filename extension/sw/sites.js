@@ -50,7 +50,11 @@ export function createSiteService({ local, getConnState, isAllowed, getTab, now 
     const policy = consent && (await isAllowed()) ? await store.read() : null;
     const allowed = !!policy && (await isAllowed());
     const info = globalInfo();
+    const host = normalizeHost(originSite);
+    const rule = allowed && host && Object.hasOwn(policy.rules, host) ? policy.rules[host] : '';
     return {
+      // What the app is told about this site; it decides, so its own settings still win.
+      siteMode: rule === 'ask' || rule === 'direct' ? rule : '',
       consent: allowed,
       altHeld,
       sitePolicy: allowed ? policy : null,

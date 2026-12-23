@@ -89,6 +89,19 @@ function showNotice(text, action) {
   }, 4000);
 }
 
+/** How a new download is announced; the worker keeps the choice. */
+async function initFeedbackMode() {
+  const select = $('feedbackMode');
+  $('feedbackModeLabel').textContent = msg('feedbackModeLabel');
+  const names = { standard: 'feedbackModeStandard', quiet: 'feedbackModeQuiet', silent: 'feedbackModeSilent' };
+  for (const option of select.options) option.textContent = msg(names[option.value]);
+  const show = (state) => { select.value = state?.mode in names ? state.mode : 'standard'; };
+  select.addEventListener('change', () => {
+    chrome.runtime.sendMessage({ type: 'setFeedbackMode', mode: select.value }).then(show, () => {});
+  });
+  show(await chrome.runtime.sendMessage({ type: 'getFeedbackMode' }).catch(() => null));
+}
+
 function renderFooter() {
   const foot = $('foot');
   const toggle = $('toggleButton');
@@ -434,6 +447,7 @@ async function init() {
     siteSection.paint(null);
     refresh();
   });
+  initFeedbackMode().catch(() => {});
   const toggle = $('toggleButton');
   toggle.addEventListener('click', togglePageButton);
   try {

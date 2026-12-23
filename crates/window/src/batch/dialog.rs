@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 
 use crate::app::{FolderPick, NewPanel};
 use crate::i18n::Lang;
-use crate::widgets::{button, dialog};
+use crate::widgets::{button, dialog, primary_button};
 use eframe::egui::{self, ScrollArea, TextEdit};
 
 #[derive(Default)]
@@ -39,6 +39,20 @@ impl Dialog {
             applied_template: DEFAULT_TEMPLATE.into(),
             ..Self::default()
         }
+    }
+
+    /// What would be added now: nothing while the names are still being worked out.
+    pub(crate) fn chosen(&self) -> Vec<(String, Option<String>)> {
+        let settled = self.scan.is_none() && self.template == self.applied_template;
+        match &self.preview {
+            Some(preview) if settled => preview.chosen(self.template != DEFAULT_TEMPLATE),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The folder picked here, if any.
+    pub(crate) fn dir(&self) -> Option<&Path> {
+        self.picked_dir.as_deref()
     }
 
     fn apply_names(
@@ -79,10 +93,15 @@ impl Dialog {
     }
 }
 
-pub(crate) fn show(ctx: &egui::Context, lang: Lang, panel: &mut NewPanel, default_dir: &Path) {
-    let Some(batch) = &mut panel.batch else {
-        return;
-    };
+/// Returns whether to add the chosen links, `true` for "download later".
+pub(crate) fn show(
+    ctx: &egui::Context,
+    lang: Lang,
+    panel: &mut NewPanel,
+    default_dir: &Path,
+    online: bool,
+) -> Option<bool> {
+    let batch = panel.batch.as_mut()?;
     if let Some(folder) = batch.folder.poll() {
         batch.picked_dir = Some(folder);
     }
@@ -92,7 +111,7 @@ pub(crate) fn show(ctx: &egui::Context, lang: Lang, panel: &mut NewPanel, defaul
         .or(panel.dir.as_deref())
         .unwrap_or(default_dir)
         .to_owned();
-    let mut back = false;
+    let (mut back, mut go) = (false, None);
     let response = dialog("batch-preview", ctx, 820.0, |ui| {
         ui.heading(lang.batch_add());
         ui.horizontal(|ui| {
@@ -196,11 +215,27 @@ pub(crate) fn show(ctx: &egui::Context, lang: Lang, panel: &mut NewPanel, defaul
                     .replace("{unknown}", &unknown.to_string()),
             );
         }
-        back = button(ui, lang.batch_back()).clicked();
+        ui.horizontal(|ui| {
+            if batch.preview.is_some() {
+                let count = batch.chosen().len();
+                ui.add_enabled_ui(online && count > 0, |ui| {
+                    let label = lang.batch_download().replace("{n}", &count.to_string());
+                    if primary_button(ui, &label).clicked() {
+                        go = Some(false);
+                    }
+                    if button(ui, lang.act_later()).clicked() {
+                        go = Some(true);
+                    }
+                });
+            }
+            back = button(ui, lang.batch_back()).clicked();
+        });
     });
     if back || response.should_close() {
         panel.batch = None;
+        return None;
     }
+    go
 }
 
 fn paste_input(ui: &mut egui::Ui, input: &mut String, lang: Lang) {
@@ -351,20 +386,24 @@ mod tests {
         };
         let dir = Path::new("chosen");
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui.ctx(), Lang::En, &mut panel, dir)
+            show(ui.ctx(), Lang::En, &mut panel, dir, true);
         });
         ctx.memory_mut(|m| m.request_focus(egui::Id::new("batch-paste")));
         let typed = egui::RawInput {
             events: vec![egui::Event::Text("typed".into())],
             ..Default::default()
         };
-        let _ = ctx.run_ui(typed, |ui| show(ui.ctx(), Lang::En, &mut panel, dir));
+        let _ = ctx.run_ui(typed, |ui| {
+            show(ui.ctx(), Lang::En, &mut panel, dir, true);
+        });
         assert!(panel.batch.as_ref().unwrap().input.is_empty());
         let pasted = egui::RawInput {
             events: vec![egui::Event::Paste("http://127.0.0.1/file".into())],
             ..Default::default()
         };
-        let _ = ctx.run_ui(pasted, |ui| show(ui.ctx(), Lang::En, &mut panel, dir));
+        let _ = ctx.run_ui(pasted, |ui| {
+            show(ui.ctx(), Lang::En, &mut panel, dir, true);
+        });
         assert_eq!(panel.batch.as_ref().unwrap().input, "http://127.0.0.1/file");
     }
     #[test]
@@ -380,6 +419,7 @@ mod tests {
     #[test]
     fn keyboard_handles_filter_select_and_cancel() {
         let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
         let mut preview = Preview::parse("http://127.0.0.1/file\ninvalid");
         preview.cancel_selection();
         let batch = Dialog {
@@ -404,7 +444,9 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| show(ui.ctx(), Lang::En, &mut panel, dir));
+            let _ = ctx.run_ui(input, |ui| {
+                show(ui.ctx(), Lang::En, &mut panel, dir, true);
+            });
             let batch = panel.batch.as_ref().unwrap();
             assert!(batch.problems);
             assert_eq!(
@@ -412,6 +454,20 @@ mod tests {
                 usize::from(key == egui::Key::A)
             );
         }
+    }
+    #[test]
+    fn nothing_is_added_before_the_names_are_settled() {
+        let mut batch = Dialog {
+            preview: Some(Preview::parse("http://127.0.0.1/a.pdf")),
+            ..Dialog::open()
+        };
+        assert_eq!(batch.chosen().len(), 1);
+        batch.template = "{bad}".into();
+        assert!(batch.chosen().is_empty());
+        batch.template = DEFAULT_TEMPLATE.into();
+        let (_send, recv) = mpsc::channel();
+        batch.scan = Some(recv);
+        assert!(batch.chosen().is_empty());
     }
     #[test]
     fn invalid_template_keeps_last_valid_rule_on_directory_change() {

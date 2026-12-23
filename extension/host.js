@@ -79,6 +79,10 @@ function request(command, timeoutMs, signal, captureIntent) {
           if (captureIntent.selection.track) capture.track = captureIntent.selection.track;
         }
         if (features.includes('site') && captureIntent.site) capture.site = captureIntent.site;
+        if (features.includes('site_override') && capture.site && captureIntent.siteMode) {
+          capture.site_mode = captureIntent.siteMode;
+        }
+        if (features.includes('quiet') && captureIntent.quiet) capture.quiet = true;
         if (captureIntent.relink) capture.relink = captureIntent.relink;
         seq = nextSeq();
         try {

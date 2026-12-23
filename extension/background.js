@@ -9,9 +9,9 @@ import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
 import { attachTrackOptions, isRestrictedChild, readPlaylistText, trackCatalog, visibleTrackOptions } from './lib/tracks.js';
 import { sniffResponse } from './lib/sniff.js';
 import { checkHost, hello, sendCapture } from './host.js';
-import { createFeedbackRouter } from './sw/feedback.js';
+import { FEEDBACK_TTL_MS, createFeedbackRouter } from './sw/feedback.js';
 import { createRecoveryManager, isTrustedRecoverySender } from './sw/recovery.js';
-import { createCheckTracker } from './lib/connection.js';
+import { createCheckTracker, hasFeature } from './lib/connection.js';
 import { createDiagService } from './sw/diag.js';
 import {
   addTabEntry,
@@ -68,10 +68,20 @@ const feedback = createFeedbackRouter({
   session: chrome.storage.session,
   local: chrome.storage.local,
   isAllowed,
-  sendToDocument: (t, m) => chrome.tabs.sendMessage(t.tabId, m, { documentId: t.documentId, frameId: t.frameId }).then(() => true, () => false),
-  setBadge: (b) => chrome.action.setBadgeText({ ...(b.tabId >= 0 ? { tabId: b.tabId } : {}), text: b.text }),
+  // `documentId` is the tab's load number: a page loaded since then gets nothing.
+  sendToDocument: async (t, m) => {
+    if (await getTabGen(t.tabId) !== t.documentId) return false;
+    return chrome.tabs.sendMessage(t.tabId, m, { frameId: t.frameId }).then(() => true, () => false);
+  },
+  setBadge: async (b) => {
+    // The task list keeps the number of downloads waiting for an answer.
+    if (b.kind === 'awaiting' || b.kind === 'clear') return syncActiveBadge();
+    await chrome.action.setBadgeText({ ...(b.tabId >= 0 ? { tabId: b.tabId } : {}), text: b.text });
+    setTimeout(() => { (b.tabId >= 0 ? syncBadge(b.tabId) : syncActiveBadge()).catch(() => {}); }, FEEDBACK_TTL_MS);
+    return undefined;
+  },
   getMessage: msg,
-  desktopQuietSupported: () => false,
+  desktopQuietSupported: () => hasFeature(connTracker.current(), 'quiet'),
 });
 
 const recoveryManager = createRecoveryManager({ session: chrome.storage.session });
@@ -210,6 +220,31 @@ function pageUrlOf(tab) {
 }
 
 async function sendBrowserCapture(capture, tabId, page, options = {}) {
+  const quietDesktop = (await feedback.getMode()) !== 'standard';
+  const result = await handOver(capture, tabId, page, { ...options, quiet: quietDesktop });
+  if (result.outcome === 'accept') await recordAcceptedCapture(result);
+  // Best effort, and never in the way of the download itself.
+  tellPage(result, tabId, page).catch(() => {});
+  return result;
+}
+
+/** Says on the page what became of a download that Sluice may have taken. */
+async function tellPage(result, tabId, page) {
+  if (!['accept', 'unknown'].includes(result.outcome)) return;
+  const receipt = captureReceiptFromResult(result.correlation ?? crypto.randomUUID(), result);
+  const task = result.message?.task;
+  await feedback.recordCapture({
+    correlation: receipt.correlation,
+    tabId,
+    documentId: await getTabGen(tabId),
+    frameId: 0,
+    url: page,
+    incognito: false,
+  }, receipt.outcome === 'reused' ? { ...result, outcome: 'reused', ref: receipt.ref } : result,
+  task ? { name: task.file_name, state: receipt.outcome === 'awaiting' ? 'awaiting' : task.state } : null);
+}
+
+async function handOver(capture, tabId, page, options) {
   const site = hostFromUrl(page);
   const binding = boundRelink;
   if (!binding) return sendCapture(capture, undefined, { ...options, site });
@@ -293,6 +328,7 @@ function resetPage(tabId) {
   pages.delete(tabId);
   lastCounts.delete(tabId);
   clearClicksForTab(tabId);
+  feedback.onTabReset(tabId);
   const cleared = clearTab(tabId);
   return cleared.then(() => {
     notifyTab(tabId);
@@ -423,18 +459,9 @@ async function handleDownload(item) {
       };
     },
     send: async (capture) => {
-      const result = await sendBrowserCapture(capture, sourceTabId, pageUrlOf(tab) || observedReferrer);
-      if (result.outcome === 'accept') await recordAcceptedCapture(result);
-      const receipt = captureReceiptFromResult(result.correlation ?? `download:${item.id}`, result);
-      // Feedback is best effort and must never change the capture outcome.
-      await feedback.recordCapture({
-        correlation: `download:${item.id}`,
-        tabId: sourceTabId,
-        documentId: '',
-        frameId: 0,
-        url: pageUrlOf(tab),
-        incognito: false,
-      }, receipt.outcome === 'reused' ? { ...result, outcome: 'reused', ref: receipt.ref } : result, null).catch(() => null);
+      const result = await sendBrowserCapture(capture, sourceTabId, pageUrlOf(tab) || observedReferrer, {
+        siteMode: initialCtx.siteMode,
+      });
       return result.outcome;
     },
     // Reached only after runCapture saw an explicit `ok` or `task` reply.
@@ -477,7 +504,6 @@ async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, se
   if (!(await isAllowed())) return { ok: false, message: msg('sendFail') };
   const result = await sendBrowserCapture(capture, tabId, page || referrer, { selection, saveAnyway });
   if (result.outcome === 'accept') {
-    await recordAcceptedCapture(result);
     await setTabError(tabId, '');
     const receipt = captureReceiptFromResult(result.correlation, result);
     if (receipt.outcome === 'reused') {
@@ -777,9 +803,10 @@ async function directClick(message, sender) {
     explicit: false,
   });
   if (!(await isAllowed())) return {};
-  const result = await sendBrowserCapture(capture, sender.tab.id, pageUrlOf(sender.tab) || sender.url);
+  const result = await sendBrowserCapture(capture, sender.tab.id, pageUrlOf(sender.tab) || sender.url, {
+    siteMode: siteCtx.siteMode,
+  });
   if (result.outcome === 'accept') {
-    await recordAcceptedCapture(result);
     return { ok: true };
   }
   if (result.outcome === 'unknown' || (result.relinkBound && result.outcome !== 'decline')) {
@@ -819,6 +846,9 @@ async function handleMessage(message, sender) {
   if (message.type === 'openWelcome') {
     if (ownPage) await openWelcome();
     return {};
+  }
+  if (message.type === 'getFeedbackMode' || message.type === 'setFeedbackMode') {
+    return ownPage ? feedback.handleModeMessage(message, { ownPage }) : {};
   }
   if (message.type === 'connectionStatus') {
     if (!ownPage) return {};

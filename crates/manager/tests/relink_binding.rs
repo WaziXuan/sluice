@@ -28,6 +28,8 @@ async fn a_binding_cannot_redirect_its_task_to_an_unrelated_browser_capture() {
         size: None,
         page_title: None,
         explicit: true,
+        site_mode: None,
+        quiet: false,
         site: Some("127.0.0.1".into()),
         relink: Some(session),
         correlation: None,
