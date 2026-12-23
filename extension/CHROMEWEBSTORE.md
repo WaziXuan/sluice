@@ -55,6 +55,7 @@ Provide a tested Windows installer link matching the store ID. Install the compa
 
 0.1.0 · Initial draft. No upload or approval recorded here. Increase the extension manifest version for subsequent package updates.
 
+0.2.0 · Tasks and connection status in the popup, grouped videos with quality choice, per-site rules, and resuming expired links.
 0.1.5 · Anchor the optional download button to the visible video player as the page scrolls or resizes.
 
 0.1.4 · Clear stale media on same-address reloads, isolate playlist inspections by page and show the loaded version in the popup.
