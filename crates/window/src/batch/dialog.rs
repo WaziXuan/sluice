@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use crate::app::{FolderPick, NewPanel};
-use crate::dialogs::{buttons, take_focus, title};
+use crate::dialogs::{buttons, folder, leaves, take_focus, title};
 use crate::i18n::Lang;
 use crate::theme::*;
 use crate::widgets::*;
@@ -20,6 +20,10 @@ pub(crate) struct Dialog {
     /// Requests for a size on their way, and the row each is for.
     asked: HashMap<u64, usize>,
     preview: Option<Preview>,
+    /// The links are being changed; the preview stays for the case that they are not.
+    editing: bool,
+    /// What the preview was made from.
+    read: String,
     template: String,
     applied_template: String,
     problems: bool,
@@ -51,11 +55,30 @@ impl Dialog {
         }
     }
 
-    /// The second step at once, for the pictures.
+    /// The second step at once.
     pub(crate) fn preview_of(links: &str) -> Self {
         Self {
             preview: Some(Preview::parse(links)),
+            read: links.trim().into(),
             ..Self::open(links)
+        }
+    }
+
+    /// Whether the second step is shown.
+    fn reviewing(&self) -> bool {
+        self.preview.is_some() && !self.editing
+    }
+
+    /// To the second step. What was chosen and named there is kept while the links are
+    /// still the same.
+    fn review(&mut self) {
+        self.editing = false;
+        if self.preview.is_none() || self.read != self.input.trim() {
+            self.forget_sizes();
+            self.probes = None;
+            self.read = self.input.trim().into();
+            self.preview = Some(Preview::parse(&self.input));
+            self.directory = None;
         }
     }
 
@@ -63,7 +86,9 @@ impl Dialog {
     pub(crate) fn chosen(&self) -> Vec<(String, Option<String>)> {
         let settled = self.scan.is_none() && self.template == self.applied_template;
         match &self.preview {
-            Some(preview) if settled => preview.chosen(self.template != DEFAULT_TEMPLATE),
+            Some(preview) if settled && !self.editing => {
+                preview.chosen(self.template != DEFAULT_TEMPLATE)
+            }
             _ => Vec::new(),
         }
     }
@@ -130,21 +155,37 @@ pub(crate) fn show(
         .unwrap_or(default_dir)
         .to_owned();
     let (mut back, mut go) = (false, None);
-    let width = if batch.preview.is_some() {
-        760.0
+    let reviewing = batch.reviewing();
+    let (id, width) = if reviewing {
+        ("batch-preview", 760.0)
     } else {
-        520.0
+        ("batch-links", 520.0)
     };
-    let response = dialog("batch-preview", ctx, width, |ui| {
+    let shown = dialog(id, ctx, width, |ui| {
         title(ui, lang.batch_add());
-        if batch.preview.is_none() {
-            back = batch.links_ui(ui, lang, &dir);
-        } else {
+        if reviewing {
             go = batch.preview_ui(ui, lang, &dir, online);
+        } else {
+            back = batch.links_ui(ui, lang, &dir);
         }
     });
-    if back || response.should_close() {
-        panel.batch = None;
+    if back || leaves(&shown, !batch.input.trim().is_empty()) {
+        if reviewing {
+            (batch.editing, batch.focus) = (true, true);
+        } else {
+            // The links go along to where the user came from.
+            let links = std::mem::take(&mut batch.input);
+            let dir = batch.picked_dir.take();
+            panel.batch = None;
+            if links.trim() != panel.links.trim() {
+                panel.links = links.trim().into();
+                panel.link_changed();
+                panel.probe_at = Some(0.0);
+            }
+            panel.dir = dir.or(panel.dir.take());
+            panel.focus = true;
+        }
+        ctx.request_repaint();
         return None;
     }
     go
@@ -167,18 +208,22 @@ impl Dialog {
         let bounded = self.input.len() <= 8 * 1024 * 1024
             && self.input.lines().take(10_001).count() <= 10_000;
         if !bounded {
-            wrap_label(ui, lang.batch_split_input(), 12.0, danger());
+            say(ui, Tone::Red, lang.batch_split_input());
+        } else if self.input.trim().is_empty() {
+            wrap_label(ui, lang.link_kinds(), 12.0, text3());
+        } else {
+            let n = self.input.lines().filter(|l| !l.trim().is_empty()).count();
+            wrap_label(ui, &lang.lines(n), 12.0, text3());
         }
         ui.add_space(8.0);
         self.folder_row(ui, lang, dir);
-        ui.add_space(14.0);
+        ui.add_space(16.0);
         let mut back = false;
         buttons(ui, |ui| {
             let ready = bounded && !self.input.trim().is_empty();
             ui.add_enabled_ui(ready, |ui| {
                 if primary_button(ui, lang.batch_preview()).clicked() {
-                    self.preview = Some(Preview::parse(&self.input));
-                    self.directory = None;
+                    self.review();
                     ui.ctx().request_repaint();
                 }
             });
@@ -189,14 +234,9 @@ impl Dialog {
 
     fn folder_row(&mut self, ui: &mut Ui, lang: Lang, dir: &Path) {
         form_row(ui, lang.save_to(), |ui| {
-            buttons(ui, |ui| {
-                if button(ui, lang.act_choose()).clicked() {
-                    self.folder.open(ui.ctx(), dir.into(), lang.save_to());
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    one_line(ui, &dir.to_string_lossy(), 13.0, text());
-                });
-            });
+            if folder(ui, lang, &dir.to_string_lossy()) {
+                self.folder.open(ui.ctx(), dir.into(), lang.save_to());
+            }
         });
     }
 
@@ -226,17 +266,17 @@ impl Dialog {
         form_row(ui, lang.file_name(), |ui| {
             let edit = TextEdit::singleline(&mut self.template).desired_width(220.0);
             retarget |= field(ui, edit).changed();
-            let (note, color) = if template_parts(&self.template).is_none() {
-                (lang.batch_template_invalid(), danger())
+            let (note, tone) = if template_parts(&self.template).is_none() {
+                (lang.batch_template_invalid(), Tone::Red)
             } else if self.scan_failed {
-                (lang.batch_scan_invalid(), warning())
+                (lang.batch_scan_invalid(), Tone::Yellow)
             } else if self.scan.is_some() {
-                (lang.batch_scan(), text3())
+                (lang.batch_scan(), Tone::Gray)
             } else {
-                (lang.batch_name_template(), text3())
+                (lang.batch_name_template(), Tone::Gray)
             };
             ui.add_space(4.0);
-            one_line(ui, note, 12.0, color);
+            say(ui, tone, note);
         });
         if batch_key(ui, egui::Key::P) {
             self.problems = !self.problems;
@@ -244,7 +284,12 @@ impl Dialog {
         let (mut all, mut none) = (batch_key(ui, egui::Key::A), batch_key(ui, egui::Key::C));
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let problems = check(ui, lang.batch_problems(), self.problems);
+            let n = self.preview.as_ref().map_or(0, |p| p.visible(true).count());
+            let label = match n {
+                0 => lang.batch_problems().to_string(),
+                n => format!("{} ({n})", lang.batch_problems()),
+            };
+            let problems = check(ui, &label, self.problems);
             if problems.on_hover_text("Alt+P").clicked() {
                 self.problems = !self.problems;
             }
@@ -275,23 +320,43 @@ impl Dialog {
             );
         }
         ui.add_space(6.0);
-        let sum = match preview.summary() {
-            _ if !self.asked.is_empty() => lang.sizes_probing().to_string(),
-            (0, 0) => String::new(),
-            (size, 0) => lang.sizes_total(&crate::fmt::fmt_size(size)),
-            (0, _) => lang.batch_unknown_size().to_string(),
-            (size, unknown) => lang
-                .batch_summary()
-                .replace("{size}", &crate::fmt::fmt_size(size))
-                .replace("{unknown}", &unknown.to_string()),
-        };
-        one_line(ui, &sum, 12.0, text3());
+        let left = self.probes.as_ref().map_or(0, |p| {
+            // Without the service nothing is on its way.
+            if online {
+                p.pending.len() + p.active.len()
+            } else {
+                0
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.set_min_height(16.0);
+            let sum = match preview.summary() {
+                (_, 0) if preview.chosen(false).is_empty() => String::new(),
+                (size, 0) => lang.sizes_total(&crate::fmt::fmt_size(size)),
+                (0, _) if left > 0 => String::new(),
+                (0, _) => lang.batch_unknown_size().to_string(),
+                (size, unknown) => lang
+                    .batch_summary()
+                    .replace("{size}", &crate::fmt::fmt_size(size))
+                    .replace("{unknown}", &unknown.to_string()),
+            };
+            if left > 0 {
+                busy_mark(ui);
+                let words = lang.sizes_left(left);
+                ui.label(tabular(ui.painter(), &words, plain(12.0), text3()));
+            } else {
+                ui.label(tabular(ui.painter(), &sum, plain(12.0), text3()));
+            }
+        });
         ui.add_space(10.0);
         let mut go = None;
         buttons(ui, |ui| {
             let count = self.chosen().len();
             ui.add_enabled_ui(online && count > 0, |ui| {
-                let label = lang.batch_download().replace("{n}", &count.to_string());
+                let label = match count {
+                    0 => lang.act_download().to_string(),
+                    n => lang.download_many(n),
+                };
                 if primary_button(ui, &label).clicked() {
                     go = Some(false);
                 }
@@ -300,9 +365,7 @@ impl Dialog {
                 }
             });
             if button(ui, lang.batch_edit_links()).clicked() {
-                self.preview = None;
-                self.focus = true;
-                self.forget_sizes();
+                (self.editing, self.focus) = (true, true);
             }
         });
         go
@@ -310,7 +373,7 @@ impl Dialog {
 
     /// The links whose size is to be asked for now, a few at a time.
     pub(crate) fn wanted(&mut self) -> Vec<(usize, String)> {
-        let Some(preview) = &self.preview else {
+        let Some(preview) = self.preview.as_ref().filter(|_| !self.editing) else {
             return Vec::new();
         };
         let probes = self
@@ -352,7 +415,7 @@ fn batch_key(ui: &egui::Ui, key: egui::Key) -> bool {
 }
 /// Height of a row, and the width of its host, size and state.
 const ROW: f32 = 36.0;
-const COLUMNS: [f32; 3] = [150.0, 72.0, 96.0];
+const COLUMNS: [f32; 3] = [140.0, 72.0, 124.0];
 /// Width of the button that gives a row its own name back.
 const UNDO: f32 = 36.0;
 
@@ -363,6 +426,23 @@ fn show_rows(ui: &mut Ui, lang: Lang, preview: &mut Preview, problems: bool) -> 
         .collect();
     let mut renamed = false;
     ui.spacing_mut().item_spacing.y = 0.0;
+    head(ui, lang);
+    if visible.is_empty() {
+        // As high as a few rows, so that the dialog does not jump.
+        let room = vec2(ui.available_width(), ROW * 3.0);
+        let (r, _) = ui.allocate_exact_size(room, egui::Sense::hover());
+        let (at, font) = (r.center(), plain(13.0));
+        let p = ui.painter();
+        p.text(
+            at,
+            egui::Align2::CENTER_CENTER,
+            lang.no_problems(),
+            font,
+            text3(),
+        );
+        ui.spacing_mut().item_spacing.y = 6.0;
+        return (false, 0);
+    }
     let visible_widgets = ScrollArea::vertical()
         .max_height(ROW * 7.5)
         .min_scrolled_height(120.0)
@@ -377,6 +457,27 @@ fn show_rows(ui: &mut Ui, lang: Lang, preview: &mut Preview, problems: bool) -> 
         .inner;
     ui.spacing_mut().item_spacing.y = 6.0;
     (renamed, visible_widgets)
+}
+
+/// The names of the columns, where `show_row` puts them.
+fn head(ui: &mut Ui, lang: Lang) {
+    let size = vec2(ui.available_width(), 24.0);
+    let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let y = r.center().y;
+    let state = r.right() - 10.0 - COLUMNS[2];
+    let size = state - 10.0;
+    let host = size - COLUMNS[1] - 10.0 - COLUMNS[0];
+    let (left, right) = (egui::Align2::LEFT_CENTER, egui::Align2::RIGHT_CENTER);
+    let p = ui.painter();
+    for (x, align, words) in [
+        (r.left() + 44.0, left, lang.col_name()),
+        (host, left, lang.t("网站", "Site")),
+        (size, right, lang.col_size()),
+        (state, left, lang.t("状态", "Status")),
+    ] {
+        p.text(egui::pos2(x, y), align, words, plain(12.0), text3());
+    }
+    p.hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, border()));
 }
 
 /// One link: whether to take it, its name to be, host, size and state.
@@ -405,12 +506,24 @@ fn show_row(ui: &mut Ui, lang: Lang, row: &mut super::Row) -> bool {
                 .id(id)
                 .desired_width(width)
                 .char_limit(NAME_UNITS);
-            if quiet_field(ui, edit).changed() {
+            let edit = quiet_field(ui, edit);
+            // The field shows only its beginning.
+            let long = row.target.chars().count() > 32 && !editing;
+            let edit = if long {
+                edit.on_hover_text(&row.target)
+            } else {
+                edit
+            };
+            if edit.changed() {
                 row.manual = Some(target);
                 renamed = true;
             }
         } else {
-            cell(ui, width, Align::Min, "—", text3());
+            ui.allocate_ui_with_layout(vec2(width, ROW), middle, |ui| {
+                ui.set_min_width(width);
+                ui.add_space(10.0);
+                one_line(ui, &lang.nth_link(row.number), 13.0, text3());
+            });
         }
         // Its place stays empty while there is nothing to take back.
         let undo = vec2(UNDO, 28.0);
@@ -434,10 +547,17 @@ fn show_row(ui: &mut Ui, lang: Lang, row: &mut super::Row) -> bool {
                 Status::Ready => lang.batch_ready(),
             }
         };
-        let tone = if row.fine() { text3() } else { warning() };
         cell(ui, COLUMNS[0], Align::Min, &row.host, text2());
         cell(ui, COLUMNS[1], Align::Max, &size, text2());
-        cell(ui, COLUMNS[2], Align::Min, state, tone);
+        ui.allocate_ui_with_layout(vec2(COLUMNS[2], ROW), middle, |ui| {
+            ui.set_min_width(COLUMNS[2]);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let fine = row.fine();
+            if !fine {
+                ui.label(ico(I_WARN, 14.0, warning()));
+            }
+            one_line(ui, state, 12.0, if fine { text3() } else { text2() });
+        });
     });
     renamed
 }
@@ -555,6 +675,50 @@ mod tests {
         batch.forget_sizes();
         assert!(!batch.on_size(13, ProbeResult::Size(1)));
         assert!(batch.wanted().is_empty());
+    }
+    #[test]
+    fn esc_goes_one_step_back_and_loses_nothing() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut panel = NewPanel {
+            batch: Some(Dialog::preview_of("http://127.0.0.1/a\nhttp://127.0.0.1/b")),
+            ..NewPanel::default()
+        };
+        let dir = Path::new("chosen");
+        let esc = |panel: &mut NewPanel| {
+            let key = egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for events in [vec![], vec![key]] {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    show(ui.ctx(), Lang::En, panel, dir, true);
+                });
+            }
+        };
+        let batch = panel.batch.as_mut().unwrap();
+        batch.preview.as_mut().unwrap().rows[1].selected = false;
+        esc(&mut panel);
+        let batch = panel.batch.as_mut().unwrap();
+        assert!(batch.editing && batch.chosen().is_empty());
+        batch.review();
+        assert!(!batch.preview.as_ref().unwrap().rows[1].selected, "kept");
+        batch.editing = true;
+        batch.input += "\nhttp://127.0.0.1/c";
+        batch.review();
+        assert_eq!(batch.preview.as_ref().unwrap().rows.len(), 3);
+        batch.editing = true;
+        esc(&mut panel);
+        assert!(panel.batch.is_none());
+        assert_eq!(panel.links.lines().count(), 3);
+        assert!(panel.probe_at.is_some());
     }
     #[test]
     fn dialog_formats_are_redacted_when_paste_contains_a_secret() {

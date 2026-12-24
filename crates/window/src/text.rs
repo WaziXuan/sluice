@@ -37,15 +37,14 @@ texts! {
     batch_split_input: "请把输入拆成较小的批次", "Split the input into smaller batches";
     batch_preview: "预览", "Preview";
     batch_edit_links: "修改链接", "Edit links";
-    batch_name_template: "名称模板 {name} {index} {ext}", "Name template {name} {index} {ext}";
+    batch_name_template: "{name} 原文件名，{index} 序号，{ext} 扩展名", "{name} file name, {index} number, {ext} extension";
     batch_template_invalid: "无法应用此模板", "Couldn't apply this template";
     batch_scan: "正在检查已有名称", "Checking existing names";
     batch_scan_invalid: "无法读取目录中的已有名称", "Couldn't read existing names in this folder";
-    batch_problems: "仅问题项", "Problems only";
+    batch_problems: "只看有问题的", "Problems only";
     batch_select_downloadable: "全选可下载", "Select downloadable";
     batch_clear_selection: "取消选择", "Clear selection";
     batch_summary: "已知至少 {size}，另有 {unknown} 项未知", "Known at least {size}, {unknown} unknown";
-    batch_download: "下载 {n} 项", "Download {n}";
     batch_reset: "恢复", "Reset";
     batch_invalid_link: "无效链接", "Invalid link";
     batch_duplicate: "重复", "Duplicate";
@@ -54,7 +53,7 @@ texts! {
     batch_probe_failed: "无法探测", "Probe failed";
     batch_ready: "可下载", "Ready";
     batch_path_too_long: "目标路径过长", "Target path too long";
-    sizes_probing: "正在获取大小…", "Getting sizes…";
+    no_problems: "没有问题", "No problems";
     ask_title: "确认下载", "New download";
     progress_title: "下载中", "Downloading";
     err_service_lost: "无法继续：和后台的连接断开了", "Couldn't go on: the connection to the service was lost";
@@ -327,6 +326,29 @@ impl Lang {
         }
     }
 
+    pub fn lines(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("{n} 行"),
+            Lang::En if n == 1 => "1 line".into(),
+            Lang::En => format!("{n} lines"),
+        }
+    }
+
+    pub fn sizes_left(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("正在获取大小，还有 {n} 个"),
+            Lang::En => format!("Getting sizes, {n} left"),
+        }
+    }
+
+    /// Stands for a line that is no link, so it can be found in what was pasted.
+    pub fn nth_link(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("第 {n} 个"),
+            Lang::En => format!("No. {n}"),
+        }
+    }
+
     pub fn sizes_total(self, size: &str) -> String {
         match self {
             Lang::Zh => format!("共 {size}"),
@@ -511,7 +533,6 @@ mod tests {
             "select_downloadable",
             "clear_selection",
             "summary",
-            "download",
             "reset",
             "invalid_link",
             "duplicate",

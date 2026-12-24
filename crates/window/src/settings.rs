@@ -373,14 +373,14 @@ impl App {
                 divider(ui);
                 setting_row(ui, '\0', lang.proxy_sign_in(), "", quiet, |ui| {
                     // In the order in which Tab goes through them.
-                    let room = vec2(2.0 * 130.0 + 8.0, CONTROL_H);
+                    let room = vec2(220.0, CONTROL_H);
                     let row = Layout::left_to_right(Align::Center);
                     ui.allocate_ui_with_layout(room, row, |ui| {
                         let edit = line_edit(&mut form.proxy.user, "set-proxy-user", lang.user());
-                        field(ui, edit.desired_width(110.0));
+                        field(ui, edit.desired_width(106.0));
                         let hint = lang.password();
                         let edit = line_edit(&mut form.proxy.password, "set-proxy-pw", hint);
-                        field(ui, edit.password(true).desired_width(110.0));
+                        field(ui, edit.password(true).desired_width(106.0));
                     });
                 });
                 divider(ui);

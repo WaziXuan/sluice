@@ -354,8 +354,10 @@ impl App {
             }
             // The other way to a new link.
             ui.add_space(12.0);
-            menu_line(ui);
-            ui.add_space(6.0);
+            let line = vec2(ui.available_width(), 1.0);
+            let (at, _) = ui.allocate_exact_size(line, eframe::egui::Sense::hover());
+            ui.painter().rect_filled(at, 0, border());
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if r.waiting {
                     busy_mark(ui);

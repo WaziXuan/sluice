@@ -303,6 +303,10 @@ pub struct SettingsForm {
     pub folder: FolderPick,
     /// What the service has, as far as it is known. Where the page differs, the user did it.
     base: Settings,
+    /// Saves that have no answer yet, the oldest first; also those cut off with the connection.
+    sent: Vec<Settings>,
+    /// What the service had when it last said so while a save was on its way.
+    heard: Option<Settings>,
     /// The last save did not work: what is on the page is not what the service has.
     pub unsaved: bool,
     /// When the service said that it has what is on the page.
@@ -316,6 +320,8 @@ impl SettingsForm {
     fn new(settings: &Settings) -> Self {
         SettingsForm {
             base: settings.clone(),
+            sent: Vec::new(),
+            heard: None,
             unsaved: false,
             saved_at: None,
             known: false,
@@ -337,21 +343,24 @@ impl SettingsForm {
         (self.folder, self.known, self.saved_at) = (old.folder, old.known, old.saved_at);
     }
 
-    /// The service has other settings now. What the user changed here stays, field by field.
+    /// The service has other settings now. What the user changed here stays, field by field:
+    /// whatever is not as it was before, or not as it was sent since.
     fn rebase(&mut self, new: &Settings) {
         let mine = self.result(&self.base);
         let old = std::mem::replace(&mut self.base, new.clone());
-        if mine.proxy == old.proxy && new.proxy != old.proxy && !self.proxy_bad() {
+        let sent = std::mem::take(&mut self.sent);
+        let olds: Vec<&Settings> = sent.iter().chain([&old]).collect();
+        if olds.iter().all(|s| s.proxy == mine.proxy) && new.proxy != old.proxy && !self.proxy_bad()
+        {
             self.proxy = SettingsForm::new(new).proxy;
         }
-        if mine.capture_skip_ext == old.capture_skip_ext
-            && new.capture_skip_ext != old.capture_skip_ext
-        {
+        let skips = |s: &Settings| s.capture_skip_ext == mine.capture_skip_ext;
+        if olds.iter().all(|s| skips(s)) && !skips(new) {
             self.skip = new.capture_skip_ext.join(", ");
         }
         let (proxy, agent) = (self.draft.proxy.clone(), self.draft.user_agent.clone());
         let unfinished = self.proxy_bad();
-        self.draft = merged(&old, &mine, new);
+        self.draft = merged(&olds, &mine, new);
         if unfinished {
             self.draft.proxy = proxy;
         }
@@ -384,17 +393,17 @@ impl SettingsForm {
     }
 }
 
-/// `new` with every field that `mine` has changed since `old`.
-fn merged(old: &Settings, mine: &Settings, new: &Settings) -> Settings {
+/// `new` with every field in which `mine` differs from one of the `old` ones.
+fn merged(old: &[&Settings], mine: &Settings, new: &Settings) -> Settings {
     use serde_json::{Value, from_value, to_value};
     let fields = |s: &Settings| to_value(s).ok();
-    let (Some(old), Some(Value::Object(changed)), Some(mut out)) =
-        (fields(old), fields(mine), fields(new))
+    let old: Option<Vec<Value>> = old.iter().map(|s| fields(s)).collect();
+    let (Some(old), Some(Value::Object(changed)), Some(mut out)) = (old, fields(mine), fields(new))
     else {
         return mine.clone();
     };
     for (name, value) in changed {
-        if old.get(&name) != Some(&value) {
+        if old.iter().any(|s| s.get(&name) != Some(&value)) {
             out[&name] = value;
         }
     }
@@ -814,7 +823,7 @@ impl App {
                     self.form.due = Some(self.now);
                 }
                 self.pending.clear();
-                self.form.known = false;
+                (self.form.known, self.form.heard) = (false, None);
                 if let Some(p) = &mut self.new_panel {
                     p.probe_seq = None;
                     p.probed.clear();
@@ -863,7 +872,7 @@ impl App {
                 }
                 self.forget(id);
             }
-            Incoming::Settings { settings } => self.on_settings(settings),
+            Incoming::Settings { settings } => self.on_settings(settings, false),
             Incoming::Probe { seq, result } => {
                 self.on_probe(seq, result.map_err(|e| e.ui_text(self.lang)))
             }
@@ -901,11 +910,26 @@ impl App {
 
     /// The answer to a save, or news of a change made elsewhere. Neither may take back what
     /// the user has set here since.
-    fn on_settings(&mut self, settings: Settings) {
-        let saving = self.pending.values().any(|i| *i == Intent::Settings);
+    fn on_settings(&mut self, settings: Settings, answer: bool) {
+        let on_the_way = self.pending.values().filter(|i| **i == Intent::Settings);
+        let on_the_way = on_the_way.count();
         let form = &mut self.form;
         form.known = true;
-        if saving || form.due.is_some() || form.unsaved || form.proxy_bad() {
+        let done = form.sent.len().saturating_sub(on_the_way);
+        let done = answer.then(|| form.sent.drain(..done).next_back());
+        if on_the_way > 0 {
+            // The save on its way replaces this, unless it is refused.
+            if answer {
+                form.base = settings.clone();
+            }
+            form.heard = Some(settings);
+            return;
+        }
+        form.heard = None;
+        if let Some(sent) = done.flatten() {
+            form.base = sent;
+        }
+        if !form.sent.is_empty() || form.due.is_some() || form.unsaved || form.proxy_bad() {
             form.rebase(&settings);
         } else if form.result(&settings) == settings {
             // As it was typed, which may be another way to write the same.
@@ -913,10 +937,9 @@ impl App {
         } else {
             form.renew(&settings);
         }
-        if !saving {
-            self.lang = Lang::pick(&settings.language, crate::win::system_lang_zh());
-            self.settings = settings;
-        }
+        self.lang = Lang::pick(&settings.language, crate::win::system_lang_zh());
+        self.settings = settings;
+        self.nothing_to_save();
     }
 
     /// The service did not take the settings: the window goes by the old ones, while the
@@ -924,8 +947,19 @@ impl App {
     fn settings_refused(&mut self) {
         self.form.unsaved = true;
         if !self.pending.values().any(|i| *i == Intent::Settings) {
-            self.settings = self.form.base.clone();
+            let has = self.form.heard.take();
+            let has = has.unwrap_or_else(|| self.form.base.clone());
+            self.form.rebase(&has);
+            self.settings = has;
             self.lang = Lang::pick(&self.settings.language, crate::win::system_lang_zh());
+        }
+    }
+
+    /// Set back to what the service has: then there is no save to try again either.
+    fn nothing_to_save(&mut self) {
+        let saving = self.pending.values().any(|i| *i == Intent::Settings);
+        if !saving && self.form.due.is_none() && self.form.result(&self.settings) == self.settings {
+            self.form.unsaved = false;
         }
     }
 
@@ -1051,7 +1085,7 @@ impl App {
                     self.form.unsaved = false;
                     self.form.saved_at = Some(self.now);
                 }
-                self.on_settings(settings);
+                self.on_settings(settings, intent == Intent::Settings);
             }
             _ => {}
         }
@@ -1669,9 +1703,10 @@ impl App {
         self.form.due = None;
         let settings = self.form.result(&self.settings);
         if settings == self.settings {
-            return;
+            return self.nothing_to_save();
         }
         self.settings = settings.clone();
+        self.form.sent.push(settings.clone());
         self.lang = Lang::pick(&settings.language, crate::win::system_lang_zh());
         self.request(Command::SetSettings { settings }, Intent::Settings);
         // The port opens or closes a moment after the change.

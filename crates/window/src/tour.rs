@@ -91,7 +91,7 @@ impl App {
         }
         let Some(name) = t.names.get(t.step) else {
             if let Some(s) = &self.shots {
-                s.wait_idle(Duration::from_secs(10));
+                s.wait_idle(Duration::from_secs(60));
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;

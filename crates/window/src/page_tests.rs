@@ -295,3 +295,76 @@ fn enter_on_a_button_presses_that_button() {
     frame(&ctx, &mut app, vec![press(Key::Enter)]);
     assert!(added(&from).is_empty() && app.new_panel.is_some());
 }
+
+#[test]
+fn a_value_set_back_while_its_save_is_under_way_stays_as_it_was_set_last() {
+    #[derive(PartialEq, Debug)]
+    enum End {
+        Taken,
+        Refused,
+        Lost,
+    }
+    for end in [End::Taken, End::Refused, End::Lost] {
+        let (ctx, mut app, from) = settings_page();
+        let old = app.settings.clone();
+        change(&mut app, |s| s.server_date = !old.server_date);
+        let (seq, first) = saved(&from).pop().unwrap();
+        app.form.draft.server_date = old.server_date;
+        app.form.due = Some(app.now + 1.0);
+        match end {
+            End::Taken => app.on_incoming(took(seq, &first), &ctx),
+            End::Refused => {
+                let result = Err(refused());
+                app.on_incoming(Incoming::Reply { seq, result }, &ctx);
+            }
+            End::Lost => {
+                let gone = crate::backend::Trouble::Lost;
+                app.on_incoming(Incoming::Disconnected(gone), &ctx);
+                app.on_incoming(Incoming::Connected, &ctx);
+                // It had arrived all the same.
+                let settings = first.clone();
+                app.on_incoming(Incoming::Settings { settings }, &ctx);
+            }
+        }
+        assert_eq!(app.form.draft.server_date, old.server_date, "{end:?}");
+        app.save_settings();
+        let last = saved(&from).pop().map(|(_, s)| s.server_date);
+        let needed = (end != End::Refused).then_some(old.server_date);
+        assert_eq!(last, needed, "{end:?}");
+        if end == End::Refused {
+            assert!(!app.form.unsaved, "there is nothing left to save");
+        }
+    }
+}
+
+#[test]
+fn of_two_saves_only_the_first_arrived_and_the_last_value_still_counts() {
+    let (ctx, mut app, from) = settings_page();
+    let old = app.settings.server_date;
+    change(&mut app, |s| s.server_date = !old);
+    let first = saved(&from).pop().unwrap().1;
+    change(&mut app, |s| s.server_date = old);
+    assert_eq!(saved(&from).len(), 1);
+    let gone = crate::backend::Trouble::Lost;
+    app.on_incoming(Incoming::Disconnected(gone), &ctx);
+    app.on_incoming(Incoming::Connected, &ctx);
+    app.on_incoming(Incoming::Settings { settings: first }, &ctx);
+    app.tick_settings(&ctx);
+    let last = saved(&from).pop().expect("it is saved again").1;
+    assert_eq!(last.server_date, old);
+}
+
+#[test]
+fn news_during_a_refused_save_are_not_undone_by_the_next_one() {
+    let (ctx, mut app, from) = settings_page();
+    change(&mut app, |s| s.connections = 5);
+    let seq = saved(&from)[0].0;
+    let mut other = crate::demo::demo_settings(r"C:\Downloads");
+    other.max_active = 9;
+    app.on_incoming(Incoming::Settings { settings: other }, &ctx);
+    let result = Err(refused());
+    app.on_incoming(Incoming::Reply { seq, result }, &ctx);
+    app.save_settings();
+    let last = saved(&from).pop().unwrap().1;
+    assert_eq!((last.connections, last.max_active), (5, 9));
+}
