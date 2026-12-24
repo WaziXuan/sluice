@@ -1,0 +1,207 @@
+//! Settings and dialogs when answers come late, in another order, or not at all.
+
+use super::tests::main_window;
+use super::*;
+use sluice_core::CaptureMode;
+
+/// What was asked of the service, with the numbers its answers need.
+fn asked(from: &Receiver<WorkerMsg>) -> Vec<(u64, Command)> {
+    let sent = from.try_iter().filter_map(|msg| match msg {
+        WorkerMsg::Request(request) => Some((request.seq, request.command)),
+        WorkerMsg::StartDaemon => None,
+    });
+    sent.collect()
+}
+
+fn saved(from: &Receiver<WorkerMsg>) -> Vec<(u64, Settings)> {
+    let sets = asked(from).into_iter().filter_map(|(seq, c)| match c {
+        Command::SetSettings { settings } => Some((seq, settings)),
+        _ => None,
+    });
+    sets.collect()
+}
+
+fn settings_page() -> (egui::Context, App, Receiver<WorkerMsg>) {
+    let (ctx, mut app, from) = main_window(vec![]);
+    app.connected = true;
+    app.open_settings();
+    (ctx, app, from)
+}
+
+/// The user changes something, and the pause after it is over.
+fn change(app: &mut App, edit: impl FnOnce(&mut Settings)) {
+    edit(&mut app.form.draft);
+    app.form.due = Some(app.now);
+    app.save_settings();
+}
+
+fn took(seq: u64, settings: &Settings) -> Incoming {
+    let settings = settings.clone();
+    let result = Ok(Reply::Settings { settings });
+    Incoming::Reply { seq, result }
+}
+
+fn refused() -> ReplyError {
+    sluice_core::Error::new(ErrorKind::Io, "disk full").into()
+}
+
+#[test]
+fn a_late_answer_to_an_older_save_takes_nothing_back() {
+    let (ctx, mut app, from) = settings_page();
+    change(&mut app, |s| s.connections = 5);
+    change(&mut app, |s| s.max_active = 7);
+    let sent = saved(&from);
+    assert_eq!(sent.len(), 2);
+    app.on_incoming(took(sent[0].0, &sent[0].1), &ctx);
+    assert_eq!(
+        (app.form.draft.connections, app.form.draft.max_active),
+        (5, 7)
+    );
+    // Something else is changed before the second answer is there.
+    app.form.draft.notify_done = false;
+    app.form.due = Some(app.now + 1.0);
+    app.on_incoming(took(sent[1].0, &sent[1].1), &ctx);
+    app.save_settings();
+    let last = saved(&from).pop().unwrap().1;
+    assert_eq!(
+        (last.connections, last.max_active, last.notify_done),
+        (5, 7, false)
+    );
+}
+
+#[test]
+fn a_change_made_elsewhere_is_not_undone_by_typing_here() {
+    let (ctx, mut app, from) = settings_page();
+    app.form.draft.user_agent = "mine".into();
+    app.form.due = Some(app.now + 1.0);
+    let mut other = app.settings.clone();
+    other.capture = CaptureMode::Direct;
+    app.on_incoming(Incoming::Settings { settings: other }, &ctx);
+    app.save_settings();
+    let last = saved(&from).pop().unwrap().1;
+    assert_eq!(last.user_agent, "mine");
+    assert_eq!(last.capture, CaptureMode::Direct);
+}
+
+#[test]
+fn a_refused_save_is_neither_forgotten_nor_taken_for_saved() {
+    let (ctx, mut app, from) = settings_page();
+    let before = app.settings.clone();
+    change(&mut app, |s| s.connections = 5);
+    let seq = saved(&from)[0].0;
+    let result = Err(refused());
+    app.on_incoming(Incoming::Reply { seq, result }, &ctx);
+    assert_eq!(
+        app.settings, before,
+        "the rest of the window knows it is not so"
+    );
+    assert_eq!(
+        app.form.draft.connections, 5,
+        "the page keeps what was typed"
+    );
+    change(&mut app, |s| s.max_active = 7);
+    let last = saved(&from).pop().unwrap().1;
+    assert_eq!((last.connections, last.max_active), (5, 7));
+}
+
+#[test]
+fn what_the_service_made_of_a_value_is_shown() {
+    let (ctx, mut app, from) = settings_page();
+    change(&mut app, |s| s.connections = 30);
+    let (seq, mut made) = saved(&from).pop().unwrap();
+    made.connections = 16;
+    app.on_incoming(took(seq, &made), &ctx);
+    assert_eq!(app.form.draft.connections, 16);
+}
+
+#[test]
+fn a_folder_being_picked_survives_other_news_and_other_pages() {
+    let (ctx, mut app, from) = settings_page();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.form.folder = FolderPick(Some(rx));
+    let mut other = app.settings.clone();
+    other.max_active = 9;
+    app.on_incoming(Incoming::Settings { settings: other }, &ctx);
+    app.show(Filter::All);
+    app.open_settings();
+    app.show(Filter::All);
+    tx.send(PathBuf::from("picked")).unwrap();
+    app.tick_settings(&ctx);
+    app.now += 1.0;
+    app.tick_settings(&ctx);
+    let last = saved(&from).pop().expect("it is saved").1;
+    assert_eq!(last.download_dir, PathBuf::from("picked"));
+    assert_eq!(last.max_active, 9);
+}
+
+#[test]
+fn an_answer_about_one_link_leaves_the_dialog_of_another_task_alone() {
+    let tasks = || crate::demo::demo_tasks("temp");
+    for wait in [false, true] {
+        for fails in [false, true] {
+            let (ctx, mut app, from) = main_window(tasks());
+            app.act(&ctx, Act::Relink(TaskId(1008)));
+            if wait {
+                app.await_link(true);
+            } else {
+                app.relink.as_mut().unwrap().link = "https://a.test/new".into();
+                app.submit_relink();
+            }
+            let (seq, _) = asked(&from).pop().unwrap();
+            app.close_relink();
+            app.act(&ctx, Act::Relink(TaskId(1009)));
+            let r = app.relink.as_mut().unwrap();
+            r.link = "https://b.test/typed".into();
+            let result = if fails { Err(refused()) } else { Ok(Reply::Ok) };
+            app.on_incoming(Incoming::Reply { seq, result }, &ctx);
+            let r = app.relink.as_ref().expect("the other dialog stays");
+            assert_eq!(r.link, "https://b.test/typed");
+            assert!(r.error.is_none(), "the fault is not this task's");
+        }
+    }
+}
+
+#[test]
+fn a_save_cut_off_by_a_lost_connection_is_made_again() {
+    let (ctx, mut app, from) = settings_page();
+    change(&mut app, |s| s.connections = 5);
+    assert_eq!(saved(&from).len(), 1);
+    let gone = crate::backend::Trouble::Lost;
+    app.on_incoming(Incoming::Disconnected(gone), &ctx);
+    app.form.draft.max_active = 7;
+    app.form.due = Some(app.now);
+    app.tick_settings(&ctx);
+    app.show(Filter::All);
+    assert!(saved(&from).is_empty(), "nobody is there to take it");
+    // The service comes back with what it had before.
+    app.on_incoming(Incoming::Connected, &ctx);
+    let old = crate::demo::demo_settings(r"C:\Downloads");
+    app.on_incoming(Incoming::Settings { settings: old }, &ctx);
+    app.tick_settings(&ctx);
+    let last = saved(&from).pop().expect("it is saved").1;
+    assert_eq!((last.connections, last.max_active), (5, 7));
+}
+
+#[test]
+fn a_change_before_the_service_has_answered_does_not_reset_the_rest() {
+    let (ctx, mut app, from) = settings_page();
+    // As in a window that has just been opened.
+    app.connected = false;
+    app.settings = Settings::default();
+    app.form = SettingsForm::new(&app.settings);
+    change(&mut app, |s| s.server_date = true);
+    app.on_incoming(Incoming::Connected, &ctx);
+    app.tick_settings(&ctx);
+    let real = Settings {
+        connections: 3,
+        user_agent: "mine".into(),
+        ..Default::default()
+    };
+    app.on_incoming(Incoming::Settings { settings: real }, &ctx);
+    app.tick_settings(&ctx);
+    let sent = saved(&from);
+    assert_eq!(sent.len(), 1);
+    let s = &sent[0].1;
+    assert_eq!((s.connections, s.server_date), (3, true));
+    assert_eq!(s.user_agent, "mine");
+}
