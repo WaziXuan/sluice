@@ -223,7 +223,7 @@ impl App {
                             text2(),
                         );
                         // Two equal fields with a label between them.
-                        let w = (ui.available_width() - label.size().x - 16.0) / 2.0 - 20.0;
+                        let w = (ui.available_width() - label.size().x - 16.0) / 2.0;
                         let edit = line_edit(&mut p.user, "new-user", lang.optional());
                         field(ui, edit.desired_width(w));
                         ui.label(txt(lang.password(), 13.0, text2()));

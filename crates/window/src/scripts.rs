@@ -537,7 +537,7 @@ impl Found {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);
-                ui.label(tabular(ui.painter(), &sum, plain(12.0), text3()));
+                ui.label(txt(sum, 12.0, text3()));
             });
         });
         ui.spacing_mut().item_spacing.y = 0.0;
