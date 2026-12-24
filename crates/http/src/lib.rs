@@ -7,6 +7,7 @@ mod disk;
 mod ftp;
 mod local_proxy;
 mod name;
+mod page;
 mod plan;
 mod probe;
 mod range;
@@ -23,6 +24,7 @@ use sluice_core::{
 
 pub use local_proxy::LocalProxy;
 pub use name::clean_file_name;
+pub use page::led_home;
 
 /// Builds the client both engines use. HTTP/1.1 only, so that every range gets its own
 /// connection; redirects to another host must drop Cookie and Authorization.
@@ -33,9 +35,14 @@ pub fn build_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Cli
 }
 
 /// The client that fetches pages for plugins, with the same proxy rules. It follows no
-/// redirect by itself: every hop has to be checked first.
-pub fn build_page_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Client> {
-    client::build_page_client(proxy, fallback)
+/// redirect by itself: every hop has to be checked first. Names lead to this computer or
+/// the home network only if `sites` has them as they are, without a wildcard.
+pub fn build_page_client(
+    proxy: &ProxySetting,
+    fallback: bool,
+    sites: &[String],
+) -> Result<reqwest::Client> {
+    client::page_client(proxy, fallback, page::PageResolver::new(proxy, sites))
 }
 
 pub struct HttpEngine {

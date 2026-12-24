@@ -9,6 +9,7 @@ use reqwest::{
 use sluice_core::{Error, ErrorKind, ProxySetting, RequestSpec, Result};
 
 use crate::local_proxy::LocalProxy;
+use crate::page::PageResolver;
 use crate::source::HttpSource;
 
 /// Generic desktop browser User-Agent; carries no machine or version details of ours.
@@ -49,8 +50,14 @@ pub(crate) fn build_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwe
     finish(builder, proxy, fallback)
 }
 
-pub(crate) fn build_page_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Client> {
-    let builder = reqwest::Client::builder().redirect(Policy::none());
+pub(crate) fn page_client(
+    proxy: &ProxySetting,
+    fallback: bool,
+    names: PageResolver,
+) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .dns_resolver(std::sync::Arc::new(names));
     finish(builder, proxy, fallback)
 }
 

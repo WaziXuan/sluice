@@ -2964,6 +2964,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2983,6 +2984,7 @@ name = "sluice-daemon"
 version = "0.3.1"
 dependencies = [
  "bytes",
+ "flate2",
  "futures-util",
  "reqwest",
  "ring",
@@ -3034,6 +3036,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "httpdate",
+ "hyper-util",
  "md-5",
  "percent-encoding",
  "reqwest",

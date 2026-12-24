@@ -1,8 +1,7 @@
 //! Address patterns of plugin manifests (`*://*.example.org/files/*`) and the rule
 //! for which sites a plugin may reach.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
-
+use sluice_core::local::{is_local_ip, is_local_name};
 use url::{Host, Url};
 
 /// `*` stands for any run of characters.
@@ -102,32 +101,10 @@ pub fn valid_site(site: &str) -> bool {
 
 /// This computer or the home network, as far as the address itself tells.
 fn is_local(host: &Host<&str>) -> bool {
-    let v4 = |ip: &Ipv4Addr| {
-        ip.is_loopback()
-            || ip.is_private()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            // 100.64.0.0/10: carriers and Tailscale.
-            || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
-    };
-    let v6 = |ip: &Ipv6Addr| {
-        ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_unique_local()
-            || ip.is_unicast_link_local()
-            || ip.to_ipv4().is_some_and(|ip| v4(&ip))
-    };
     match host {
-        Host::Ipv4(ip) => v4(ip),
-        Host::Ipv6(ip) => v6(ip),
-        Host::Domain(name) => {
-            let name = name.trim_end_matches('.').to_ascii_lowercase();
-            !name.contains('.')
-                || [".localhost", ".local", ".lan", ".internal", ".home.arpa"]
-                    .iter()
-                    .any(|end| name.ends_with(end))
-        }
+        Host::Ipv4(ip) => is_local_ip((*ip).into()),
+        Host::Ipv6(ip) => is_local_ip((*ip).into()),
+        Host::Domain(name) => is_local_name(name),
     }
 }
 

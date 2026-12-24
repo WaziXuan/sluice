@@ -18,6 +18,7 @@ use crate::actor::{
     Task, not_found, now_unix,
 };
 use crate::capture::{self, Decision};
+use crate::choose::check_full_path;
 use crate::cleanup::CleanupPlan;
 use crate::identity::{
     self, CandidateAction, CaptureIntent, CaptureOutcome, CaptureRequest, CorrelationHit, Digest,
@@ -383,6 +384,9 @@ impl Actor {
         };
         let auto_kind = spec.kind.is_none() && probe.is_none();
         let dir = spec.dir.filter(|dir| !dir.as_os_str().is_empty());
+        if let Some(dir) = &dir {
+            check_full_path(dir)?;
+        }
         let auto_dir = dir.is_none();
         let total_hint = probe.as_ref().and_then(|p| p.total).or(spec.total_hint);
         let resumable = probe.as_ref().map_or(auto_kind, |p| p.resumable);
@@ -1224,8 +1228,12 @@ impl Actor {
                 "无法确认任务：任务不在等待确认状态",
             ));
         }
+        let dir = dir.filter(|d| !d.as_os_str().is_empty());
+        if let Some(dir) = &dir {
+            check_full_path(dir)?;
+        }
         if let Some(task) = self.tasks.get_mut(&id) {
-            if let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) {
+            if let Some(dir) = dir {
                 let dir_changed = task.record.view.dir != dir;
                 task.record.view.dir = dir;
                 if dir_changed {

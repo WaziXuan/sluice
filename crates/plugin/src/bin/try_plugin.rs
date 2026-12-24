@@ -25,7 +25,7 @@ async fn run(folder: &str, link: &str, rest: &[String]) -> bool {
         Ok(url) => ProxySetting::Manual { url },
         Err(_) => ProxySetting::System,
     };
-    let client = sluice_http::build_page_client(&proxy, true).expect("client");
+    let client = sluice_http::build_page_client(&proxy, true, &[]).expect("client");
     let folder = Path::new(folder).canonicalize().expect("folder");
     let source = folder.to_string_lossy();
     let package = match sluice_plugin::read_source(&client, &source).await {
@@ -49,6 +49,7 @@ async fn run(folder: &str, link: &str, rest: &[String]) -> bool {
             _ => eprintln!("not understood: {pair:?}"),
         }
     }
+    let client = sluice_http::build_page_client(&proxy, true, &sites).expect("client");
     let run = sluice_plugin::resolve(Job {
         program: &std::env::current_exe().expect("own path"),
         client: &client,

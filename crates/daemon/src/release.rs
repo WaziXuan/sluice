@@ -3,6 +3,9 @@
 //! `latest.json` holds the checksums of the programs and is itself signed. The key for that
 //! is not on GitHub, so whoever gets into the account still cannot send out an update.
 
+use std::io::Read;
+
+use flate2::read::GzDecoder;
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -37,6 +40,9 @@ pub struct File {
     pub name: String,
     pub size: u64,
     sha256: String,
+    /// Size of `<name>.gz` beside it. Releases up to 0.3.1 have none.
+    #[serde(default)]
+    packed: Option<u64>,
 }
 
 impl Release {
@@ -66,6 +72,21 @@ impl Release {
 }
 
 impl File {
+    /// Size of the compressed file, where there is one that saves something.
+    pub fn packed(&self) -> Option<u64> {
+        self.packed.filter(|size| (1..self.size).contains(size))
+    }
+
+    /// The program out of its compressed file. Never unpacks more than its size.
+    pub fn unpack(&self, packed: &[u8]) -> Option<Vec<u8>> {
+        let mut data = Vec::new();
+        GzDecoder::new(packed)
+            .take(self.size + 1)
+            .read_to_end(&mut data)
+            .ok()?;
+        self.matches(&data).then_some(data)
+    }
+
     pub fn matches(&self, data: &[u8]) -> bool {
         let sum: String = Sha256::digest(data)
             .iter()
@@ -230,11 +251,40 @@ mod tests {
     }
 
     #[test]
+    fn unpacking_stops_at_the_size_in_the_list() {
+        let pack = |data: &[u8]| {
+            use std::io::Write;
+            let mut out = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            out.write_all(data).unwrap();
+            out.finish().unwrap()
+        };
+        let mut file = File {
+            name: "sluice.exe".into(),
+            size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            packed: Some(2),
+        };
+        let good = pack(b"abc");
+        assert_eq!(file.unpack(&good).as_deref(), Some(&b"abc"[..]));
+        assert_eq!(file.unpack(&pack(b"abd")), None);
+        assert_eq!(file.unpack(&pack(&vec![0; 50_000_000])), None);
+        assert_eq!(file.unpack(&good[..good.len() - 9]), None);
+        assert_eq!(file.unpack(b"abc"), None);
+        assert_eq!(file.packed(), Some(2));
+        // Nothing to gain, or nonsense.
+        for size in [0, 3, u64::MAX] {
+            file.packed = Some(size);
+            assert_eq!(file.packed(), None);
+        }
+    }
+
+    #[test]
     fn checksum_and_size_both_count() {
         let mut file = File {
             name: "sluice.exe".into(),
             size: 3,
             sha256: "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD".into(),
+            packed: None,
         };
         assert!(file.matches(b"abc"));
         assert!(!file.matches(b"abd"));

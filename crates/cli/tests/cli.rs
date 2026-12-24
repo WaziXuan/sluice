@@ -427,6 +427,7 @@ async fn autostart_starts_only_a_sibling_daemon_and_waits_up_to_five_seconds() {
         .env("SLUICE_PIPE", &pipe)
         .env("SLUICE_HOME", home.path())
         .env("SLUICE_NO_AUTOSTART", "1")
+        .env("SLUICE_LANG", "zh")
         .stdin(Stdio::null())
         .output()
         .await
@@ -437,4 +438,220 @@ async fn autostart_starts_only_a_sibling_daemon_and_waits_up_to_five_seconds() {
         elapsed < std::time::Duration::from_secs(3),
         "SLUICE_NO_AUTOSTART should skip the wait (took {elapsed:?})"
     );
+}
+
+#[tokio::test]
+async fn a_relative_folder_means_the_folder_of_the_caller() {
+    let home = temp_home();
+    let elsewhere = home.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let pipe = unique_pipe_name("cli-relative");
+    let running = start_daemon(&pipe, Settings::default()).await;
+
+    for (given, expected) in [
+        (".", elsewhere.clone()),
+        ("sub", elsewhere.join("sub")),
+        ("..\\other", home.path().join("other")),
+    ] {
+        let output = sluicectl(
+            &pipe,
+            home.path(),
+            &["add", "https://example.test/a.bin", "-d", given],
+        )
+        .current_dir(&elsewhere)
+        .output()
+        .await
+        .unwrap();
+        assert!(output.status.success());
+        let sent = lock(&running.daemon.state)
+            .commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::Add { task } => task.dir.clone(),
+                _ => None,
+            });
+        assert_eq!(sent, Some(expected), "{given}");
+    }
+    running.shutdown().await;
+}
+
+/// Five tasks: running, queued, paused, failed and done.
+fn five_tasks(state: &mut FakeState) {
+    let broke = sluice_core::Error::new(sluice_core::ErrorKind::Network, "broke");
+    for (id, task) in [
+        (1, TaskState::Running),
+        (2, TaskState::Queued),
+        (3, TaskState::Paused),
+        (4, TaskState::Failed { error: broke }),
+        (5, TaskState::Done),
+    ] {
+        let view = task_view(id, task, "https://example.test/a?token=secret");
+        state.tasks.insert(id, view);
+    }
+    state.next_id = 5;
+}
+
+#[tokio::test]
+async fn pause_and_resume_take_all() {
+    let home = temp_home();
+    let pipe = unique_pipe_name("cli-all");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    five_tasks(&mut lock(&running.daemon.state));
+
+    let paused = run_cli(&pipe, home.path(), &["pause", "all", "--json"]).await;
+    assert_eq!(paused.code, 0, "{}", paused.stderr);
+    // The waiting one first, or it would start in the place of the running one.
+    assert_eq!(
+        parser(&paused),
+        serde_json::json!({"changed": [2, 1], "failed": []})
+    );
+    assert_eq!(lock(&running.daemon.state).tasks[&5].state, TaskState::Done);
+
+    let resumed = run_cli(&pipe, home.path(), &["resume", "all"]).await;
+    assert_eq!(resumed.code, 0, "{}", resumed.stderr);
+    assert!(
+        resumed.stdout.contains("已继续 4 个任务"),
+        "{}",
+        resumed.stdout
+    );
+    let none = run_cli(&pipe, home.path(), &["resume", "all"]).await;
+    assert_eq!(none.code, 0);
+    assert!(none.stdout.contains("已继续 0 个任务"));
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn probe_and_relink_use_the_service() {
+    let home = temp_home();
+    let pipe = unique_pipe_name("cli-relink");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    five_tasks(&mut lock(&running.daemon.state));
+
+    let link = "https://example.test/new?token=secret";
+    let probe = run_cli(&pipe, home.path(), &["probe", link]).await;
+    assert_eq!(probe.code, 0, "{}", probe.stderr);
+    assert!(probe.stdout.contains("found.bin"), "{}", probe.stdout);
+    assert!(probe.stdout.contains("2.0 KB"));
+    let probe = run_cli(&pipe, home.path(), &["probe", link, "--json"]).await;
+    assert_eq!(parser(&probe)["total"], 2048);
+    assert_eq!(lock(&running.daemon.state).tasks.len(), 5);
+
+    let relink = run_cli(&pipe, home.path(), &["relink", "4", link, "--json"]).await;
+    assert_eq!(relink.code, 0, "{}", relink.stderr);
+    assert_eq!(parser(&relink)["state"], "queued");
+    assert!(!relink.stdout.contains("secret"));
+    assert_eq!(lock(&running.daemon.state).tasks[&4].url, link);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn waiting_ends_when_the_task_is_paused() {
+    let home = temp_home();
+    let pipe = unique_pipe_name("cli-wait-paused");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    let link = "https://example.test/stopped.bin";
+    let out = run_cli(&pipe, home.path(), &["add", link, "--wait", "--json"]).await;
+    assert_eq!(out.code, 4, "{}", out.stderr);
+    assert_eq!(parser(&out)["state"], "paused");
+    let out = run_cli(&pipe, home.path(), &["add", link, "--wait"]).await;
+    assert_eq!(out.code, 4);
+    assert!(out.stderr.contains("sluicectl resume 2"), "{}", out.stderr);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn quit_does_not_start_the_program() {
+    let home = temp_home();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let cli = copy_self_as(&bin, "sluicectl.exe");
+    copy_self_as(&bin, "sluice.exe");
+    let start = std::time::Instant::now();
+    let output = tokio::process::Command::new(&cli)
+        .arg("quit")
+        .env("SLUICE_PIPE", unique_pipe_name("cli-quit-none"))
+        .env("SLUICE_HOME", home.path())
+        .env_remove("SLUICE_NO_AUTOSTART")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    // Starting it would mean waiting five seconds for its pipe.
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn everything_is_english_when_windows_is_not_chinese() {
+    let home = temp_home();
+    let pipe = unique_pipe_name("cli-english");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    {
+        let mut state = lock(&running.daemon.state);
+        five_tasks(&mut state);
+        let gone = sluice_core::Error::new(sluice_core::ErrorKind::Network, "无法连接：网络出错");
+        state.tasks.get_mut(&4).unwrap().state = TaskState::Failed { error: gone };
+    }
+    let link = "https://example.test/a";
+    for (args, code, expected) in [
+        (vec!["--help"], 0, "Exit codes"),
+        (vec!["list"], 0, "downloading"),
+        (vec!["show", "1"], 0, "Can resume: yes"),
+        (
+            vec!["show", "4"],
+            0,
+            "Reason: Cannot connect: network error",
+        ),
+        (vec!["show", "99"], 1, "Cannot find the task"),
+        (vec!["probe", link], 0, "Size: 2.0 KB"),
+        (vec!["add", link], 0, "Added task #6"),
+        (vec!["add", link, "--wait", "--paused"], 2, "together"),
+        (vec!["tune", "1"], 2, "--connections"),
+        (vec!["tune", "1", "-c", "33"], 2, "from 1 to 32"),
+        (vec!["limit", "2M"], 0, "2.0 MB/s"),
+        (vec!["limit", "off"], 0, "off"),
+        (vec!["limit", "1x"], 2, "unit"),
+        (vec!["relink", "4", link], 0, "Replaced"),
+        (vec!["pause", "1"], 0, "Paused task #1"),
+        (vec!["pause", "all"], 0, "Paused: "),
+        (vec!["rm", "1"], 0, "Removed task #1"),
+        (vec!["bogus"], 2, "Unknown command: bogus"),
+        (vec![], 2, "command is missing"),
+        (vec!["quit"], 0, "Asked"),
+    ] {
+        let out = sluicectl(&pipe, home.path(), &args)
+            .env("SLUICE_LANG", "en")
+            .output()
+            .await
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {text}");
+        assert!(text.contains(expected), "{args:?}: {text}");
+        assert!(text.is_ascii(), "{args:?}: {text}");
+    }
+    running.shutdown().await;
+    let out = sluicectl(&pipe, home.path(), &["list"])
+        .env("SLUICE_LANG", "en")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("it is not running"));
+}
+
+#[tokio::test]
+async fn the_version_needs_no_service() {
+    let home = temp_home();
+    let version = env!("CARGO_PKG_VERSION");
+    for flag in ["--version", "-V"] {
+        let out = run_cli("sluice-test-none", home.path(), &[flag]).await;
+        assert_eq!(
+            (out.code, out.stdout.trim()),
+            (0, &*format!("sluicectl {version}"))
+        );
+    }
+    let out = run_cli("sluice-test-none", home.path(), &["--json", "--version"]).await;
+    assert_eq!(parser(&out)["version"], version);
 }

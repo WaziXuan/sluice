@@ -279,9 +279,6 @@ const CLIENT_HEADERS: &[&str] = &[
     "proxy-authorization",
     "trailer",
 ];
-/// Left out when a redirect leads to another site.
-const SIGN_INS: &[&str] = &["cookie", "authorization"];
-
 async fn fetch(job: &Job<'_>, ask: Ask) -> std::result::Result<Value, Stopped> {
     use Stopped::Failed;
     let mut url = Url::parse(&ask.url).map_err(|_| Failed("invalid address"))?;
@@ -318,6 +315,10 @@ async fn fetch(job: &Job<'_>, ask: Ask) -> std::result::Result<Value, Stopped> {
             request = request.body(body.clone());
         }
         let response = request.send().await.map_err(|e| {
+            if sluice_http::led_home(&e) {
+                // The user can still approve this one name.
+                return Stopped::Refused(url.host_str().unwrap_or_default().to_string());
+            }
             Failed(if e.is_timeout() {
                 "the request timed out"
             } else {
@@ -338,8 +339,13 @@ async fn fetch(job: &Job<'_>, ask: Ask) -> std::result::Result<Value, Stopped> {
                 return Err(Failed("redirected to an address without encryption"));
             }
             if next.origin() != url.origin() {
-                for name in SIGN_INS {
-                    headers.remove(*name);
+                let private: Vec<HeaderName> = headers
+                    .keys()
+                    .filter(|name| !sluice_core::headers::travels(name.as_str()))
+                    .cloned()
+                    .collect();
+                for name in private {
+                    headers.remove(name);
                 }
             }
             let code = status.as_u16();

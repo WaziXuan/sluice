@@ -7,11 +7,13 @@ use lexopt::prelude::*;
 
 use sluice_core::{RequestSpec, Sound};
 
+use crate::lang::{pick, say};
 use crate::output;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cli {
     Help,
+    Version,
     Mcp,
     Client(ClientCommand),
 }
@@ -23,6 +25,15 @@ pub enum ClientCommand {
     Show(u64),
     Pause(u64),
     Resume(u64),
+    PauseAll,
+    ResumeAll,
+    /// Looks at a link without downloading it.
+    Probe(String),
+    /// Gives a task a new link for the same file.
+    Relink {
+        id: u64,
+        url: String,
+    },
     Remove {
         id: u64,
         delete_file: bool,
@@ -78,26 +89,42 @@ fn value_of(parser: &mut lexopt::Parser) -> Result<OsString, String> {
 fn text_of(value: OsString, what: &str) -> Result<String, String> {
     value
         .into_string()
-        .map_err(|_| format!("{what}不是有效的 UTF-8"))
+        .map_err(|_| say!("{what}不是有效的 UTF-8", "{what} is not valid UTF-8"))
 }
 
 fn parse_id(text: &str) -> Result<u64, String> {
     if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("任务编号必须是正整数：{text}"));
+        return Err(say!(
+            "任务编号必须是正整数：{text}",
+            "The task number must be a positive whole number: {text}"
+        ));
     }
-    text.parse::<u64>()
-        .map_err(|_| format!("任务编号超出范围：{text}"))
+    text.parse::<u64>().map_err(|_| {
+        say!(
+            "任务编号超出范围：{text}",
+            "The task number is too large: {text}"
+        )
+    })
 }
 
 fn parse_connections(text: &str) -> Result<u8, String> {
     if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("连接数必须是 1 到 32 的整数：{text}"));
+        return Err(say!(
+            "连接数必须是 1 到 32 的整数：{text}",
+            "The number of connections must be a whole number from 1 to 32: {text}"
+        ));
     }
-    let value: u64 = text
-        .parse()
-        .map_err(|_| format!("连接数超出范围：{text}"))?;
+    let value: u64 = text.parse().map_err(|_| {
+        say!(
+            "连接数超出范围：{text}",
+            "The number of connections is too large: {text}"
+        )
+    })?;
     if !(1..=32).contains(&value) {
-        return Err(format!("连接数必须在 1 到 32 之间：{value}"));
+        return Err(say!(
+            "连接数必须在 1 到 32 之间：{value}",
+            "The number of connections must be from 1 to 32: {value}"
+        ));
     }
     Ok(value as u8)
 }
@@ -121,24 +148,41 @@ pub fn parse_limit(text: &str) -> Result<u64, String> {
         .unwrap_or(body.len());
     let (number, unit) = body.split_at(split);
     if number.is_empty() {
-        return Err(format!("限速写法无效：{text}（例如 500k、2M 或 off）"));
+        return Err(say!(
+            "限速写法无效：{text}（例如 500k、2M 或 off）",
+            "This is not a speed limit: {text} (use for example 500k, 2M or off)"
+        ));
     }
     let multiplier: u64 = match unit {
         "" | "b" => 1,
         "k" | "kb" | "kib" => 1024,
         "m" | "mb" | "mib" => 1024 * 1024,
         "g" | "gb" | "gib" => 1024 * 1024 * 1024,
-        _ => return Err(format!("限速单位无效：{text}（支持 K、M、G 或 off）")),
+        _ => {
+            return Err(say!(
+                "限速单位无效：{text}（支持 K、M、G 或 off）",
+                "Unknown unit in the speed limit: {text} (use K, M, G or off)"
+            ));
+        }
     };
-    let value: f64 = number
-        .parse()
-        .map_err(|_| format!("限速数值无效：{text}"))?;
+    let value: f64 = number.parse().map_err(|_| {
+        say!(
+            "限速数值无效：{text}",
+            "This number is not a speed limit: {text}"
+        )
+    })?;
     if !value.is_finite() || value < 0.0 {
-        return Err(format!("限速数值无效：{text}"));
+        return Err(say!(
+            "限速数值无效：{text}",
+            "This number is not a speed limit: {text}"
+        ));
     }
     let bytes = value * multiplier as f64;
     if !bytes.is_finite() || bytes > u64::MAX as f64 {
-        return Err(format!("限速数值超出范围：{text}"));
+        return Err(say!(
+            "限速数值超出范围：{text}",
+            "The speed limit is too large: {text}"
+        ));
     }
     Ok(bytes.round() as u64)
 }
@@ -151,7 +195,7 @@ where
     let mut json = false;
     let sub = loop {
         match parser.next().map_err(|e| e.to_string())? {
-            None => return Err("缺少子命令".to_string()),
+            None => return Err(say!("缺少子命令", "A command is missing")),
             Some(Long("json")) => json = true,
             Some(Long("help")) | Some(Short('h')) => {
                 return Ok(Parsed {
@@ -159,23 +203,47 @@ where
                     cli: Cli::Help,
                 });
             }
-            Some(Value(value)) => break text_of(value, "子命令")?,
-            Some(Long(name)) => return Err(format!("未知的选项：--{name}")),
-            Some(Short(flag)) => return Err(format!("未知的选项：-{flag}")),
+            Some(Long("version")) | Some(Short('V')) => {
+                return Ok(Parsed {
+                    json,
+                    cli: Cli::Version,
+                });
+            }
+            Some(Value(value)) => break text_of(value, pick("子命令", "The command"))?,
+            Some(Long(name)) => {
+                return Err(say!("未知的选项：--{name}", "Unknown option: --{name}"));
+            }
+            Some(Short(flag)) => {
+                return Err(say!("未知的选项：-{flag}", "Unknown option: -{flag}"));
+            }
         }
     };
     let cli = match sub.as_str() {
         "add" => parse_add(&mut parser, &mut json)?,
         "list" => parse_plain(&mut parser, &mut json, || Cli::Client(ClientCommand::List))?,
         "show" => parse_id_command(&mut parser, &mut json, "show", ClientCommand::Show)?,
-        "pause" => parse_id_command(&mut parser, &mut json, "pause", ClientCommand::Pause)?,
-        "resume" => parse_id_command(&mut parser, &mut json, "resume", ClientCommand::Resume)?,
+        "pause" => parse_all_or_id(
+            &mut parser,
+            &mut json,
+            "pause",
+            ClientCommand::PauseAll,
+            ClientCommand::Pause,
+        )?,
+        "resume" => parse_all_or_id(
+            &mut parser,
+            &mut json,
+            "resume",
+            ClientCommand::ResumeAll,
+            ClientCommand::Resume,
+        )?,
+        "probe" => parse_probe(&mut parser, &mut json)?,
+        "relink" => parse_relink(&mut parser, &mut json)?,
         "rm" => parse_remove(&mut parser, &mut json)?,
         "limit" => parse_limit_command(&mut parser, &mut json)?,
         "tune" => parse_tune(&mut parser, &mut json)?,
         "quit" => parse_plain(&mut parser, &mut json, || Cli::Client(ClientCommand::Quit))?,
         "mcp" => parse_plain(&mut parser, &mut json, || Cli::Mcp)?,
-        other => return Err(format!("未知的子命令：{other}")),
+        other => return Err(say!("未知的子命令：{other}", "Unknown command: {other}")),
     };
     Ok(Parsed { json, cli })
 }
@@ -198,50 +266,62 @@ fn parse_add(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String
             Long(flag @ ("audio" | "audio-only")) => {
                 let only = flag == "audio-only";
                 if sound.is_some() {
-                    return Err("--audio 和 --audio-only 只能用一个，也只能用一次".to_string());
+                    return Err(say!(
+                        "--audio 和 --audio-only 只能用一个，也只能用一次",
+                        "Use only one of --audio and --audio-only, and only once"
+                    ));
                 }
                 sound = Some(if only {
                     Sound::Only
                 } else {
-                    let link = text_of(value_of(parser)?, "音频地址")?;
+                    let link = text_of(value_of(parser)?, pick("音频地址", "The audio address"))?;
                     Sound::From(Box::new(RequestSpec::new(checked_address(link)?)))
                 });
             }
             Long("limit") | Short('l') => {
-                speed_limit = Some(parse_limit(&text_of(value_of(parser)?, "限速")?)?);
+                speed_limit = Some(parse_limit(&text_of(
+                    value_of(parser)?,
+                    pick("限速", "The speed limit"),
+                )?)?);
             }
             Long("dir") | Short('d') => {
                 let value = value_of(parser)?;
                 if value.is_empty() {
-                    return Err("保存目录不能为空".to_string());
+                    return Err(say!("保存目录不能为空", "The folder must not be empty"));
                 }
                 dir = Some(PathBuf::from(value));
             }
             Long("name") | Short('n') => {
-                let value = text_of(value_of(parser)?, "名字")?;
+                let value = text_of(value_of(parser)?, pick("名字", "The name"))?;
                 if value.is_empty() {
-                    return Err("文件名不能为空".to_string());
+                    return Err(say!("文件名不能为空", "The file name must not be empty"));
                 }
                 name = Some(value);
             }
             Long("connections") | Short('c') => {
-                let value = text_of(value_of(parser)?, "连接数")?;
+                let value = text_of(
+                    value_of(parser)?,
+                    pick("连接数", "The number of connections"),
+                )?;
                 connections = Some(parse_connections(&value)?);
             }
-            Long(flag) => return Err(format!("未知的选项：--{flag}")),
-            Short(flag) => return Err(format!("未知的选项：-{flag}")),
+            Long(flag) => return Err(say!("未知的选项：--{flag}", "Unknown option: --{flag}")),
+            Short(flag) => return Err(say!("未知的选项：-{flag}", "Unknown option: -{flag}")),
             Value(value) => {
                 if url.is_some() {
-                    return Err("多余的参数".to_string());
+                    return Err(say!("多余的参数", "Too many arguments"));
                 }
-                url = Some(text_of(value, "地址")?);
+                url = Some(text_of(value, pick("地址", "The address"))?);
             }
         }
     }
     if wait && paused {
-        return Err("--wait 和 --paused 不能一起用".to_string());
+        return Err(say!(
+            "--wait 和 --paused 不能一起用",
+            "--wait and --paused cannot be used together"
+        ));
     }
-    let url = url.ok_or_else(|| "缺少下载地址".to_string())?;
+    let url = url.ok_or_else(|| say!("缺少下载地址", "The address is missing"))?;
     Ok(Cli::Client(ClientCommand::Add(AddOptions {
         url: checked_address(url)?,
         sound,
@@ -258,9 +338,10 @@ fn checked_address(url: String) -> Result<String, String> {
     if is_download_url(&url) {
         return Ok(url);
     }
-    Err(format!(
-        "下载地址必须是 http、https 或 ftp 的完整地址：{}",
-        output::safe_url(&url)
+    let url = output::safe_url(&url);
+    Err(say!(
+        "下载地址必须是 http、https 或 ftp 的完整地址：{url}",
+        "The address must be a full http, https or ftp address: {url}"
     ))
 }
 
@@ -273,12 +354,37 @@ fn parse_plain(
         match arg {
             Long("json") => *json = true,
             Long("help") | Short('h') => return Ok(Cli::Help),
-            Value(_) => return Err("多余的参数".to_string()),
-            Long(name) => return Err(format!("未知的选项：--{name}")),
-            Short(flag) => return Err(format!("未知的选项：-{flag}")),
+            Value(_) => return Err(say!("多余的参数", "Too many arguments")),
+            Long(name) => return Err(say!("未知的选项：--{name}", "Unknown option: --{name}")),
+            Short(flag) => return Err(say!("未知的选项：-{flag}", "Unknown option: -{flag}")),
         }
     }
     Ok(cli())
+}
+
+/// The values of a command that has no options of its own; `None` asks for the help.
+fn values<const N: usize>(
+    parser: &mut lexopt::Parser,
+    json: &mut bool,
+) -> Result<Option<[Option<String>; N]>, String> {
+    let mut found = [const { None }; N];
+    let mut count = 0;
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Long("json") => *json = true,
+            Long("help") | Short('h') => return Ok(None),
+            Value(value) => {
+                let Some(place) = found.get_mut(count) else {
+                    return Err(say!("多余的参数", "Too many arguments"));
+                };
+                *place = Some(text_of(value, pick("参数", "The argument"))?);
+                count += 1;
+            }
+            Long(flag) => return Err(say!("未知的选项：--{flag}", "Unknown option: --{flag}")),
+            Short(flag) => return Err(say!("未知的选项：-{flag}", "Unknown option: -{flag}")),
+        }
+    }
+    Ok(Some(found))
 }
 
 fn parse_id_command(
@@ -287,24 +393,58 @@ fn parse_id_command(
     name: &str,
     make: impl FnOnce(u64) -> ClientCommand,
 ) -> Result<Cli, String> {
-    let mut id: Option<u64> = None;
-    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
-        match arg {
-            Long("json") => *json = true,
-            Long("help") | Short('h') => return Ok(Cli::Help),
-            Value(value) => {
-                if id.is_some() {
-                    return Err("多余的参数".to_string());
-                }
-                let text = text_of(value, "任务编号")?;
-                id = Some(parse_id(&text)?);
-            }
-            Long(flag) => return Err(format!("未知的选项：--{flag}")),
-            Short(flag) => return Err(format!("未知的选项：-{flag}")),
-        }
-    }
-    let id = id.ok_or_else(|| format!("{name} 需要一个任务编号"))?;
-    Ok(Cli::Client(make(id)))
+    let Some([id]) = values(parser, json)? else {
+        return Ok(Cli::Help);
+    };
+    let id = id.ok_or_else(|| say!("{name} 需要一个任务编号", "{name} needs a task number"))?;
+    Ok(Cli::Client(make(parse_id(&id)?)))
+}
+
+fn parse_all_or_id(
+    parser: &mut lexopt::Parser,
+    json: &mut bool,
+    name: &str,
+    all: ClientCommand,
+    one: impl FnOnce(u64) -> ClientCommand,
+) -> Result<Cli, String> {
+    let Some([which]) = values(parser, json)? else {
+        return Ok(Cli::Help);
+    };
+    let which = which.ok_or_else(|| {
+        say!(
+            "{name} 需要一个任务编号或 all",
+            "{name} needs a task number or all"
+        )
+    })?;
+    Ok(Cli::Client(if which == "all" {
+        all
+    } else {
+        one(parse_id(&which)?)
+    }))
+}
+
+fn parse_probe(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String> {
+    let Some([url]) = values(parser, json)? else {
+        return Ok(Cli::Help);
+    };
+    let url = url.ok_or_else(|| say!("缺少下载地址", "The address is missing"))?;
+    Ok(Cli::Client(ClientCommand::Probe(checked_address(url)?)))
+}
+
+fn parse_relink(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String> {
+    let Some([id, url]) = values(parser, json)? else {
+        return Ok(Cli::Help);
+    };
+    let (Some(id), Some(url)) = (id, url) else {
+        return Err(say!(
+            "relink 需要一个任务编号和新的下载地址",
+            "relink needs a task number and the new address"
+        ));
+    };
+    Ok(Cli::Client(ClientCommand::Relink {
+        id: parse_id(&id)?,
+        url: checked_address(url)?,
+    }))
 }
 
 fn parse_remove(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String> {
@@ -317,16 +457,16 @@ fn parse_remove(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, Str
             Long("delete-file") => delete_file = true,
             Value(value) => {
                 if id.is_some() {
-                    return Err("多余的参数".to_string());
+                    return Err(say!("多余的参数", "Too many arguments"));
                 }
-                let text = text_of(value, "任务编号")?;
+                let text = text_of(value, pick("任务编号", "The task number"))?;
                 id = Some(parse_id(&text)?);
             }
-            Long(flag) => return Err(format!("未知的选项：--{flag}")),
-            Short(flag) => return Err(format!("未知的选项：-{flag}")),
+            Long(flag) => return Err(say!("未知的选项：--{flag}", "Unknown option: --{flag}")),
+            Short(flag) => return Err(say!("未知的选项：-{flag}", "Unknown option: -{flag}")),
         }
     }
-    let id = id.ok_or_else(|| "rm 需要一个任务编号".to_string())?;
+    let id = id.ok_or_else(|| say!("rm 需要一个任务编号", "rm needs a task number"))?;
     Ok(Cli::Client(ClientCommand::Remove { id, delete_file }))
 }
 
@@ -338,16 +478,17 @@ fn parse_limit_command(parser: &mut lexopt::Parser, json: &mut bool) -> Result<C
             Long("help") | Short('h') => return Ok(Cli::Help),
             Value(value) => {
                 if limit.is_some() {
-                    return Err("多余的参数".to_string());
+                    return Err(say!("多余的参数", "Too many arguments"));
                 }
-                let text = text_of(value, "限速")?;
+                let text = text_of(value, pick("限速", "The speed limit"))?;
                 limit = Some(parse_limit(&text)?);
             }
-            Long(flag) => return Err(format!("未知的选项：--{flag}")),
-            Short(flag) => return Err(format!("未知的选项：-{flag}")),
+            Long(flag) => return Err(say!("未知的选项：--{flag}", "Unknown option: --{flag}")),
+            Short(flag) => return Err(say!("未知的选项：-{flag}", "Unknown option: -{flag}")),
         }
     }
-    let limit = limit.ok_or_else(|| "limit 需要一个速度值或 off".to_string())?;
+    let limit =
+        limit.ok_or_else(|| say!("limit 需要一个速度值或 off", "limit needs a speed or off"))?;
     Ok(Cli::Client(ClientCommand::Limit(limit)))
 }
 
@@ -360,24 +501,36 @@ fn parse_tune(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, Strin
             Long("json") => *json = true,
             Long("help") | Short('h') => return Ok(Cli::Help),
             Long("limit") | Short('l') => {
-                speed_limit = Some(parse_limit(&text_of(value_of(parser)?, "限速")?)?);
+                speed_limit = Some(parse_limit(&text_of(
+                    value_of(parser)?,
+                    pick("限速", "The speed limit"),
+                )?)?);
             }
             Long("connections") | Short('c') => {
-                connections = Some(parse_connections(&text_of(value_of(parser)?, "连接数")?)?);
+                connections = Some(parse_connections(&text_of(
+                    value_of(parser)?,
+                    pick("连接数", "The number of connections"),
+                )?)?);
             }
             Value(value) => {
                 if id.is_some() {
-                    return Err("多余的参数".to_string());
+                    return Err(say!("多余的参数", "Too many arguments"));
                 }
-                id = Some(parse_id(&text_of(value, "任务编号")?)?);
+                id = Some(parse_id(&text_of(
+                    value,
+                    pick("任务编号", "The task number"),
+                )?)?);
             }
-            Long(flag) => return Err(format!("未知的选项：--{flag}")),
-            Short(flag) => return Err(format!("未知的选项：-{flag}")),
+            Long(flag) => return Err(say!("未知的选项：--{flag}", "Unknown option: --{flag}")),
+            Short(flag) => return Err(say!("未知的选项：-{flag}", "Unknown option: -{flag}")),
         }
     }
-    let id = id.ok_or_else(|| "tune 需要一个任务编号".to_string())?;
+    let id = id.ok_or_else(|| say!("tune 需要一个任务编号", "tune needs a task number"))?;
     if speed_limit.is_none() && connections.is_none() {
-        return Err("tune 需要 --limit 或 --connections".to_string());
+        return Err(say!(
+            "tune 需要 --limit 或 --connections",
+            "tune needs --limit or --connections"
+        ));
     }
     Ok(Cli::Client(ClientCommand::Tune {
         id,

@@ -93,9 +93,15 @@ async fn initialized_notification_produces_no_output_and_unlocks_tools() {
             "add_download",
             "list_downloads",
             "get_download",
+            "wait_download",
+            "probe_link",
             "pause_download",
             "resume_download",
+            "pause_all_downloads",
+            "resume_all_downloads",
             "tune_download",
+            "set_speed_limit",
+            "replace_link",
             "remove_download"
         ]
     );

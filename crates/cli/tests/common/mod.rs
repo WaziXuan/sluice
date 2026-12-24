@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use sluice_core::protocol::{Command, Event, PROTOCOL_VERSION, Reply};
 use sluice_core::{
-    BoxFuture, CaptureMode, Error, ErrorKind, Settings, TaskId, TaskKind, TaskState, TaskView,
+    BoxFuture, CaptureMode, Error, ErrorKind, ProbeInfo, Settings, TaskId, TaskKind, TaskState,
+    TaskView,
 };
 use sluice_ipc::{Handler, serve};
 use tokio::process::{Child, Command as TokioCommand};
@@ -161,7 +162,9 @@ impl Handler for FakeDaemon {
                             let polls = state.polls.entry(id.0).or_insert(0);
                             *polls += 1;
                             if *polls >= 2 {
-                                task.state = if task.url.contains("fail") {
+                                task.state = if task.url.contains("stopped") {
+                                    TaskState::Paused
+                                } else if task.url.contains("fail") {
                                     TaskState::Failed {
                                         error: Error::new(ErrorKind::Network, "network broke"),
                                     }
@@ -202,6 +205,30 @@ impl Handler for FakeDaemon {
                     }
                     None => Reply::Error {
                         error: Error::new(ErrorKind::NotFound, "无法执行操作：找不到任务"),
+                    },
+                },
+                Command::Relink { id, request } => match state.tasks.get_mut(&id.0) {
+                    Some(task) => {
+                        task.url = request.url;
+                        task.state = TaskState::Queued;
+                        Reply::Task {
+                            task: Box::new(task.clone()),
+                        }
+                    }
+                    None => Reply::Error {
+                        error: Error::new(ErrorKind::NotFound, "无法执行操作：找不到任务"),
+                    },
+                },
+                Command::Probe { .. } => Reply::Probe {
+                    info: ProbeInfo {
+                        kind: TaskKind::Http,
+                        file_name: "found.bin".into(),
+                        total: Some(2048),
+                        resumable: true,
+                        content_type: Some("application/zip".into()),
+                        etag: None,
+                        last_modified: None,
+                        variants: Vec::new(),
                     },
                 },
                 Command::Remove { id, delete_file } => {
@@ -299,6 +326,7 @@ pub fn sluicectl(pipe: &str, home: &std::path::Path, args: &[&str]) -> TokioComm
         .env("SLUICE_PIPE", pipe)
         .env("SLUICE_HOME", home)
         .env("SLUICE_NO_AUTOSTART", "1")
+        .env("SLUICE_LANG", "zh")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -312,6 +340,7 @@ pub fn sluice_host(pipe: &str, home: &std::path::Path, origin: &str) -> TokioCom
         .env("SLUICE_PIPE", pipe)
         .env("SLUICE_HOME", home)
         .env("SLUICE_NO_AUTOSTART", "1")
+        .env("SLUICE_LANG", "zh")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -813,9 +813,10 @@ impl ServiceHandler {
                 Reply::Ok
             }
             Command::Resolve { url } => {
+                let settings = self.settings().await?;
                 match self
                     .plugins
-                    .resolve(&self.page_client().await?, &url)
+                    .resolve(&settings.proxy, settings.proxy_fallback, &url)
                     .await?
                 {
                     Tried::Found(found) => Reply::Resolved { found },
@@ -832,10 +833,15 @@ impl ServiceHandler {
 
     /// Follows the proxy settings as they are now.
     async fn page_client(&self) -> Result<reqwest::Client> {
-        let Reply::Settings { settings } = self.manager.handle(Command::GetSettings).await else {
-            return Err(Error::new(ErrorKind::Internal, "无法读取设置"));
-        };
-        sluice_http::build_page_client(&settings.proxy, settings.proxy_fallback)
+        let settings = self.settings().await?;
+        sluice_http::build_page_client(&settings.proxy, settings.proxy_fallback, &[])
+    }
+
+    async fn settings(&self) -> Result<Settings> {
+        match self.manager.handle(Command::GetSettings).await {
+            Reply::Settings { settings } => Ok(settings),
+            _ => Err(Error::new(ErrorKind::Internal, "无法读取设置")),
+        }
     }
 }
 

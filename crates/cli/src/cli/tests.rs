@@ -114,6 +114,27 @@ fn parses_simple_commands() {
         Cli::Client(ClientCommand::Quit)
     );
     assert_eq!(parse(&["mcp"]).unwrap().cli, Cli::Mcp);
+    assert_eq!(
+        parse(&["pause", "all"]).unwrap().cli,
+        Cli::Client(ClientCommand::PauseAll)
+    );
+    assert_eq!(
+        parse(&["resume", "all"]).unwrap().cli,
+        Cli::Client(ClientCommand::ResumeAll)
+    );
+    assert_eq!(
+        parse(&["probe", "https://example.test/a"]).unwrap().cli,
+        Cli::Client(ClientCommand::Probe("https://example.test/a".into()))
+    );
+    assert_eq!(
+        parse(&["relink", "3", "https://example.test/a"])
+            .unwrap()
+            .cli,
+        Cli::Client(ClientCommand::Relink {
+            id: 3,
+            url: "https://example.test/a".into()
+        })
+    );
 }
 
 #[test]
@@ -171,6 +192,13 @@ fn rejects_bad_arguments() {
         &["limit", "fast"],
         &["limit", "1024x"],
         &["quit", "now"],
+        &["show", "all"],
+        &["pause", "all", "3"],
+        &["probe"],
+        &["probe", "file:///c:/a"],
+        &["relink", "3"],
+        &["relink", "https://example.test/a", "3"],
+        &["relink", "3", "file:///c:/a"],
     ];
     for case in cases {
         assert!(parse(case).is_err(), "should reject {case:?}");

@@ -5,6 +5,7 @@ use std::io::Write;
 use serde_json::Value;
 
 use crate::cli;
+use crate::lang::say;
 use crate::mcp::protocol::{PARSE_ERROR, rpc_error};
 use crate::mcp::server::Server;
 
@@ -15,7 +16,10 @@ pub async fn serve_stdio() -> i32 {
         .name("mcp-stdin".into())
         .spawn(move || read_messages(tx));
     if reader.is_err() {
-        eprintln!("无法启动 MCP 输入线程");
+        eprintln!(
+            "{}",
+            say!("无法启动 MCP 输入线程", "Cannot start reading MCP input")
+        );
         return cli::EXIT_FAILURE;
     }
     let mut server = Server::new();

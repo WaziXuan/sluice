@@ -4,7 +4,9 @@
 
 pub mod engine;
 pub mod error;
+pub mod headers;
 pub mod limiter;
+pub mod local;
 pub mod logo;
 pub mod protocol;
 pub mod regrow;

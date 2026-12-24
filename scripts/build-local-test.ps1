@@ -48,7 +48,7 @@ try {
             }
             Copy-Item -LiteralPath $binary -Destination $folder.FullName
         }
-        Copy-Item scripts/install.ps1, scripts/uninstall.ps1, README.md, README.zh-CN.md, LICENSE, THIRD_PARTY_NOTICES.md, crates/window/fonts/GoogleSans-OFL.txt $folder.FullName
+        Copy-Item scripts/Install.cmd, scripts/install.ps1, scripts/uninstall.ps1, README.md, README.zh-CN.md, LICENSE, THIRD_PARTY_NOTICES.md, crates/window/fonts/GoogleSans-OFL.txt $folder.FullName
         $extensionFiles = @(git ls-files -- extension | Where-Object { $_ -notlike 'extension/test/*' })
         if ($LASTEXITCODE -ne 0 -or 'extension/manifest.json' -notin $extensionFiles) {
             throw 'Could not enumerate the tracked extension package'

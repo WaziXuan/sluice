@@ -89,6 +89,19 @@ fn is_old_name(name: &str) -> bool {
     })
 }
 
+/// Makes sure the staged programs are on the disk itself. Windows can lose what it still
+/// holds in memory in a power cut and keep the renames of the swap, and then the new
+/// `sluice.exe` would be empty and could not take anything back.
+pub fn sync(stage: &Path) -> Result<()> {
+    for name in PROGRAMS {
+        std::fs::File::options()
+            .write(true)
+            .open(stage.join(name))?
+            .sync_all()?;
+    }
+    Ok(())
+}
+
 fn stamp() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -295,7 +308,9 @@ mod tests {
     #[test]
     fn a_missing_file_changes_nothing() {
         let (dir, stage) = installed();
+        sync(&stage).expect("all there");
         fs::remove_file(stage.join("sluice-host.exe")).expect("remove");
+        assert!(sync(&stage).is_err());
         assert!(swap(dir.path(), &stage, "1.0.0", "2.0.0", false).is_err());
         assert!(all_are(dir.path(), "old"));
         assert!(!dir.path().join(NOTE).exists());

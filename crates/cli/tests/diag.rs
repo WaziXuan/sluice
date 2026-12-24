@@ -223,15 +223,16 @@ async fn host_diag_reports_healthy_daemon_and_separates_ndm_bridge() {
     assert_eq!(find_check(&val, "daemon_answering")["status"], "ok");
     assert_eq!(find_check(&val, "protocol_compat")["status"], "ok");
     let ver_check = find_check(&val, "version_compare");
-    assert_eq!(ver_check["status"], "ok");
-    assert_eq!(ver_check["code"], "VERSION_DIFF_COMPAT");
+    assert_eq!(ver_check["status"], "fail");
+    assert_eq!(ver_check["code"], "EXT_OUTDATED");
+    assert!(val["ext_expected"].is_string());
     assert_eq!(find_check(&val, "ndm_bridge")["code"], "NDM_IDLE");
 
     // Busy NDM port is never reported as own bridge disconnected or failed.
     *daemon.bridge.lock().unwrap() = Some(Ok(BridgeStatus::Busy));
     write_frame_async(
         &mut stdin,
-        br#"{"seq":2,"cmd":"diag","version":1,"ext_version":"0.2.0"}"#,
+        br#"{"seq":2,"cmd":"diag","version":1,"ext_version":"99.0"}"#,
     )
     .await
     .unwrap();
@@ -241,7 +242,7 @@ async fn host_diag_reports_healthy_daemon_and_separates_ndm_bridge() {
     assert_eq!(val2["ndm_bridge"], "busy");
     assert_eq!(
         find_check(&val2, "version_compare")["code"],
-        "VERSION_MATCH"
+        "VERSION_DIFF_COMPAT"
     );
 
     // Off and connected NDM states stay distinct.
