@@ -244,6 +244,9 @@ pub struct Small {
     pub follow: bool,
     /// "Cancel download" was clicked once and asks again.
     pub cancelling: bool,
+    /// Since when the keyboard is the question's, and whether its keys count by now.
+    pub asked_since: Option<f64>,
+    pub keys_count: bool,
     /// The title last given to the window.
     pub title: String,
     /// Where the window was before it got another size: it keeps its lower right corner.
@@ -269,6 +272,8 @@ impl Small {
             closing: false,
             follow: false,
             cancelling: false,
+            asked_since: None,
+            keys_count: false,
             title: String::new(),
             resized: None,
             idle_since: None,

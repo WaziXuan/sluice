@@ -126,6 +126,9 @@ impl App {
         let busy = s.waiting > 0 || s.closing;
         let hit = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let (mut go, mut later, mut cancel) = (hit(Key::Enter), false, hit(Key::Escape));
+        if !keys_count(&mut s, &ctx) {
+            (go, cancel) = (false, false);
+        }
         self.small_frame(
             ui,
             |ui| {
@@ -463,6 +466,29 @@ impl App {
     }
 }
 
+/// The question comes up while the user may be typing elsewhere: a key meant for that
+/// must not answer it. So Enter and Esc count only after a moment, once both are up.
+fn keys_count(s: &mut crate::app::Small, ctx: &egui::Context) -> bool {
+    const MOMENT: f64 = 0.5;
+    if s.keys_count {
+        return true;
+    }
+    let (focused, now, held) = ctx.input(|i| {
+        let held = i.key_down(Key::Enter) || i.key_down(Key::Escape);
+        (i.focused, i.time, held)
+    });
+    if focused {
+        let left = MOMENT - (now - *s.asked_since.get_or_insert(now));
+        if left > 0.0 {
+            // So that this has been looked at before the first key that counts.
+            crate::app::wake(ctx, left);
+        } else {
+            s.keys_count = !held;
+        }
+    }
+    false
+}
+
 /// Seconds a finished progress window is shown once nobody is using it.
 const DONE_STAYS: f64 = 8.0;
 
@@ -494,6 +520,44 @@ mod tests {
         assert_eq!(host("https://me:x@a.test:81/b@c?d"), Some("a.test:81"));
         assert_eq!(host("nonsense"), None);
     }
+    #[test]
+    fn a_key_meant_for_another_window_does_not_answer_the_question() {
+        use crate::app::Options;
+        let up = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let down = crate::app::tests::press;
+        for key in [Key::Enter, Key::Escape] {
+            let ctx = egui::Context::default();
+            let options = Options {
+                mode: Mode::Confirm(sluice_core::TaskId(1)),
+                shot: Some(".".into()),
+                ..Default::default()
+            };
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = App::new(&cc, options);
+            let mut answered = |now: f64, events| {
+                let input = egui::RawInput {
+                    time: Some(now),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| app.confirm_ui(ui));
+                app.small.as_ref().unwrap().closing
+            };
+            assert!(!answered(10.0, vec![]));
+            assert!(!answered(10.2, vec![down(key), up(key)]), "too early");
+            assert!(!answered(10.4, vec![down(key)]));
+            assert!(!answered(10.9, vec![down(key)]), "still held");
+            assert!(!answered(11.0, vec![up(key)]));
+            assert!(answered(11.1, vec![down(key)]), "{key:?}");
+        }
+    }
+
     #[test]
     fn a_finished_progress_window_closes_once_it_is_left_alone() {
         use crate::app::{Options, Small};
