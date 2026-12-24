@@ -4,9 +4,9 @@ use sluice_core::{Error, ErrorKind, ProbeInfo, RequestSpec, Result, TaskKind};
 use url::Url;
 
 use crate::{
-    fetch::{self, build_headers, origin_of},
-    playlist::{self, MAX_PLAYLIST_BYTES, MediaPlaylist, Playlist},
-    tracks::{external_audio, master_version, select, variant_id},
+    fetch::{build_headers, fetch_playlist, origin_of},
+    playlist::{self, MediaPlaylist, Playlist},
+    tracks::{external_audio, hand_out, master_version, select, variant_id},
 };
 
 /// Fetches the playlist, validates it (including the best variant and its
@@ -14,15 +14,7 @@ use crate::{
 pub async fn probe(client: &reqwest::Client, request: &RequestSpec) -> Result<ProbeInfo> {
     let (initial, spec_headers) = origin_of(request)?;
     let headers = build_headers(&spec_headers, &initial, Some(&initial), None);
-    let fetched = fetch::fetch_bytes(
-        client,
-        &initial,
-        &headers,
-        MAX_PLAYLIST_BYTES,
-        "播放列表",
-        None,
-    )
-    .await?;
+    let fetched = fetch_playlist(client, &initial, &headers, None).await?;
     let final_url = fetched.final_url.clone();
     let playlist = playlist::parse(&fetched.body, &final_url)?;
 
@@ -43,11 +35,12 @@ pub async fn probe(client: &reqwest::Client, request: &RequestSpec) -> Result<Pr
         for (index, variant) in info.variants.iter_mut().enumerate() {
             variant.id = variant_id(index, &version);
         }
+        hand_out(&info.variants);
         // Validate that the best variant is a real media playlist, so DRM and
         // live streams are reported at probe time.
-        let automatic = select(master, None, None)?;
+        let automatic = select(master, None, None, None)?;
         let best = automatic.variant;
-        let audio_uri = external_audio(automatic.track, best)?;
+        let audio_uri = external_audio(automatic.track, best);
         // Re-filter headers for each child playlist URL against the original host.
         let video_headers = build_headers(&spec_headers, &best.uri, Some(&initial), None);
         fetch_media_playlist(client, &best.uri, &video_headers, None).await?;
@@ -68,8 +61,7 @@ pub async fn fetch_media_playlist(
     headers: &[(String, String)],
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<MediaPlaylist> {
-    let fetched =
-        fetch::fetch_bytes(client, url, headers, MAX_PLAYLIST_BYTES, "播放列表", cancel).await?;
+    let fetched = fetch_playlist(client, url, headers, cancel).await?;
     match playlist::parse(&fetched.body, &fetched.final_url)? {
         Playlist::Media(media) => Ok(media),
         Playlist::Master(_) => Err(Error::new(

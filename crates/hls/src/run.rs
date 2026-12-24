@@ -3,7 +3,7 @@
 //! move the result into place without overwriting anything.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -27,25 +27,42 @@ use crate::{
     crypto::decrypt_aes128_cbc,
     fetch::{
         self, MAX_ATTEMPTS, backoff_delay, build_headers, cancelled_error, fetch_bytes,
-        map_reqwest_error, origin_of, retry_after_from_headers, safe_url_of, sleep_or_cancel,
-        status_error,
+        fetch_playlist, io_error, map_reqwest_error, origin_of, retry_after_from_headers,
+        safe_url_of, sleep_or_cancel, status_error,
     },
+    inspect,
     join::{self, PieceFile, StreamFiles},
     playlist::{self, ByteRange, MediaPlaylist, Playlist, sequence_iv},
     probe::fetch_media_playlist,
+    tracks::Quality,
 };
 
-const CHECKPOINT_VERSION: u32 = 2;
+const CHECKPOINT_VERSION: u32 = 3;
+/// Its fingerprint is what `addresses` is now, followed by the chosen quality.
+const OLD_CHECKPOINT_VERSION: u32 = 2;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// With so many missing pieces and none that came in between, the link is dead.
+const MISSING_IN_A_ROW: usize = 40;
 const KEY_MAX_BYTES: usize = 4096;
 const PIECE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Checkpoint {
     v: u32,
+    /// What the stored pieces belong to.
     fingerprint: String,
+    /// Where they came from, without what a new link changes anyway.
+    #[serde(default)]
+    addresses: String,
+    /// The sizes of some stored pieces on the server, to recognise the video when it
+    /// comes from other addresses. Audio pieces are numbered after the video ones.
+    #[serde(default)]
+    sizes: Vec<(u32, u64)>,
+    /// The chosen quality, for when the playlist has new ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<Quality>,
     /// Finished video pieces (indices into the video playlist).
     done: Vec<u32>,
     /// Finished audio pieces, when there is a separate audio rendition.
@@ -53,6 +70,13 @@ struct Checkpoint {
     audio_done: Vec<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     relink_verified: bool,
+}
+
+/// What the pieces of a run belong to, for its checkpoints.
+struct Identity {
+    fingerprint: String,
+    addresses: String,
+    quality: Option<Quality>,
 }
 
 /// State shared by every worker of one run. Pieces are numbered 0..n for the
@@ -79,13 +103,47 @@ struct Shared {
     keys: Mutex<Vec<Option<[u8; 16]>>>,
     audio_keys: Mutex<Vec<Option<[u8; 16]>>>,
     done: Mutex<DoneState>,
-    /// Bytes stored for the progress bar, including pieces from before resume.
+    missing: Mutex<Missing>,
+    /// Bytes of pieces that are still on their way.
+    in_flight: AtomicU64,
+    /// Bytes for the progress bar, including pieces from before resume.
     shown_bytes: AtomicU64,
+}
+
+/// Bytes that have arrived for one piece; they no longer count when it is dropped.
+struct Arriving<'a> {
+    shared: &'a Shared,
+    bytes: u64,
+}
+
+impl Arriving<'_> {
+    fn add(&mut self, bytes: u64) {
+        self.bytes += bytes;
+        self.shared.in_flight.fetch_add(bytes, Ordering::Relaxed);
+    }
+    fn restart(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.shared.in_flight.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        self.restart();
+    }
+}
+
+/// Pieces that the server did not have.
+#[derive(Default)]
+struct Missing {
+    pieces: Vec<usize>,
+    in_a_row: usize,
 }
 
 #[derive(Default)]
 struct DoneState {
-    set: HashSet<u32>,
+    /// The stored pieces and their lengths.
+    pieces: HashMap<u32, u64>,
     bytes: u64,
 }
 
@@ -126,11 +184,11 @@ impl Shared {
         if self.is_audio(index) {
             self.audio_piece_path(index - self.video.pieces.len())
         } else {
-            self.part_dir.join(format!("piece_{index:06}.seg"))
+            self.part_dir.join(piece_name(index as u32))
         }
     }
     fn audio_piece_path(&self, index: usize) -> PathBuf {
-        self.part_dir.join(format!("aud_piece_{index:06}.seg"))
+        self.part_dir.join(audio_piece_name(index as u32))
     }
     fn map_path(&self, audio: bool, index: usize) -> PathBuf {
         if audio {
@@ -141,6 +199,23 @@ impl Shared {
     }
     fn keys_for(&self, audio: bool) -> &Mutex<Vec<Option<[u8; 16]>>> {
         if audio { &self.audio_keys } else { &self.keys }
+    }
+    fn arriving(&self) -> Arriving<'_> {
+        Arriving {
+            shared: self,
+            bytes: 0,
+        }
+    }
+    /// While running. A piece that starts again does not turn the bar back.
+    fn progress_now(&self, done: &DoneState) -> Progress {
+        let now = done.bytes + self.in_flight.load(Ordering::Relaxed);
+        self.shown_bytes.fetch_max(now, Ordering::Relaxed);
+        self.progress(done, false)
+    }
+    /// Only what is on the disk, for when nothing is on its way.
+    fn progress_stored(&self, done: &DoneState, merging: bool) -> Progress {
+        self.shown_bytes.store(done.bytes, Ordering::Relaxed);
+        self.progress(done, merging)
     }
     fn progress(&self, done: &DoneState, merging: bool) -> Progress {
         let total = self.count();
@@ -153,7 +228,7 @@ impl Shared {
             total: None,
             pieces: Vec::new(),
             pieces_done: Some((
-                done.set.len().min(u32::MAX as usize) as u32,
+                done.pieces.len().min(u32::MAX as usize) as u32,
                 total.min(u32::MAX as usize) as u32,
             )),
             merging,
@@ -169,7 +244,7 @@ pub(crate) async fn claim_part_dir(part_dir: &Path, id: TaskId) -> Result<()> {
     if let Some(parent) = part_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|e| Error::new(ErrorKind::Io, format!("无法创建下载目录：{e}")))?;
+            .map_err(|e| io_error("无法创建下载目录", e))?;
     }
     // Atomically claim a fresh `.part` directory, or reuse it only when our own
     // owner marker proves that an earlier run of this task created it.
@@ -177,10 +252,7 @@ pub(crate) async fn claim_part_dir(part_dir: &Path, id: TaskId) -> Result<()> {
         Ok(()) => {
             if let Err(e) = tokio::fs::write(&owner_file, expected_owner.as_bytes()).await {
                 let _ = tokio::fs::remove_dir_all(part_dir).await;
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    format!("无法写入临时目录归属标记：{e}"),
-                ));
+                return Err(io_error("无法写入临时目录归属标记", e));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -193,10 +265,7 @@ pub(crate) async fn claim_part_dir(part_dir: &Path, id: TaskId) -> Result<()> {
             }
         }
         Err(e) => {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("无法创建临时文件夹：{e}"),
-            ));
+            return Err(io_error("无法创建临时文件夹", e));
         }
     }
     Ok(())
@@ -213,23 +282,42 @@ pub async fn run(
         return Err(cancelled_error());
     }
 
-    let ResolvedPlaylist {
-        video,
-        audio,
-        scope,
-        audio_only,
-        initial,
-        spec_headers,
-    } = resolve_playlist(client, &job.request, job.variant.as_deref(), &cancel).await?;
+    let known = match (
+        known_quality(job.checkpoint.as_ref()),
+        job.variant.as_deref(),
+    ) {
+        (None, Some(id)) => Quality::known(id, &job.probe.variants),
+        (known, _) => known,
+    };
+    let selected = resolve_playlist(
+        client,
+        &job.request,
+        job.variant.as_deref(),
+        known.as_ref(),
+        &cancel,
+    )
+    .await?;
+    let audio_only = selected.audio_only;
+    let sound_missing = selected.sound_missing;
 
     // Taken out of the joined file at the end; better to say now that it cannot be.
     let extract = job.request.sound_only() && !audio_only;
-    if extract && ffmpeg.is_none() {
-        return Err(crate::sound::needs_ffmpeg());
+    let must_join = selected.audio.is_some()
+        || selected.video.needs_ffmpeg()
+        || (audio_only && selected.video.is_fmp4());
+    if (extract || must_join) && ffmpeg.is_none() {
+        return Err(Error::needs_ffmpeg());
     }
 
-    let fingerprint = playlist_fingerprint(&video, audio.as_ref(), scope.as_deref());
-    let checkpoint = load_checkpoint(job.checkpoint.as_ref(), &fingerprint);
+    let part_dir = part_path(&job.target);
+    let checkpoint = load_checkpoint(
+        client,
+        job.checkpoint.as_ref(),
+        &selected,
+        Some(&part_dir),
+        &cancel,
+    )
+    .await?;
     let strict_relink = job
         .checkpoint
         .as_ref()
@@ -238,9 +326,20 @@ pub async fn run(
     if strict_relink && checkpoint.is_none() {
         return Err(relink_identity_changed());
     }
-    let part_dir = part_path(&job.target);
     claim_part_dir(&part_dir, job.id).await?;
 
+    let identity = Identity {
+        fingerprint: selected.fingerprint(),
+        addresses: selected.addresses(),
+        quality: selected.quality.clone(),
+    };
+    let ResolvedPlaylist {
+        video,
+        audio,
+        initial,
+        spec_headers,
+        ..
+    } = selected;
     let connections = job.connections.clamp(1, 32) as usize;
     let total_keys = video.keys.len();
     let audio_keys = audio.as_ref().map_or(0, |a| a.keys.len());
@@ -261,6 +360,8 @@ pub async fn run(
         keys: Mutex::new(vec![None; total_keys]),
         audio_keys: Mutex::new(vec![None; audio_keys]),
         done: Mutex::new(DoneState::default()),
+        missing: Mutex::new(Missing::default()),
+        in_flight: AtomicU64::new(0),
         shown_bytes: AtomicU64::new(0),
     });
 
@@ -271,37 +372,40 @@ pub async fn run(
         let _ = ctx.progress.send(shared.progress(&done, false));
     }
 
-    let workers_result = run_workers(&shared, &ctx, job.id, &fingerprint).await;
+    let workers_result = run_workers(&shared, &ctx, job.id, &identity).await;
     // The checkpoint records exactly what is durably on disk, success or not.
-    save_checkpoint(&shared, &ctx, job.id, &fingerprint).await;
+    save_checkpoint(&shared, &ctx, job.id, &identity).await;
     if let Err(e) = workers_result {
         let done = shared.done.lock().await;
-        let _ = ctx.progress.send(shared.progress(&done, false));
+        let _ = ctx.progress.send(shared.progress_stored(&done, false));
         return Err(e);
     }
 
     // Joining.
     {
         let done = shared.done.lock().await;
-        let _ = ctx.progress.send(shared.progress(&done, true));
+        let _ = ctx.progress.send(shared.progress_stored(&done, true));
     }
     let video_files = stream_files(&shared, false)?;
+    if sound_missing && inspect::is_silent(&video_files).await? {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "无法合并：播放列表里缺少音轨，视频里也没有声音",
+        ));
+    }
     let audio_files = match shared.audio.as_ref() {
         Some(_) => Some(stream_files(&shared, true)?),
         None => None,
     };
+    // Bytes put together keep the times that start anew, and so would the sound from them.
+    let remux = match extract {
+        true => video_files.runs().len() > 1,
+        false => job.remux_mp4,
+    };
     let produced = if audio_only {
         join::join_audio_only(&part_dir, video_files, ffmpeg, &cancel).await?
     } else {
-        join::join(
-            &part_dir,
-            video_files,
-            audio_files,
-            ffmpeg,
-            job.remux_mp4 && !extract,
-            &cancel,
-        )
-        .await?
+        join::join(&part_dir, video_files, audio_files, ffmpeg, remux, &cancel).await?
     };
     let produced = match ffmpeg {
         Some(ffmpeg) if extract => {
@@ -338,31 +442,49 @@ struct ResolvedPlaylist {
     video: MediaPlaylist,
     audio: Option<MediaPlaylist>,
     scope: Option<String>,
+    quality: Option<Quality>,
     audio_only: bool,
+    /// The playlist names a sound that it does not have.
+    sound_missing: bool,
     initial: Url,
     spec_headers: Vec<(String, String)>,
+}
+
+impl ResolvedPlaylist {
+    fn fingerprint(&self) -> String {
+        playlist_fingerprint(&self.video, self.audio.as_ref(), self.scope.as_deref())
+    }
+
+    fn addresses(&self) -> String {
+        let mut addresses = self.video.addresses();
+        if let Some(audio) = &self.audio {
+            addresses.push(':');
+            addresses.push_str(&audio.addresses());
+        }
+        addresses
+    }
+
+    fn piece(&self, index: u32) -> Option<&playlist::Piece> {
+        let audio = self.audio.iter().flat_map(|audio| &audio.pieces);
+        self.video.pieces.iter().chain(audio).nth(index as usize)
+    }
 }
 
 async fn resolve_playlist(
     client: &reqwest::Client,
     request: &sluice_core::RequestSpec,
     variant: Option<&str>,
+    known: Option<&Quality>,
     cancel: &CancellationToken,
 ) -> Result<ResolvedPlaylist> {
     let (initial, spec_headers) = origin_of(request)?;
     let initial_headers = build_headers(&spec_headers, &initial, Some(&initial), None);
-    let fetched = fetch_bytes(
-        client,
-        &initial,
-        &initial_headers,
-        playlist::MAX_PLAYLIST_BYTES,
-        "播放列表",
-        Some(cancel),
-    )
-    .await?;
+    let fetched = fetch_playlist(client, &initial, &initial_headers, Some(cancel)).await?;
     let final_url = fetched.final_url.clone();
     let parsed = playlist::parse(&fetched.body, &final_url)?;
 
+    let mut quality = None;
+    let mut sound_missing = false;
     let (video, audio, scope, audio_only) = match parsed {
         Playlist::Media(media) if variant.is_none() => (media, None, None, false),
         Playlist::Media(_) => return Err(crate::tracks::stale_selection()),
@@ -370,7 +492,9 @@ async fn resolve_playlist(
             let version = variant
                 .filter(|id| id.starts_with("v1:"))
                 .map(|_| crate::tracks::master_version(&final_url, &fetched.body));
-            let selection = crate::tracks::select(&master, variant, version.as_deref())?;
+            let selection = crate::tracks::select(&master, variant, version.as_deref(), known)?;
+            quality = Some(Quality::of(&selection));
+            sound_missing = selection.variant.audio_group.is_some() && selection.track.is_none();
             let (video, audio, scope, audio_only) = resolve_master(
                 client,
                 selection,
@@ -389,7 +513,9 @@ async fn resolve_playlist(
         video,
         audio,
         scope,
+        quality,
         audio_only,
+        sound_missing,
         initial,
         spec_headers,
     })
@@ -402,14 +528,11 @@ pub(crate) async fn check_relink(
     checkpoint: &serde_json::Value,
     cancel: &CancellationToken,
 ) -> Result<serde_json::Value> {
-    let selected = resolve_playlist(client, request, variant, cancel).await?;
-    let expected = playlist_fingerprint(
-        &selected.video,
-        selected.audio.as_ref(),
-        selected.scope.as_deref(),
-    );
-    let mut verified =
-        load_checkpoint(Some(checkpoint), &expected).ok_or_else(relink_identity_changed)?;
+    let known = known_quality(Some(checkpoint)).or_else(|| Quality::known(variant?, &[]));
+    let selected = resolve_playlist(client, request, variant, known.as_ref(), cancel).await?;
+    let mut verified = load_checkpoint(client, Some(checkpoint), &selected, None, cancel)
+        .await?
+        .ok_or_else(relink_identity_changed)?;
     verified.relink_verified = true;
     serde_json::to_value(verified).map_err(|_| relink_identity_changed())
 }
@@ -443,10 +566,10 @@ async fn resolve_master(
     use crate::tracks::{checkpoint_scope, external_audio};
 
     let chosen = selection.variant;
-    let audio_url = external_audio(selection.track, chosen)?;
+    let audio_url = external_audio(selection.track, chosen);
     // Without a track of its own the sound is inside the video.
     let audio_only = selection.audio_only || (sound_only && audio_url.is_some());
-    let mut scope = checkpoint_scope(master_url, selection.index, chosen, selection.track);
+    let mut scope = checkpoint_scope(chosen, selection.track);
     if selection.explicit
         && (audio_url.is_some_and(|url| url.origin() != master_url.origin())
             || (!audio_only && chosen.uri.origin() != master_url.origin()))
@@ -478,11 +601,164 @@ async fn resolve_master(
 // ---------------------------------------------------------------------------
 // Resume and checkpoints
 
-fn load_checkpoint(value: Option<&serde_json::Value>, fingerprint: &str) -> Option<Checkpoint> {
-    let value = value?;
-    let checkpoint: Checkpoint = serde_json::from_value(value.clone()).ok()?;
-    (checkpoint.v == CHECKPOINT_VERSION && checkpoint.fingerprint == fingerprint)
-        .then_some(checkpoint)
+fn known_quality(checkpoint: Option<&serde_json::Value>) -> Option<Quality> {
+    serde_json::from_value(checkpoint?.get("quality")?.clone()).ok()
+}
+
+/// The checkpoint, when its pieces are pieces of this video. An error when they are of
+/// another one, so that nothing stored is lost without a word; `None` when there is
+/// nothing to lose. `part_dir` is where the pieces are, if they may be looked at.
+async fn load_checkpoint(
+    client: &reqwest::Client,
+    value: Option<&serde_json::Value>,
+    selected: &ResolvedPlaylist,
+    part_dir: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<Option<Checkpoint>> {
+    let Some(mut checkpoint) =
+        value.and_then(|value| serde_json::from_value::<Checkpoint>(value.clone()).ok())
+    else {
+        return Ok(None);
+    };
+    let (fingerprint, addresses) = (selected.fingerprint(), selected.addresses());
+    let (same_video, same_addresses) = match checkpoint.v {
+        CHECKPOINT_VERSION => (
+            Some(checkpoint.fingerprint == fingerprint),
+            checkpoint.addresses == addresses,
+        ),
+        OLD_CHECKPOINT_VERSION => {
+            let rest = checkpoint.fingerprint.strip_prefix(&addresses);
+            let same = rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+                && (checkpoint.audio_done.is_empty() || selected.audio.is_some());
+            // It does not tell another link from another video.
+            ((same || checkpoint.relink_verified).then_some(same), same)
+        }
+        _ => return Ok(None),
+    };
+    if same_video != Some(true) || !same_addresses {
+        if let Some(part_dir) = part_dir {
+            let stored = stored_pieces(&checkpoint, selected, part_dir).await;
+            if stored.is_empty() && !checkpoint.relink_verified {
+                return Ok(None);
+            }
+            if checkpoint.sizes.is_empty() {
+                let encrypted = |i| selected.piece(i).is_some_and(|p| p.key.is_some());
+                checkpoint.sizes = samples(&stored, encrypted, selected.video.pieces.len() as u32);
+            }
+        }
+        let nothing = checkpoint.done.is_empty() && checkpoint.audio_done.is_empty();
+        if same_video == Some(true) && nothing {
+            // No piece to compare, and none to lose.
+        } else if same_video == Some(false)
+            || !same_sizes(client, &checkpoint.sizes, selected, cancel).await?
+        {
+            return Err(relink_identity_changed());
+        }
+    }
+    checkpoint.v = CHECKPOINT_VERSION;
+    checkpoint.fingerprint = fingerprint;
+    checkpoint.addresses = addresses;
+    Ok(Some(checkpoint))
+}
+
+/// The pieces of the checkpoint that are in the folder, with their lengths.
+async fn stored_pieces(
+    checkpoint: &Checkpoint,
+    selected: &ResolvedPlaylist,
+    part_dir: &Path,
+) -> HashMap<u32, u64> {
+    let first_audio = selected.video.pieces.len() as u32;
+    let video = checkpoint
+        .done
+        .iter()
+        .map(|index| (*index, piece_name(*index)));
+    let audio = checkpoint.audio_done.iter().map(|index| {
+        let name = audio_piece_name(*index);
+        (index.saturating_add(first_audio), name)
+    });
+    let mut stored = HashMap::new();
+    for (index, name) in video.chain(audio) {
+        if let Ok(meta) = tokio::fs::metadata(part_dir.join(name)).await {
+            stored.insert(index, meta.len());
+        }
+    }
+    stored
+}
+
+/// Some of the stored pieces, with their sizes on the server. Different videos often
+/// begin and end with the same pictures, so they are taken from all over.
+fn samples(
+    stored: &HashMap<u32, u64>,
+    encrypted: impl Fn(u32) -> bool,
+    first_audio: u32,
+) -> Vec<(u32, u64)> {
+    let mut indices: Vec<u32> = stored.keys().copied().collect();
+    indices.sort_unstable();
+    let (video, audio) = indices.split_at(indices.partition_point(|index| *index < first_audio));
+    let mut chosen = Vec::new();
+    for part in [video, audio] {
+        for at in [0, part.len() / 2, part.len().saturating_sub(1)] {
+            if let Some(index) = part.get(at)
+                && !chosen.contains(index)
+            {
+                chosen.push(*index);
+            }
+        }
+    }
+    let size = |index: u32| {
+        let length = *stored.get(&index)?;
+        // Encryption always adds 1 to 16 bytes.
+        let whole = (length / 16 + 1) * 16;
+        Some((index, if encrypted(index) { whole } else { length }))
+    };
+    chosen.into_iter().filter_map(size).collect()
+}
+
+/// Whether the pieces are as long on the server as those that were stored.
+async fn same_sizes(
+    client: &reqwest::Client,
+    sizes: &[(u32, u64)],
+    selected: &ResolvedPlaylist,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    for (index, size) in sizes {
+        let Some(piece) = selected.piece(*index) else {
+            return Ok(false);
+        };
+        let now = match piece.byte_range {
+            Some(range) => Some(range.length),
+            None => {
+                let headers = build_headers(
+                    &selected.spec_headers,
+                    &piece.uri,
+                    Some(&selected.initial),
+                    None,
+                );
+                match fetch::remote_size(client, &piece.uri, &headers, cancel).await? {
+                    // The server does not say it before it has sent everything.
+                    None => {
+                        let limit = PIECE_MAX_BYTES;
+                        let got =
+                            fetch_bytes(client, &piece.uri, &headers, limit, "片段", Some(cancel));
+                        Some(got.await?.body.len() as u64)
+                    }
+                    size => size,
+                }
+            }
+        };
+        if now != Some(*size) {
+            return Ok(false);
+        }
+    }
+    Ok(!sizes.is_empty())
+}
+
+fn piece_name(index: u32) -> String {
+    format!("piece_{index:06}.seg")
+}
+
+fn audio_piece_name(index: u32) -> String {
+    format!("aud_piece_{index:06}.seg")
 }
 
 /// Verifies a relinked HLS playlist against an existing checkpoint before
@@ -518,14 +794,13 @@ fn relink_identity_changed() -> Error {
     )
 }
 
-/// Reconciles the part folder with the checkpoint. A missing, unreadable or
-/// mismatched checkpoint starts from zero and empties the folder so stale
-/// pieces can never be joined. Temp files and pieces outside the plan are
+/// Reconciles the part folder with the checkpoint. Without one it starts from
+/// zero and empties the folder so stale pieces can never be joined. Temp files and pieces outside the plan are
 /// always removed.
 async fn resume(shared: &Arc<Shared>, checkpoint: Option<Checkpoint>) -> Result<()> {
     let total = shared.count();
     let resumed = checkpoint.is_some();
-    let mut keep = HashSet::new();
+    let mut keep = HashMap::new();
     let mut shown = 0u64;
     if let Some(checkpoint) = checkpoint {
         // Audio pieces were numbered after the video ones when saved.
@@ -541,7 +816,7 @@ async fn resume(shared: &Arc<Shared>, checkpoint: Option<Checkpoint>) -> Result<
             if (index as usize) < total {
                 let path = shared.piece_path(index as usize);
                 if let Ok(meta) = tokio::fs::metadata(&path).await {
-                    keep.insert(index);
+                    keep.insert(index, meta.len());
                     shown += meta.len();
                 }
             }
@@ -553,11 +828,11 @@ async fn resume(shared: &Arc<Shared>, checkpoint: Option<Checkpoint>) -> Result<
     let mut remove = Vec::new();
     let mut entries = tokio::fs::read_dir(&shared.part_dir)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法读取临时文件夹：{e}")))?;
+        .map_err(|e| io_error("无法读取临时文件夹", e))?;
     while let Some(entry) = entries
         .next_entry()
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法读取临时文件夹：{e}")))?
+        .map_err(|e| io_error("无法读取临时文件夹", e))?
     {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
@@ -565,12 +840,12 @@ async fn resume(shared: &Arc<Shared>, checkpoint: Option<Checkpoint>) -> Result<
         let kept = if let Some(rest) = name.strip_prefix("piece_") {
             rest.strip_suffix(".seg")
                 .and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|i| keep.contains(&i))
+                .is_some_and(|i| keep.contains_key(&i))
         } else if let Some(rest) = name.strip_prefix("aud_piece_") {
             rest.strip_suffix(".seg")
                 .and_then(|n| n.parse::<u32>().ok())
                 .is_some_and(|i| {
-                    keep.contains(&(i.saturating_add(shared.video.pieces.len() as u32)))
+                    keep.contains_key(&(i.saturating_add(shared.video.pieces.len() as u32)))
                 })
         } else if name == ".sluice-owner" {
             true
@@ -588,15 +863,12 @@ async fn resume(shared: &Arc<Shared>, checkpoint: Option<Checkpoint>) -> Result<
         if let Err(e) = tokio::fs::remove_file(&path).await
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("无法清理旧的临时文件：{e}"),
-            ));
+            return Err(io_error("无法清理旧的临时文件", e));
         }
     }
 
     let mut done = shared.done.lock().await;
-    done.set = keep;
+    done.pieces = keep;
     done.bytes = shown;
     shared.shown_bytes.store(shown, Ordering::Relaxed);
     Ok(())
@@ -606,31 +878,34 @@ async fn save_checkpoint(
     shared: &Arc<Shared>,
     ctx: &JobContext,
     task_id: TaskId,
-    fingerprint: &str,
+    identity: &Identity,
 ) {
     let video_count = shared.video.pieces.len() as u32;
-    let (done_video, done_audio) = {
+    let (mut done_video, mut done_audio, sizes) = {
         let done = shared.done.lock().await;
-        let mut video: Vec<u32> = done
-            .set
-            .iter()
-            .copied()
-            .filter(|index| *index < video_count)
-            .collect();
-        let mut audio: Vec<u32> = done
-            .set
-            .iter()
-            .copied()
-            .filter(|index| *index >= video_count)
-            .map(|index| index - video_count)
-            .collect();
-        video.sort_unstable();
-        audio.sort_unstable();
-        (video, audio)
+        let (video, audio): (Vec<u32>, Vec<u32>) =
+            done.pieces.keys().partition(|index| **index < video_count);
+        (
+            video,
+            audio,
+            samples(
+                &done.pieces,
+                |i| shared.piece(i as usize).is_ok_and(|p| p.key.is_some()),
+                video_count,
+            ),
+        )
     };
+    done_video.sort_unstable();
+    done_audio.sort_unstable();
+    for index in &mut done_audio {
+        *index -= video_count;
+    }
     let checkpoint = Checkpoint {
         v: CHECKPOINT_VERSION,
-        fingerprint: fingerprint.to_string(),
+        fingerprint: identity.fingerprint.clone(),
+        addresses: identity.addresses.clone(),
+        sizes,
+        quality: identity.quality.clone(),
         done: done_video,
         audio_done: done_audio,
         relink_verified: shared.strict_relink,
@@ -644,24 +919,55 @@ async fn save_checkpoint(
 // ---------------------------------------------------------------------------
 // Workers
 
+/// Downloads everything that is not there yet. Pieces the server does not have are left
+/// out at first, so that the others are kept, and asked for once more at the end.
 async fn run_workers(
     shared: &Arc<Shared>,
     ctx: &JobContext,
     task_id: TaskId,
-    fingerprint: &str,
+    identity: &Identity,
 ) -> Result<()> {
     let queue: Vec<usize> = {
         let done = shared.done.lock().await;
-        (0..shared.count())
-            .filter(|index| !done.set.contains(&(*index as u32)))
-            .collect()
+        let wanted = |index: &usize| {
+            !done.pieces.contains_key(&(*index as u32))
+                && shared.piece(*index).is_ok_and(|piece| !piece.gap)
+        };
+        (0..shared.count()).filter(wanted).collect()
     };
+    run_queue(shared, ctx, task_id, identity, queue).await?;
+    let missing = std::mem::take(&mut *shared.missing.lock().await).pieces;
+    if !missing.is_empty() {
+        sleep_or_cancel(&shared.cancel, Duration::from_secs(1)).await?;
+        run_queue(shared, ctx, task_id, identity, missing).await?;
+    }
+    let total = shared.count();
+    let missing = total - shared.done.lock().await.pieces.len();
+    if missing > 0 {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            format!(
+                "{}{missing} 个片段（共 {total} 个），其余的已经下载好",
+                sluice_core::error::PIECES_MISSING
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn run_queue(
+    shared: &Arc<Shared>,
+    ctx: &JobContext,
+    task_id: TaskId,
+    identity: &Identity,
+    queue: Vec<usize>,
+) -> Result<()> {
     if queue.is_empty() {
         return Ok(());
     }
-    let queue = Arc::new(Mutex::new(queue.into_iter()));
     // As many workers as the user could ever ask for; `permits` decides how many work.
-    let workers = shared.count().min(MAX_CONNECTIONS);
+    let workers = queue.len().min(MAX_CONNECTIONS);
+    let queue = Arc::new(Mutex::new(queue.into_iter()));
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..workers {
         let shared = Arc::clone(shared);
@@ -689,10 +995,9 @@ async fn run_workers(
                     drop(permit);
                 }
                 result?;
-                // One update per finished piece; the manager samples and rate
-                // limits what reaches clients.
+                // The manager samples and rate limits what reaches clients.
                 let done = shared.done.lock().await;
-                let _ = ctx.progress.send(shared.progress(&done, false));
+                let _ = ctx.progress.send(shared.progress_now(&done));
             }
         });
     }
@@ -711,10 +1016,14 @@ async fn run_workers(
                 set_parallelism(shared, usize::from(*wanted.borrow_and_update()));
             }
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                {
+                    let done = shared.done.lock().await;
+                    let _ = ctx.progress.send(shared.progress_now(&done));
+                }
                 if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                     last_checkpoint = Instant::now();
                     recover_parallelism(shared);
-                    save_checkpoint(shared, ctx, task_id, fingerprint).await;
+                    save_checkpoint(shared, ctx, task_id, identity).await;
                 }
             }
             joined = tasks.join_next() => {
@@ -752,7 +1061,14 @@ async fn download_maps(shared: &Arc<Shared>) -> Result<()> {
             if tokio::fs::metadata(&path).await.is_ok() {
                 continue;
             }
-            let mut bytes = fetch_piece(shared, &map.uri, map.byte_range, "初始化段").await?;
+            let mut bytes = fetch_piece(
+                shared,
+                &map.uri,
+                map.byte_range,
+                "初始化段",
+                &mut shared.arriving(),
+            )
+            .await?;
             if let Some(key_index) = map.key {
                 let key = ensure_key(shared, playlist, audio, key_index).await?;
                 let iv = playlist.keys[key_index].iv.ok_or_else(|| {
@@ -773,7 +1089,12 @@ async fn download_piece(shared: &Arc<Shared>, index: usize) -> Result<()> {
     let audio = shared.is_audio(index);
     let piece = shared.piece(index)?.clone();
     let playlist = shared.playlist_for(index)?;
-    let mut raw = fetch_piece(shared, &piece.uri, piece.byte_range, "片段").await?;
+    let mut arriving = shared.arriving();
+    let fetched = fetch_piece(shared, &piece.uri, piece.byte_range, "片段", &mut arriving);
+    let mut raw = match fetched.await {
+        Err(e) if matches!(e.status, Some(404 | 410)) => return miss(shared, index, e).await,
+        fetched => fetched?,
+    };
     if let Some(key_index) = piece.key {
         let key = ensure_key(shared, playlist, audio, key_index).await?;
         let iv = playlist.keys[key_index]
@@ -783,9 +1104,25 @@ async fn download_piece(shared: &Arc<Shared>, index: usize) -> Result<()> {
     }
     write_atomic(&shared.piece_path(index), &raw).await?;
     let mut done = shared.done.lock().await;
-    if done.set.insert(index as u32) {
-        done.bytes += raw.len() as u64;
-        shared.shown_bytes.store(done.bytes, Ordering::Relaxed);
+    let length = raw.len() as u64;
+    if done.pieces.insert(index as u32, length).is_none() {
+        done.bytes += length;
+    }
+    drop(arriving);
+    drop(done);
+    shared.missing.lock().await.in_a_row = 0;
+    Ok(())
+}
+
+/// Notes a missing piece. An error when there is no use in going on.
+async fn miss(shared: &Arc<Shared>, index: usize, error: Error) -> Result<()> {
+    let nothing_yet = shared.done.lock().await.pieces.is_empty();
+    let mut missing = shared.missing.lock().await;
+    missing.pieces.push(index);
+    missing.in_a_row += 1;
+    let all = nothing_yet && missing.pieces.len() == shared.count();
+    if all || missing.in_a_row >= MISSING_IN_A_ROW {
+        return Err(error);
     }
     Ok(())
 }
@@ -846,6 +1183,7 @@ async fn fetch_piece(
     url: &Url,
     byte_range: Option<ByteRange>,
     what: &str,
+    arriving: &mut Arriving<'_>,
 ) -> Result<Vec<u8>> {
     let safe = safe_url_of(url);
     let mut failures: u32 = 0;
@@ -853,8 +1191,8 @@ async fn fetch_piece(
         if shared.cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        let mut received: u64 = 0;
-        match fetch_piece_once(shared, url, byte_range, &safe, what, &mut received).await {
+        arriving.restart();
+        match fetch_piece_once(shared, url, byte_range, &safe, what, arriving).await {
             Ok(bytes) => return Ok(bytes),
             Err(fail) if fail.retryable => {
                 failures += 1;
@@ -889,7 +1227,7 @@ async fn fetch_piece_once(
     byte_range: Option<ByteRange>,
     safe: &str,
     what: &str,
-    received: &mut u64,
+    arriving: &mut Arriving<'_>,
 ) -> std::result::Result<Vec<u8>, PieceFail> {
     let headers = build_headers(&shared.spec_headers, url, Some(&shared.origin), None);
     let mut map = fetch::header_map(&headers);
@@ -913,12 +1251,11 @@ async fn fetch_piece_once(
     }
     let response = tokio::select! {
         _ = shared.cancel.cancelled() => return Err(fail(cancelled_error(), false)),
-        result = shared.client.get(url.clone()).headers(map).send() => result,
+        result = fetch::open(&shared.client, url, &map) => result,
     };
     let response = match response {
         Ok(response) => response,
-        Err(e) => {
-            let error = map_reqwest_error(e, safe);
+        Err(error) => {
             let retryable = error.retryable();
             return Err(fail(error, retryable));
         }
@@ -997,14 +1334,11 @@ async fn fetch_piece_once(
                         false,
                     ));
                 }
-                let len = body.len() as u64;
-                if len > *received {
-                    let delta = len - *received;
-                    *received = len;
-                    tokio::select! {
-                        _ = shared.cancel.cancelled() => return Err(fail(cancelled_error(), false)),
-                        _ = shared.limiter.acquire(delta) => {}
-                    }
+                let length = chunk.len() as u64;
+                arriving.add(length);
+                tokio::select! {
+                    _ = shared.cancel.cancelled() => return Err(fail(cancelled_error(), false)),
+                    _ = shared.limiter.acquire(length) => {}
                 }
                 stall
                     .as_mut()
@@ -1121,20 +1455,20 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut file = tokio::fs::File::create(&tmp)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入片段：{e}")))?;
+        .map_err(|e| io_error("无法写入片段", e))?;
     file.write_all(bytes)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入片段：{e}")))?;
+        .map_err(|e| io_error("无法写入片段", e))?;
     file.flush()
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入片段：{e}")))?;
+        .map_err(|e| io_error("无法写入片段", e))?;
     file.sync_all()
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入片段：{e}")))?;
+        .map_err(|e| io_error("无法写入片段", e))?;
     drop(file);
     tokio::fs::rename(&tmp, path)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法保存片段：{e}")))?;
+        .map_err(|e| io_error("无法保存片段", e))?;
     Ok(())
 }
 
@@ -1250,7 +1584,7 @@ pub(crate) async fn publish_unique(src: &Path, target: &Path, ext: &str) -> Resu
                 .await
                 .map_err(|_| Error::new(ErrorKind::Internal, "无法保存文件"))?;
                 if let Err(e) = copy_res {
-                    return Err(Error::new(ErrorKind::Io, format!("无法保存文件：{e}")));
+                    return Err(io_error("无法保存文件", e));
                 }
                 #[cfg(windows)]
                 let move_res = move_no_replace(&staging, &candidate);
@@ -1271,7 +1605,7 @@ pub(crate) async fn publish_unique(src: &Path, target: &Path, ext: &str) -> Resu
                     }
                     Err(e) => {
                         let _ = tokio::fs::remove_file(&staging).await;
-                        return Err(Error::new(ErrorKind::Io, format!("无法保存文件：{e}")));
+                        return Err(io_error("无法保存文件", e));
                     }
                 }
             }
@@ -1337,26 +1671,62 @@ mod tests {
         assert_eq!(std::fs::read(&target).expect("still there"), b"existing");
     }
 
-    #[test]
-    fn checkpoint_round_trip_and_fingerprint_check() {
+    #[tokio::test]
+    async fn checkpoint_round_trip_and_fingerprint_check() {
+        let list = "#EXTM3U\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n";
+        let url = Url::parse("http://127.0.0.1:1/x.m3u8").unwrap();
+        let Playlist::Media(video) = playlist::parse(list.as_bytes(), &url).unwrap() else {
+            panic!("expected media");
+        };
+        let selected = ResolvedPlaylist {
+            video,
+            audio: None,
+            scope: None,
+            quality: None,
+            audio_only: false,
+            sound_missing: false,
+            initial: url,
+            spec_headers: Vec::new(),
+        };
         let checkpoint = Checkpoint {
             v: CHECKPOINT_VERSION,
-            fingerprint: "abc".into(),
-            done: vec![0, 2],
-            audio_done: vec![1],
+            fingerprint: selected.fingerprint(),
+            addresses: selected.addresses(),
+            sizes: vec![(0, 5)],
+            quality: None,
+            done: vec![0, 1],
+            audio_done: vec![],
             relink_verified: false,
+        };
+        let client = reqwest::Client::new();
+        let cancel = CancellationToken::new();
+        let load = |value: Option<serde_json::Value>| {
+            let (client, selected, cancel) = (&client, &selected, &cancel);
+            async move { load_checkpoint(client, value.as_ref(), selected, None, cancel).await }
         };
         let value = serde_json::to_value(&checkpoint).expect("json");
         assert_eq!(
-            load_checkpoint(Some(&value), "abc"),
-            Some(checkpoint.clone())
+            load(Some(value.clone())).await,
+            Ok(Some(checkpoint.clone()))
         );
-        assert_eq!(load_checkpoint(Some(&value), "other"), None);
-        assert_eq!(load_checkpoint(None, "abc"), None);
+        // The version before had one digest of everything.
+        for fingerprint in [
+            selected.addresses(),
+            format!("{}:scope", selected.addresses()),
+        ] {
+            let old = serde_json::json!({"v": 2, "fingerprint": fingerprint, "done": [0, 1]});
+            let loaded = load(Some(old)).await.unwrap().unwrap();
+            assert_eq!(loaded.done, checkpoint.done);
+            assert_eq!(loaded.fingerprint, checkpoint.fingerprint);
+        }
+        let mut other = value;
+        other["fingerprint"] = "other".into();
+        assert_eq!(load(Some(other)).await, Err(relink_identity_changed()));
+        assert_eq!(load(None).await, Ok(None));
         let garbage = serde_json::json!({"v": "x"});
-        assert_eq!(load_checkpoint(Some(&garbage), "abc"), None);
+        assert_eq!(load(Some(garbage)).await, Ok(None));
         let older = serde_json::json!({"v": 0, "fingerprint": "abc", "done": []});
-        assert_eq!(load_checkpoint(Some(&older), "abc"), None);
+        assert_eq!(load(Some(older)).await, Ok(None));
     }
 
     #[test]
@@ -1421,13 +1791,8 @@ mod tests {
         else {
             panic!("expected master");
         };
-        let selected = crate::tracks::select(&parsed, None, None).unwrap();
-        let scope = crate::tracks::checkpoint_scope(
-            &master_url,
-            selected.index,
-            selected.variant,
-            selected.track,
-        );
+        let selected = crate::tracks::select(&parsed, None, None, None).unwrap();
+        let scope = crate::tracks::checkpoint_scope(selected.variant, selected.track);
         let playlist::Playlist::Media(parsed) = playlist::parse(
             media.as_bytes(),
             &Url::parse(&server.url("/high.m3u8")).unwrap(),
@@ -1438,6 +1803,7 @@ mod tests {
         let checkpoint = serde_json::json!({
             "v": CHECKPOINT_VERSION,
             "fingerprint": format!("{}:{scope}", parsed.fingerprint()),
+            "addresses": parsed.addresses(),
             "done": [0],
             "audio_done": [],
         });

@@ -2,7 +2,7 @@
 //! Untrusted input: unknown tags are ignored, malformed attributes tolerated,
 //! never panics.
 
-use crate::fetch::safe_url_of;
+use crate::{fetch::safe_url_of, local};
 use std::collections::HashMap;
 
 use sluice_core::{Error, ErrorKind, Result, Variant};
@@ -66,7 +66,7 @@ impl MasterPlaylist {
     #[cfg(test)]
     pub fn audio_playlist_uri(&self, variant: &MasterVariant) -> Option<Url> {
         let track = crate::tracks::automatic_audio(self, variant).ok()?;
-        crate::tracks::external_audio(track, variant).ok()?.cloned()
+        crate::tracks::external_audio(track, variant).cloned()
     }
 }
 
@@ -90,6 +90,8 @@ pub struct Piece {
     /// Index into `MediaPlaylist::keys`; None when not encrypted.
     pub key: Option<usize>,
     pub discontinuity: bool,
+    /// `EXT-X-GAP`: the server says that it does not have this piece.
+    pub gap: bool,
     /// Media sequence number of this piece.
     pub sequence: u64,
 }
@@ -140,26 +142,44 @@ impl MediaPlaylist {
         self.pieces.iter().any(|piece| piece.map.is_some())
     }
 
-    /// Digest of the piece addresses without their query strings (plus maps and
-    /// keys, so a change in encryption restarts too). A changed fingerprint means
-    /// the old pieces cannot be reused.
+    /// Only ffmpeg can join pieces of different formats, or of fMP4 with a new time.
+    pub fn needs_ffmpeg(&self) -> bool {
+        let differ = |two: &[Piece]| {
+            two[0].map != two[1].map || two[1].map.is_some() && two[1].discontinuity
+        };
+        self.pieces.windows(2).any(differ)
+    }
+
+    /// Digest of what the playlist is made of: names, lengths, order and encryption of
+    /// the pieces. Hosts, folders and queries change with every signed link, so they are
+    /// left out. Another fingerprint means that stored pieces cannot be used.
     pub fn fingerprint(&self) -> String {
+        self.digest(|url| file_name(url).to_owned())
+    }
+
+    /// Digest that covers the whole addresses too, but for their queries. With the same
+    /// one, stored pieces need no other proof.
+    pub fn addresses(&self) -> String {
+        self.digest(safe_url_of)
+    }
+
+    fn digest(&self, address: impl Fn(&Url) -> String) -> String {
         let mut hasher = Fnv128::new();
         hasher.write_u64(self.media_sequence);
         for map in &self.maps {
             hasher.write_str("map");
-            hasher.write_str(&safe_url_of(&map.uri));
+            hasher.write_str(&address(&map.uri));
             hasher.write_range(map.byte_range);
             hasher.write_u64(map.key.map_or(u64::MAX, |k| k as u64));
         }
         for key in &self.keys {
             hasher.write_str("key");
-            hasher.write_str(&safe_url_of(&key.uri));
+            hasher.write_str(&address(&key.uri));
             hasher.write_opt_iv(key.iv);
         }
         for piece in &self.pieces {
             hasher.write_str("p");
-            hasher.write_str(&safe_url_of(&piece.uri));
+            hasher.write_str(&address(&piece.uri));
             hasher.write_u64(piece.duration.to_bits());
             hasher.write_range(piece.byte_range);
             hasher.write_u64(piece.map.map_or(u64::MAX, |m| m as u64));
@@ -168,6 +188,10 @@ impl MediaPlaylist {
         }
         hasher.finish()
     }
+}
+
+fn file_name(url: &Url) -> &str {
+    url.path().rsplit('/').next().unwrap_or_default()
 }
 
 pub(crate) struct Fnv128(u128);
@@ -197,7 +221,8 @@ fn track_master_rejects_malformed_bindings_and_resolves_quoted_values() {
     };
     let normal = "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio, commentary = main\",URI=\"../a.m3u8\",DEFAULT=YES";
     for tag in [
-        normal.replace("NAME=\"Audio, commentary = main\"", "NAME=Audio"),
+        normal.replace("GROUP-ID=\"a\"", "GROUP-ID=a"),
+        normal.replace("../a.m3u8", ""),
         normal.replace("DEFAULT=YES", "DEFAULT=YES,DEFAULT=NO"),
         normal.replace("../a.m3u8", "http://user@127.0.0.1/a.m3u8"),
         normal.replace("../a.m3u8", "file:///a"),
@@ -205,12 +230,17 @@ fn track_master_rejects_malformed_bindings_and_resolves_quoted_values() {
         assert!(parse(source(&tag, "\"a\"").as_bytes(), &base).is_err());
     }
     assert!(parse(source(normal, "a").as_bytes(), &base).is_err());
-    for group in ["\"A\"", "\"\""] {
-        let input = source(normal, group);
-        if let Ok(Playlist::Master(master)) = parse(input.as_bytes(), &base) {
-            assert!(crate::tracks::automatic_audio(&master, &master.variants[0]).is_err());
-        }
-    }
+    assert!(parse(source(normal, "\"\"").as_bytes(), &base).is_err());
+    // A group that is not there: no track of another group is taken instead.
+    let Playlist::Master(master) =
+        parse(source(normal, "\"A\"").as_bytes(), &base).expect("master")
+    else {
+        panic!("expected master");
+    };
+    assert_eq!(
+        crate::tracks::automatic_audio(&master, &master.variants[0]),
+        Ok(None)
+    );
     let ambiguous = format!(
         "{normal}\n{}",
         normal.replace("Audio, commentary = main", "Other")
@@ -314,9 +344,18 @@ pub fn parse(body: &[u8], base: &Url) -> Result<Playlist> {
         .iter()
         .any(|line| line.starts_with("#EXT-X-STREAM-INF"))
     {
-        parse_master(&rest, base).map(Playlist::Master)
+        let master = parse_master(&rest, base)?;
+        let sounds = master.media.iter().filter_map(|entry| entry.uri.as_ref());
+        let mut named = master.variants.iter().map(|v| &v.uri).chain(sounds);
+        named.try_for_each(|uri| local::check(base, uri))?;
+        Ok(Playlist::Master(master))
     } else {
-        parse_media(&rest, base).map(Playlist::Media)
+        let media = parse_media(&rest, base)?;
+        let others = media.maps.iter().map(|map| &map.uri);
+        let others = others.chain(media.keys.iter().map(|key| &key.uri));
+        let mut named = media.pieces.iter().map(|piece| &piece.uri).chain(others);
+        named.try_for_each(|uri| local::check(base, uri))?;
+        Ok(Playlist::Media(media))
     }
 }
 
@@ -335,6 +374,7 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist> {
     let mut current_key: Option<usize> = None;
     let mut pending_range: Option<(u64, Option<u64>)> = None;
     let mut pending_discontinuity = false;
+    let mut pending_gap = false;
     let mut endlist = false;
     let mut duration = 0.0f64;
     let mut last_range_end: HashMap<String, u64> = HashMap::new();
@@ -402,6 +442,7 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist> {
                 }
                 "EXT-X-ENDLIST" => endlist = true,
                 "EXT-X-DISCONTINUITY" => pending_discontinuity = true,
+                "EXT-X-GAP" => pending_gap = true,
                 _ => {}
             }
             continue;
@@ -447,6 +488,7 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist> {
             map: current_map,
             key: current_key,
             discontinuity: std::mem::take(&mut pending_discontinuity),
+            gap: std::mem::take(&mut pending_gap),
             sequence,
         });
         duration = 0.0;
@@ -555,7 +597,7 @@ fn parse_master(lines: &[&str], base: &Url) -> Result<MasterPlaylist> {
             };
             match name {
                 "EXT-X-STREAM-INF" => {
-                    pending = Some(track_attrs(value, &["AUDIO", "SUBTITLES"])?);
+                    pending = Some(track_attrs(value, &["AUDIO"])?);
                 }
                 "EXT-X-MEDIA" => {
                     if let Some(entry) = parse_media_entry(value, base)? {
@@ -615,7 +657,7 @@ fn parse_master(lines: &[&str], base: &Url) -> Result<MasterPlaylist> {
 }
 
 fn parse_media_entry(value: &str, base: &Url) -> Result<Option<MediaEntry>> {
-    let attrs = track_attrs(value, &["GROUP-ID", "NAME", "LANGUAGE", "URI"])?;
+    let attrs = track_attrs(value, &["GROUP-ID", "URI"])?;
     let Some(media_type) = attr(&attrs, "TYPE") else {
         return Ok(None);
     };
@@ -704,54 +746,66 @@ fn resolve(base: &Url, reference: &str) -> Result<Url> {
     Ok(joined)
 }
 
-fn track_attrs(mut input: &str, quoted: &[&str]) -> Result<Vec<(String, String)>> {
+/// The attributes of a rendition or variant. Those in `strict` decide what is downloaded
+/// and have to be right; of the others, what cannot be read is left out.
+fn track_attrs(mut input: &str, strict: &[&str]) -> Result<Vec<(String, String)>> {
     let invalid = || {
         Error::new(
             ErrorKind::InvalidInput,
             "无法解析播放列表：音轨或变体属性格式无效",
         )
     };
-    let mut attrs = Vec::new();
+    let mut attrs: Vec<(String, String)> = Vec::new();
     let mut keys = std::collections::HashSet::new();
-    input = input.trim();
-    while !input.is_empty() {
-        let (key, rest) = input.split_once('=').ok_or_else(invalid)?;
-        let key = key.trim();
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    // The last value had no quotes, so that a comma may belong to it.
+    let mut open = false;
+    loop {
+        input = input.trim_start_matches([',', ' ', '\t']);
+        if input.is_empty() {
+            return Ok(attrs);
+        }
+        let next = input.find(',').unwrap_or(input.len());
+        let Some(equals) = input[..next].find('=') else {
+            // The rest of `CODECS=avc1.42c01e,mp4a.40.2`.
+            if let Some((_, value)) = attrs.last_mut().filter(|_| open) {
+                value.push(',');
+                value.push_str(input[..next].trim_end());
+            }
+            input = &input[next..];
+            continue;
+        };
+        let key = input[..equals].trim().to_ascii_uppercase();
+        let must = strict.contains(&key.as_str());
+        let rest = input[equals + 1..].trim_start();
+        let (value, tail, quoted) = match rest.strip_prefix('"') {
+            Some(value) => {
+                let (value, tail) = value.split_once('"').ok_or_else(invalid)?;
+                (value, tail, true)
+            }
+            None => {
+                let end = rest.find(',').unwrap_or(rest.len());
+                (rest[..end].trim_end(), &rest[end..], false)
+            }
+        };
+        let end = tail.find(',').unwrap_or(tail.len());
+        let clean = tail[..end].trim().is_empty()
+            && !key.is_empty()
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && (quoted || !value.contains(['=', '"']));
+        if must && !(clean && quoted && !value.is_empty()) {
             return Err(invalid());
         }
-        let key = key.to_ascii_uppercase();
+        input = &tail[end..];
+        open = false;
+        if !clean || value.is_empty() {
+            continue;
+        }
         if !keys.insert(key.clone()) {
             return Err(invalid());
         }
-        let rest = rest.trim_start();
-        let (value, tail) = if let Some(value) = rest.strip_prefix('"') {
-            value.split_once('"').ok_or_else(invalid)?
-        } else {
-            if quoted.contains(&key.as_str()) {
-                return Err(invalid());
-            }
-            let end = rest.find(',').unwrap_or(rest.len());
-            let value = rest[..end].trim_end();
-            if value.contains(['=', '"']) {
-                return Err(invalid());
-            }
-            (value, &rest[end..])
-        };
-        if value.is_empty() {
-            return Err(invalid());
-        }
+        open = !quoted;
         attrs.push((key, value.to_string()));
-        let tail = tail.trim_start();
-        if tail.is_empty() {
-            break;
-        }
-        input = tail.strip_prefix(',').ok_or_else(invalid)?.trim_start();
-        if input.is_empty() {
-            return Err(invalid());
-        }
     }
-    Ok(attrs)
 }
 
 fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -865,6 +919,15 @@ mod tests {
         let playlist = media(body);
         assert_eq!(playlist.pieces.len(), 1);
         assert_eq!(playlist.pieces[0].uri.path(), "/media/seg.ts");
+    }
+
+    #[test]
+    fn gap_marks_one_piece() {
+        let playlist = media(
+            "#EXTM3U\n#EXTINF:1,\na.ts\n#EXT-X-GAP\n#EXTINF:1,\nb.ts\n#EXTINF:1,\nc.ts\n#EXT-X-ENDLIST\n",
+        );
+        let gaps: Vec<bool> = playlist.pieces.iter().map(|piece| piece.gap).collect();
+        assert_eq!(gaps, [false, true, false]);
     }
 
     #[test]
@@ -1200,6 +1263,32 @@ mod tests {
     }
 
     #[test]
+    fn master_forgives_what_does_not_matter() {
+        for (media, variant) in [
+            ("LANGUAGE=\"\"", "RESOLUTION=64x36"),
+            ("NAME=Main", "RESOLUTION=64x36,"),
+            ("LANGUAGE=\"en", "RESOLUTION=64x36,SUBTITLES=\"\""),
+            ("CHANNELS=\"2\"x", "RESOLUTION=64x36,,NAME=\"a\"b,x y=1"),
+        ] {
+            let media = media.replace("\"en", "\"en\"");
+            let list = master(&format!(
+                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,{media},GROUP-ID=\"a\",URI=\"a.m3u8\"\n\
+                 #EXT-X-STREAM-INF:CODECS=avc1.42c01e,mp4a.40.2,{variant},AUDIO=\"a\"\nv.m3u8\n"
+            ));
+            let best = &list.variants[0];
+            assert_eq!(best.resolution, Some((64, 36)), "{variant}");
+            assert_eq!(best.codecs.as_deref(), Some("avc1.42c01e,mp4a.40.2"));
+            assert!(list.audio_playlist_uri(best).is_some(), "{media}");
+        }
+        // The same playlist for both: the sound is in the video.
+        let list = master(
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"v.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\nv.m3u8\n",
+        );
+        assert_eq!(list.audio_playlist_uri(&list.variants[0]), None);
+    }
+
+    #[test]
     fn master_audio_entry_with_bad_uri_is_rejected() {
         let err = parse(
             b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"skd://x\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n",
@@ -1282,12 +1371,18 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_ignores_queries_but_not_addresses() {
+    fn fingerprint_ignores_hosts_folders_and_queries_but_not_names() {
         let a = media("#EXTM3U\n#EXTINF:1,\na.ts?token=one\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n");
         let b = media("#EXTM3U\n#EXTINF:1,\na.ts?token=two\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n");
         let c = media("#EXTM3U\n#EXTINF:1,\na.ts\n#EXTINF:1,\nc.ts\n#EXT-X-ENDLIST\n");
+        let d = media(
+            "#EXTM3U\n#EXTINF:1,\nhttp://cdn2.test/x1/a.ts\n#EXTINF:1,\n/x2/b.ts\n#EXT-X-ENDLIST\n",
+        );
         assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.fingerprint(), d.fingerprint());
         assert_ne!(a.fingerprint(), c.fingerprint());
+        assert_eq!(a.addresses(), b.addresses());
+        assert_ne!(a.addresses(), d.addresses());
         assert_eq!(a.fingerprint().len(), 32);
         assert!(!a.fingerprint().contains("token"));
         let keyed = media(

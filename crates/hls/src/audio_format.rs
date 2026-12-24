@@ -39,9 +39,12 @@ fn read_error() -> Error {
 }
 
 async fn inspect(path: &Path, cancel: &CancellationToken) -> Result<Option<Format>> {
-    let file = tokio::fs::File::open(path)
+    let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|_| read_error())?;
+    // Bare AAC often has its time in a tag in front of it.
+    let skipped = crate::join::skip_tags(&mut file).await;
+    skipped.map_err(|_| read_error())?;
     let mut reader = BufReader::new(file);
     let mut first = [0];
     if reader.read(&mut first).await.map_err(|_| read_error())? == 0 {

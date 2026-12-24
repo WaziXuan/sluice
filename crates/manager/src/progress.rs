@@ -93,6 +93,17 @@ impl SpeedWindow {
     }
 }
 
+/// How large a video will probably be, once enough of its pieces are there. Of each
+/// connection one piece may be counted by its bytes alone, which must not matter much.
+pub(crate) fn likely_total(done: u64, pieces: Option<(u32, u32)>, connections: u8) -> Option<u64> {
+    let (ready, all) = pieces?;
+    if ready < 3 || ready < u32::from(connections) * 2 {
+        return None;
+    }
+    let total = u128::from(done) * u128::from(all) / u128::from(ready);
+    u64::try_from(total).ok()
+}
+
 /// Estimated seconds left; unknown when total or speed is unknown.
 pub(crate) fn eta_secs(done: u64, total: Option<u64>, speed: u64) -> Option<u64> {
     let total = total?;
@@ -261,6 +272,14 @@ mod tests {
         // Stalling for 2 s after that halves the average over the elapsed span.
         w.push(t0 + Duration::from_secs(3), 900);
         assert_eq!(w.speed(t0 + Duration::from_secs(3)), 133);
+    }
+
+    #[test]
+    fn a_video_gets_an_estimate_from_its_pieces() {
+        assert_eq!(likely_total(1000, None, 1), None);
+        assert_eq!(likely_total(200, Some((2, 10)), 1), None);
+        assert_eq!(likely_total(1000, Some((10, 100)), 8), None);
+        assert_eq!(likely_total(2000, Some((20, 100)), 8), Some(10_000));
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::identity::{
     DuplicateOutcome, RevalidateResult, SourceIdentity,
 };
 use crate::priority::{QueuePriority, QueueSchedule};
-use crate::progress::{EventGate, SpeedWindow, eta_secs};
+use crate::progress::{EventGate, SpeedWindow, eta_secs, likely_total};
 use crate::runner::{Engines, RunHandles, RunResult};
 use crate::state::{self, Transition};
 
@@ -284,7 +284,9 @@ impl Task {
         view.url = self.record.request.safe_url();
         if matches!(self.state(), TaskState::Running | TaskState::Merging) {
             view.bytes_per_sec = self.speed.speed(now);
-            view.eta_secs = eta_secs(view.done, view.total, view.bytes_per_sec);
+            let guess = || likely_total(view.done, view.pieces_done, view.connections);
+            let total = view.total.or_else(guess);
+            view.eta_secs = eta_secs(view.done, total, view.bytes_per_sec);
         } else {
             view.bytes_per_sec = 0;
             view.eta_secs = None;

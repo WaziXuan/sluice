@@ -1,20 +1,20 @@
 //! Builds the engine set from settings. The engines have the same proxy settings; the
 //! HTTP engine follows redirects itself, so it has a client of its own.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use sluice_core::{
     BoxFuture, Engine, Error, ErrorKind, Job, JobContext, Outcome, ProbeInfo, ProxySetting,
     RequestSpec, Result, Settings, TaskKind,
 };
-use sluice_hls::{HlsEngine, SoundEngine};
+use sluice_hls::{Ffmpeg, HlsEngine, SoundEngine};
 use sluice_http::{HttpEngine, LocalProxy};
 use sluice_manager::EngineFactory;
 use tokio_util::sync::CancellationToken;
 
-/// Captures the ffmpeg location once; it does not depend on settings.
-pub fn engine_factory(ffmpeg: Option<PathBuf>) -> EngineFactory {
+/// How ffmpeg is found does not depend on settings.
+pub fn engine_factory(ffmpeg: impl Into<Ffmpeg>) -> EngineFactory {
+    let ffmpeg = ffmpeg.into();
     Box::new(move |settings: &Settings| -> Result<Vec<Arc<dyn Engine>>> {
         let (proxy, fallback) = (&settings.proxy, settings.proxy_fallback);
         let files = sluice_http::build_file_client(proxy, fallback)?;

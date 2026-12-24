@@ -2,6 +2,7 @@
 //! Messages never include cookies, Authorization values or URL query strings.
 
 use std::{
+    io::Read,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -12,6 +13,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use sluice_core::{Error, ErrorKind, RequestSpec, Result};
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+use crate::{local, playlist::MAX_PLAYLIST_BYTES};
 
 /// Generic desktop browser UA; carries no information about this machine.
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -28,6 +31,7 @@ pub struct Fetched {
     pub content_type: Option<String>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    encoding: Option<String>,
 }
 
 struct AttemptFail {
@@ -114,13 +118,6 @@ pub fn origin_of(request: &RequestSpec) -> Result<(Url, Vec<(String, String)>)> 
     Ok((url, headers))
 }
 
-pub fn is_sensitive_header(name: &str) -> bool {
-    matches!(
-        name,
-        "cookie" | "cookie2" | "authorization" | "proxy-authorization"
-    )
-}
-
 fn is_hop_by_hop_header(name: &str) -> bool {
     matches!(
         name,
@@ -139,8 +136,8 @@ fn is_hop_by_hop_header(name: &str) -> bool {
     )
 }
 
-/// Cookie and Authorization go only to the playlist's own host; an https to
-/// http downgrade on the same host does not get them either.
+/// Cookie, Authorization and unknown headers go only to the playlist's own host; an https
+/// to http downgrade on the same host does not get them either.
 pub fn same_host_for_secrets(origin: &Url, target: &Url) -> bool {
     let (Some(oh), Some(th)) = (origin.host_str(), target.host_str()) else {
         return false;
@@ -148,15 +145,22 @@ pub fn same_host_for_secrets(origin: &Url, target: &Url) -> bool {
     if !oh.eq_ignore_ascii_case(th) {
         return false;
     }
+    // The same site, now encrypted.
+    let is_upgrade = (origin.scheme(), target.scheme()) == ("http", "https")
+        && origin.port().is_none()
+        && target.port().is_none();
+    if is_upgrade {
+        return true;
+    }
     if origin.port_or_known_default() != target.port_or_known_default() {
         return false;
     }
     !(origin.scheme() == "https" && target.scheme() == "http")
 }
 
-/// Turns the browser's headers into the ones for one request. Cookie and
-/// Authorization are kept only when `origin` allows it; Referer and User-Agent
-/// may go anywhere. Headers the engine controls itself are dropped.
+/// Turns the browser's headers into the ones for one request. Those that may hold a
+/// sign-in are kept only when `origin` allows it; Referer and User-Agent may go
+/// anywhere. Headers the engine controls itself are dropped.
 pub fn build_headers(
     spec: &[(String, String)],
     target: &Url,
@@ -172,7 +176,7 @@ pub fn build_headers(
         if is_hop_by_hop_header(&lower) {
             continue;
         }
-        if is_sensitive_header(&lower) && !allow_secrets {
+        if !allow_secrets && !sluice_core::headers::travels(name) {
             continue;
         }
         if lower == "user-agent" {
@@ -203,6 +207,19 @@ pub fn header_map(headers: &[(String, String)]) -> HeaderMap {
         }
     }
     map
+}
+
+/// `what` failed. A full disk keeps its own kind, so that the window can say so.
+pub fn io_error(what: &str, e: std::io::Error) -> Error {
+    let cause = Error::from(e);
+    match cause.kind {
+        ErrorKind::DiskFull => disk_full(what),
+        kind => Error::new(kind, format!("{what}：{}", cause.message)),
+    }
+}
+
+pub fn disk_full(what: &str) -> Error {
+    Error::new(ErrorKind::DiskFull, format!("{what}：磁盘空间不足"))
 }
 
 pub fn cancelled_error() -> Error {
@@ -292,21 +309,105 @@ pub async fn fetch_bytes(
     what: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<Fetched> {
-    let mut map = header_map(headers);
-    // Ask for the raw bytes: a client with decompression enabled would
-    // otherwise decode bodies and break offsets and piece sizes.
+    let map = raw_header_map(headers);
+    let safe = safe_url_of(url);
+    with_retries(cancel, || {
+        fetch_once(client, url, &map, &safe, limit, what, cancel)
+    })
+    .await
+}
+
+/// Fetches a playlist. Some servers store and send them compressed, asked or not.
+pub async fn fetch_playlist(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &[(String, String)],
+    cancel: Option<&CancellationToken>,
+) -> Result<Fetched> {
+    let what = "播放列表";
+    let mut fetched = fetch_bytes(client, url, headers, MAX_PLAYLIST_BYTES, what, cancel).await?;
+    let encoding = fetched.encoding.as_deref().unwrap_or_default().trim();
+    if let Some(body) = unpack(&fetched.body, encoding)? {
+        fetched.body = body;
+    }
+    Ok(fetched)
+}
+
+/// The content of a compressed playlist; `None` when it is not compressed. A few bytes
+/// can unpack to gigabytes, so the limit holds for the result too.
+fn unpack(body: &[u8], encoding: &str) -> Result<Option<Vec<u8>>> {
+    let limit = MAX_PLAYLIST_BYTES as u64 + 1;
+    let mut out = Vec::new();
+    let read = if body.starts_with(&[0x1f, 0x8b]) {
+        let unpacked = flate2::read::MultiGzDecoder::new(body);
+        unpacked.take(limit).read_to_end(&mut out)
+    } else if encoding.eq_ignore_ascii_case("br") && !body.starts_with(b"#EXTM3U") {
+        let unpacked = brotli_decompressor::Decompressor::new(body, 4096);
+        unpacked.take(limit).read_to_end(&mut out)
+    } else {
+        return Ok(None);
+    };
+    let problem = if read.is_err() {
+        "无法读取播放列表：压缩的内容已损坏"
+    } else if out.len() > MAX_PLAYLIST_BYTES {
+        "无法读取播放列表：内容超过大小上限"
+    } else {
+        return Ok(Some(out));
+    };
+    Err(Error::new(ErrorKind::InvalidInput, problem))
+}
+
+/// The size of what is at `url`, as the server says it.
+pub async fn remote_size(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &[(String, String)],
+    cancel: &CancellationToken,
+) -> Result<Option<u64>> {
+    let mut map = raw_header_map(headers);
     map.insert(
-        reqwest::header::ACCEPT_ENCODING,
-        reqwest::header::HeaderValue::from_static("identity"),
+        reqwest::header::RANGE,
+        HeaderValue::from_static("bytes=0-0"),
     );
     let safe = safe_url_of(url);
+    let response = with_retries(Some(cancel), || {
+        send(client, url, &map, &safe, Some(cancel))
+    })
+    .await?;
+    let name = match response.status().as_u16() {
+        206 => "content-range",
+        _ => "content-length",
+    };
+    let value = header_string(response.headers(), name);
+    // "bytes 0-0/1234", or the number alone.
+    Ok(value.and_then(|value| value.rsplit('/').next()?.trim().parse().ok()))
+}
+
+/// Asks for the raw bytes: a client with decompression enabled would
+/// otherwise decode bodies and break offsets and piece sizes.
+fn raw_header_map(headers: &[(String, String)]) -> HeaderMap {
+    let mut map = header_map(headers);
+    map.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    map
+}
+
+async fn with_retries<T, F>(
+    cancel: Option<&CancellationToken>,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T>
+where
+    F: Future<Output = std::result::Result<T, AttemptFail>>,
+{
     let mut failures: u32 = 0;
     loop {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled_error());
         }
-        match fetch_once(client, url, &map, &safe, limit, what, cancel).await {
-            Ok(fetched) => return Ok(fetched),
+        match attempt().await {
+            Ok(value) => return Ok(value),
             Err(fail) if fail.retryable => {
                 failures += 1;
                 if failures >= MAX_ATTEMPTS {
@@ -323,6 +424,86 @@ pub async fn fetch_bytes(
     }
 }
 
+const MAX_REDIRECTS: usize = 10;
+
+/// One request. Follows redirects itself when the client does not: headers that may hold
+/// a sign-in stay on their host, and no public address leads into the home network.
+pub async fn open(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &HeaderMap,
+) -> Result<reqwest::Response> {
+    let safe = safe_url_of(url);
+    let (mut url, mut headers) = (url.clone(), headers.clone());
+    for _ in 0..=MAX_REDIRECTS {
+        let request = client.get(url.clone()).headers(headers.clone());
+        let response = request.send().await;
+        let response = response.map_err(|e| map_reqwest_error(e, &safe))?;
+        let from = response.url().clone();
+        let Some(next) = redirect_target(&response, &from) else {
+            return Ok(response);
+        };
+        local::check(&from, &next)?;
+        if !same_host_for_secrets(&from, &next) {
+            let names: Vec<HeaderName> = headers.keys().cloned().collect();
+            for name in names {
+                if !sluice_core::headers::travels(name.as_str()) {
+                    headers.remove(name);
+                }
+            }
+        }
+        url = next;
+    }
+    Err(Error::new(
+        ErrorKind::InvalidInput,
+        format!("无法获取 {safe}：跳转次数过多"),
+    ))
+}
+
+/// Where a redirect leads, unless it gives up encryption; that one counts as a refusal.
+fn redirect_target(response: &reqwest::Response, from: &Url) -> Option<Url> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let next = from
+        .join(&header_string(response.headers(), "location")?)
+        .ok()?;
+    let is_allowed = next.scheme() == "https" || next.scheme() == "http" && from.scheme() == "http";
+    is_allowed.then_some(next)
+}
+
+/// Like `open`, but anything but a success is an error.
+async fn send(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &HeaderMap,
+    safe: &str,
+    cancel: Option<&CancellationToken>,
+) -> std::result::Result<reqwest::Response, AttemptFail> {
+    let send = open(client, url, headers);
+    let resp = match cancel {
+        Some(token) => tokio::select! {
+            _ = token.cancelled() => return Err(AttemptFail::cancelled()),
+            result = send => result,
+        },
+        None => send.await,
+    };
+    let resp = resp.map_err(|error| AttemptFail {
+        retryable: error.retryable(),
+        error,
+        retry_after: None,
+    })?;
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        return Ok(resp);
+    }
+    Err(AttemptFail {
+        error: status_error(status, safe),
+        retryable: status == 429 || (500..=599).contains(&status),
+        retry_after: retry_after_from_headers(resp.headers()),
+    })
+}
+
 async fn fetch_once(
     client: &reqwest::Client,
     url: &Url,
@@ -332,32 +513,12 @@ async fn fetch_once(
     what: &str,
     cancel: Option<&CancellationToken>,
 ) -> std::result::Result<Fetched, AttemptFail> {
-    let send = client.get(url.clone()).headers(headers.clone()).send();
-    let resp = match cancel {
-        Some(token) => tokio::select! {
-            _ = token.cancelled() => return Err(AttemptFail::cancelled()),
-            result = send => result,
-        },
-        None => send.await,
-    };
-    let resp = match resp {
-        Ok(resp) => resp,
-        Err(e) => return Err(AttemptFail::from_reqwest(e, safe)),
-    };
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        let retry_after = retry_after_from_headers(resp.headers());
-        let retryable = status == 429 || (500..=599).contains(&status);
-        return Err(AttemptFail {
-            error: status_error(status, safe),
-            retryable,
-            retry_after,
-        });
-    }
+    let resp = send(client, url, headers, safe, cancel).await?;
     let final_url = resp.url().clone();
     let content_type = header_string(resp.headers(), "content-type");
     let etag = header_string(resp.headers(), "etag");
     let last_modified = header_string(resp.headers(), "last-modified");
+    let encoding = header_string(resp.headers(), "content-encoding");
     let mut body = Vec::new();
     let mut stream = resp.bytes_stream();
     loop {
@@ -392,6 +553,7 @@ async fn fetch_once(
         content_type,
         etag,
         last_modified,
+        encoding,
     })
 }
 
@@ -532,6 +694,40 @@ mod tests {
             safe_url_of(&parse("http://host/a.ts?token=secret")),
             "http://host/a.ts"
         );
+    }
+
+    #[test]
+    fn compressed_playlists_are_unpacked_within_the_limit() {
+        use std::io::Write;
+        let gzip = |data: &[u8]| {
+            let mut out = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            out.write_all(data).unwrap();
+            out.finish().unwrap()
+        };
+        let list = b"#EXTM3U\n";
+        assert_eq!(unpack(&gzip(list), "gzip"), Ok(Some(list.to_vec())));
+        assert_eq!(unpack(&gzip(list), ""), Ok(Some(list.to_vec())));
+        assert_eq!(unpack(list, "gzip"), Ok(None));
+        assert_eq!(unpack(list, "br"), Ok(None));
+        // An uncompressed block of brotli: 8 bytes, then the end.
+        let brotli = [b"\x8b\x03\x80".as_slice(), list, b"\x03"].concat();
+        assert_eq!(unpack(&brotli, "br"), Ok(Some(list.to_vec())));
+        assert!(unpack(&brotli[..6], "br").is_err());
+        let bomb = gzip(&vec![b'#'; MAX_PLAYLIST_BYTES + 1]);
+        assert!(bomb.len() < 100_000);
+        assert!(unpack(&bomb, "gzip").is_err());
+    }
+
+    #[test]
+    fn a_full_disk_is_told_apart() {
+        // ERROR_DISK_FULL
+        #[cfg(windows)]
+        let full = std::io::Error::from_raw_os_error(112);
+        #[cfg(not(windows))]
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert_eq!(io_error("无法写入片段", full).kind, ErrorKind::DiskFull);
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(io_error("无法写入片段", other).kind, ErrorKind::Io);
     }
 
     #[test]

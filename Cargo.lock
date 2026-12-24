@@ -3012,8 +3012,10 @@ version = "0.3.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
+ "brotli-decompressor",
  "bytes",
  "cbc",
+ "flate2",
  "futures-util",
  "percent-encoding",
  "reqwest",
