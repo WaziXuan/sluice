@@ -1396,3 +1396,25 @@ async fn a_relative_folder_is_refused() {
     }
     assert_eq!(h.list().await.len(), 1);
 }
+
+/// A backup program reads the task file while the download ends: the end is stored later.
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn a_task_file_held_at_the_end_is_written_again() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h = Harness::new(fast_settings()).await;
+    h.http().push_run(RunScript::SlowSteps {
+        values: vec![1000],
+        interval_ms: 500,
+    });
+    let id = h.add("https://example.test/held.bin").await;
+    h.wait_state(id, |s| *s == TaskState::Running).await;
+    let file = h.home.path().join("tasks").join(format!("{id}.json"));
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(file);
+    let held = held.unwrap();
+    h.wait_state(id, |s| *s == TaskState::Done).await;
+    drop(held);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let stored = h.store.load_tasks().unwrap();
+    assert_eq!(stored[0].view.state, TaskState::Done);
+}

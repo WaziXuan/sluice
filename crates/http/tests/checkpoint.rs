@@ -159,3 +159,76 @@ async fn write_queue_stays_bounded_with_sixteen_connections() {
     // peak parallel requests are bounded by connections, not by unbounded buffering.
     assert!(server.peak_parallel("/big") <= 16);
 }
+
+/// A backup or antivirus program may hold the task file for a moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_file_held_for_a_moment_does_not_stop_the_download() {
+    let server = start_server().await;
+    // About 9 s: the save after the failing ones comes at 6 s.
+    let body = pattern(9 * MIB, 44);
+    server.set(
+        "/held",
+        Route {
+            body: body.clone(),
+            bytes_per_sec: Some(MIB as u64),
+            ..Route::default()
+        },
+    );
+    let url = server.url("/held");
+    let engine = engine();
+    let info = probe(&engine, &url).await.expect("probe");
+    let dir = temp_dir();
+    let target = dir.path().join("held.bin");
+    let harness = RunHarness::new();
+    // The first save claims the file; later ones are the regular checkpoints.
+    harness.sink.held.lock().unwrap().extend([1, 2, 4, 5]);
+    let done = harness.run(&engine, job(&url, &info, &target, 1)).await;
+    done.expect("download");
+    assert_eq!(read_all(&target), body.as_ref());
+    assert!(harness.sink.count() >= 2, "saved again afterwards");
+}
+
+#[tokio::test]
+async fn without_a_way_to_claim_the_file_nothing_starts() {
+    let server = start_server().await;
+    server.set("/no", Route::default());
+    let url = server.url("/no");
+    let engine = engine();
+    let mut info = probe(&engine, &url).await.expect("probe");
+    let dir = temp_dir();
+    let target = dir.path().join("no.bin");
+    for resumable in [true, false] {
+        info.resumable = resumable;
+        let harness = RunHarness::new();
+        harness.sink.held.lock().unwrap().extend(1..100);
+        let run = harness.run(&engine, job(&url, &info, &target, 1)).await;
+        common::assert_kind(run, ErrorKind::Io);
+        assert!(common::other_files(dir.path(), &[]).is_empty());
+    }
+}
+
+/// Sluice may be ended the moment after a file got its name.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_file_has_the_mark_of_the_web_at_once() {
+    let server = start_server().await;
+    for (path, ranges) in [("/parts.bin", true), ("/whole.bin", false)] {
+        server.set(
+            path,
+            Route {
+                body: pattern(MIB, 3),
+                ranges,
+                ..Route::default()
+            },
+        );
+        let url = server.url(path);
+        let engine = engine();
+        let info = probe(&engine, &url).await.expect("probe");
+        let dir = temp_dir();
+        let run = RunHarness::new();
+        let target = dir.path().join("a.exe");
+        let done = run.run(&engine, job(&url, &info, &target, 4)).await;
+        let mark = sluice_core::motw::read(&done.expect("done").path);
+        assert_eq!(mark.as_deref(), Some(sluice_core::motw::CONTENT));
+    }
+}

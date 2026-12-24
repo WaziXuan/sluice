@@ -181,6 +181,9 @@ async fn bound_browser_relink_rejects_forgery_and_survives_only_in_its_daemon_se
 #[tokio::test]
 async fn owner_site_rules_explain_capture_without_bypassing_filters() {
     let server = TestServer::start().await;
+    for name in ["/b.bin", "/other.bin", "/direct.bin"] {
+        server.set(name, small_file());
+    }
     let home = Home::new();
     let pipe = random_pipe("owner-rules");
     let mut daemon = Daemon::start(&home, &pipe, &[]);
@@ -389,6 +392,8 @@ const FAKE_WINDOW_EXE: &str = env!("CARGO_BIN_EXE_fake-window");
 
 #[tokio::test]
 async fn forged_correlation_and_policy_changes_cannot_rebind_an_intent() {
+    let server = TestServer::start().await;
+    server.set("/one.bin", small_file());
     let home = Home::new();
     let mut daemon = Daemon::start(&home, &random_pipe("forged-correlation"), &[]);
     let client = daemon.connect(Duration::from_secs(10)).await;
@@ -403,7 +408,7 @@ async fn forged_correlation_and_policy_changes_cannot_rebind_an_intent() {
     let cap = |name: &str, correlation: &str| {
         serde_json::from_value::<IpcCommand>(serde_json::json!({
             "cmd": "capture",
-            "capture": { "request": RequestSpec::new(format!("http://127.0.0.1:1/{name}.bin")),
+            "capture": { "request": RequestSpec::new(server.url(&format!("/{name}.bin"))),
                 "correlation": correlation }
         }))
         .unwrap()
@@ -752,6 +757,14 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Something for a capture to find on the test server.
+fn small_file() -> Route {
+    Route {
+        body: pattern(64, 1),
+        ..Route::default()
     }
 }
 
@@ -1120,6 +1133,10 @@ async fn await_confirm_launches_the_window_next_to_the_daemon() {
     fs::copy(FAKE_WINDOW_EXE, &window_exe).expect("copy window");
     let window_log = home.path().join("window.log");
 
+    // A game is running.
+    let desktop = home.path().join("desktop");
+    fs::write(&desktop, "3").expect("desktop");
+
     let pipe = random_pipe("confirm");
     let mut command = Command::new(&daemon_exe);
     command
@@ -1127,6 +1144,7 @@ async fn await_confirm_launches_the_window_next_to_the_daemon() {
         .env("SLUICE_HOME", home.path())
         .env("SLUICE_PIPE", &pipe)
         .env("SLUICE_FAKE_WINDOW_LOG", &window_log)
+        .env("SLUICE_DESKTOP_STATE", format!("@{}", desktop.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1175,6 +1193,9 @@ async fn await_confirm_launches_the_window_next_to_the_daemon() {
     let awaiting = wait_for_state(&client, id, |s| matches!(s, TaskState::AwaitingConfirm)).await;
     assert_eq!(awaiting.state, TaskState::AwaitingConfirm);
 
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!window_log.exists(), "a window over the game");
+    fs::write(&desktop, "5").expect("desktop");
     let deadline = Instant::now() + Duration::from_secs(5);
     let launch = loop {
         if let Ok(text) = fs::read_to_string(&window_log)
@@ -1253,6 +1274,23 @@ async fn logs_are_written_under_the_home_folder_without_query_strings() {
         "query string leaked into the log: {text}"
     );
     assert!(!text.to_lowercase().contains("cookie"));
+    assert!(text.contains(concat!("starting: version ", env!("CARGO_PKG_VERSION"))));
+    assert!(
+        text.contains("task 1: new, Http from 127.0.0.1, "),
+        "{text}"
+    );
+    assert!(text.contains("task 1: running"), "{text}");
+    assert!(!text.contains("/q/"), "{text}");
+    for _ in 0..50 {
+        // The line comes from the same event as the state above, but a moment later.
+        if fs::read_to_string(&log_file).is_ok_and(|text| text.contains("task 1: done, 1024 bytes"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = fs::read_to_string(&log_file).expect("log file");
+    assert!(text.contains("task 1: done, 1024 bytes"), "{text}");
     for entry in fs::read_dir(home.logs()).expect("logs dir") {
         let entry = entry.expect("entry");
         let size = entry.metadata().expect("meta").len();
@@ -2252,6 +2290,8 @@ async fn bound_relink_blocks_scheme_change_forged_site_and_secret_leaks() {
 
 #[tokio::test]
 async fn legacy_client_without_site_and_old_settings_round_trip() {
+    let server = TestServer::start().await;
+    server.set("/legacy.bin", small_file());
     let home = Home::new();
     fs::write(
         home.path().join("settings.json"),
@@ -2278,7 +2318,7 @@ async fn legacy_client_without_site_and_old_settings_round_trip() {
     // Old extension sends no site and no correlation -> legacy Reply::Task without reason.
     let legacy_cmd = serde_json::from_value::<IpcCommand>(serde_json::json!({
         "cmd": "capture",
-        "capture": { "request": RequestSpec::new("http://127.0.0.1:1/legacy.bin") }
+        "capture": { "request": RequestSpec::new(server.url("/legacy.bin")) }
     }))
     .unwrap();
     let legacy = serde_json::to_value(client.request(legacy_cmd.clone()).await.unwrap()).unwrap();
@@ -2336,6 +2376,9 @@ async fn real_daemon_duplicate_candidate_reused_and_save_anyway_match_wire_contr
             ..Route::default()
         },
     );
+    for name in ["/mirror.bin", "/paused-cand.bin"] {
+        server.set(name, small_file());
+    }
     let home = Home::new();
     let pipe = random_pipe("dup-wire");
     let mut daemon = Daemon::start(&home, &pipe, &[]);
@@ -2389,6 +2432,13 @@ async fn real_daemon_duplicate_candidate_reused_and_save_anyway_match_wire_contr
     assert_eq!(first["disposition"], "accepted");
     let first_id = first["task"]["id"].as_u64().unwrap();
     wait_for_state(&client, first_id, |s| *s == TaskState::Done).await;
+
+    // The server has no such file: the browser keeps its own download.
+    let url = server.url("/not-there.zip");
+    let left = send(&url, Some("not-there.zip"), None, "dup-404", false, false).await;
+    assert_eq!(left["disposition"], "declined", "{left}");
+    assert_eq!(left["reason"], "not-fetchable");
+    assert!(left["task"].is_null());
 
     // Replay same correlation after completion -> reused with same task id.
     let replay = send(

@@ -69,7 +69,9 @@ impl Actor {
         let (request, record) = match &msg {
             Msg::CaptureChecked { request, .. } => (request.as_ref(), true),
             Msg::CheckDuplicate { request, .. } => (request.as_ref(), false),
-            Msg::DupDiskCheckDone { pending, .. } => (&pending.request, true),
+            Msg::DupDiskCheckDone { pending, .. } | Msg::CaptureLooked { pending, .. } => {
+                (&pending.request, true)
+            }
             _ => {
                 self.handle_msg(msg);
                 return;
@@ -156,7 +158,7 @@ impl Actor {
                 .put_correlation(write.row(task, CorrelationDisposition::Reused))
                 .is_err()
         {
-            eprintln!("sluice-manager: 无法保存复用回执");
+            sluice_core::note("无法保存复用回执");
         }
     }
 
@@ -239,7 +241,7 @@ impl Actor {
         let rows = match self.store.relink_sessions() {
             Ok(rows) => rows,
             Err(_) => {
-                eprintln!("sluice-manager: 无法恢复换链会话");
+                sluice_core::note("无法恢复换链会话");
                 return;
             }
         };
@@ -261,7 +263,7 @@ impl Actor {
                 .save_relink_sessions(self.relink_sessions.clone())
                 .is_err()
         {
-            eprintln!("sluice-manager: 无法更新已恢复的换链会话");
+            sluice_core::note("无法更新已恢复的换链会话");
         }
     }
 

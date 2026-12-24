@@ -8,7 +8,9 @@ pub mod headers;
 pub mod limiter;
 pub mod local;
 pub mod logo;
+pub mod motw;
 pub mod names;
+pub mod note;
 pub mod protocol;
 pub mod regrow;
 pub mod types;
@@ -16,6 +18,7 @@ pub mod types;
 pub use engine::{BoxFuture, CheckpointSink, Engine, Job, JobContext, Outcome};
 pub use error::{Error, ErrorKind, Result};
 pub use limiter::RateLimiter;
+pub use note::{note, set_note_sink};
 pub use regrow::Regrow;
 pub use types::*;
 

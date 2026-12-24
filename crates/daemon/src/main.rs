@@ -3,21 +3,26 @@
 #![windows_subsystem = "windows"]
 
 mod args;
+mod awake;
 mod daemon;
 mod factory;
+#[cfg(test)]
+mod factory_tests;
 mod hand_over;
 mod host_file;
+mod journal;
 mod launcher;
 mod logs;
-mod motw;
 mod ndm;
 mod notify;
 mod paths;
+mod questions;
 mod release;
 mod swap;
 mod tools;
 mod tray_win;
 mod update;
+mod words;
 
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -52,6 +57,8 @@ fn main() {
         }
     };
     daemon::install_panic_hook(Arc::clone(&log));
+    let notes = Arc::clone(&log);
+    sluice_core::set_note_sink(move |line| notes.warn(line));
     if panic_test {
         // Test hook: verify the panic hook writes a scrubbed line to the log.
         panic!("simulated panic?token=SECRET");

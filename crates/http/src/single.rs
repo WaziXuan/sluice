@@ -11,7 +11,7 @@ use crate::disk;
 use crate::probe::parse_content_range;
 use crate::range::{Failure, classify_write_error, sleep_or_cancel};
 use crate::run::{
-    MAX_RETRIES, cancelled_error, internal, part_path, place_finished, remote_changed,
+    MAX_RETRIES, cancelled_error, claim_part, internal, part_path, place_finished, remote_changed,
 };
 use crate::source::{Body, HttpSource, Source, login_page};
 use crate::state::Shared;
@@ -53,21 +53,9 @@ pub(crate) async fn run_single(source: &Source, job: Job, ctx: JobContext) -> Re
 
     // Record ownership right after creating `.part` so a retry/resume after a
     // failure knows this task owns the file.
-    if !had_checkpoint {
-        let marker = serde_json::json!({
-            "version": FORMAT_VERSION,
-            "owned": true,
-            "total": total_hint,
-        });
-        let sink = Arc::clone(&ctx.checkpoints);
-        let id = job.id;
-        let saved = tokio::task::spawn_blocking(move || sink.save(id, marker))
-            .await
-            .map_err(|_| internal("无法保存下载状态"))?;
-        if let Err(err) = saved {
-            let _ = std::fs::remove_file(&part);
-            return Err(err);
-        }
+    if !had_checkpoint && let Err(err) = claim_part(&ctx, job.id, total_hint).await {
+        let _ = std::fs::remove_file(&part);
+        return Err(err);
     }
 
     let shared = Arc::new(Shared::new(Vec::new(), total_hint, ctx.progress.clone()));

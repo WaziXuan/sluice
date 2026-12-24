@@ -413,6 +413,7 @@ impl Actor {
             return;
         }
         self.end_waits(false);
+        self.save_again();
         let now = Instant::now();
         // Forget capture dedupe entries whose window has passed.
         self.recent_captures
@@ -616,6 +617,7 @@ impl Actor {
             return;
         }
         self.stop = true;
+        self.save_now();
         // Anything that ignored cancellation is abandoned; its checkpoint on disk
         // is the last one it saved, so the next start resumes from there.
         for task in self.tasks.values_mut() {

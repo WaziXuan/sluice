@@ -18,6 +18,7 @@ pub fn stream_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Called before a finished file gets its name, so that it never stands there unmarked.
 /// Writes the zone stream next to `path` (which must be a regular file).
 /// Best effort: a filesystem without alternate streams (exFAT, some network
 /// shares) returns an error the caller logs and ignores.
@@ -29,6 +30,7 @@ pub fn mark(path: &Path) -> io::Result<()> {
     let date = std::fs::metadata(path).and_then(|m| m.modified());
     let mut stream = std::fs::File::create(stream_path(path))?;
     stream.write_all(CONTENT.as_bytes())?;
+    stream.sync_all()?;
     if let Ok(date) = date {
         let _ = stream.set_modified(date);
     }
@@ -36,7 +38,6 @@ pub fn mark(path: &Path) -> io::Result<()> {
 }
 
 /// Reads the zone stream back; `None` when it is not there.
-#[cfg(test)]
 pub fn read(path: &Path) -> Option<String> {
     std::fs::read_to_string(stream_path(path)).ok()
 }

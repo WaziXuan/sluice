@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sluice_core::protocol::{Capture, Command, Event, Reply};
 use sluice_core::{
@@ -17,19 +17,26 @@ use sluice_manager::identity::{CaptureIntent, CaptureRequest, DuplicateOutcome};
 use sluice_plugin::{Registry, Tried};
 use sluice_store::Store;
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::args::Args;
+use crate::awake::Awake;
+use crate::journal::Journal;
 use crate::launcher::WindowLauncher;
 use crate::logs::Log;
 use crate::ndm::{self, Bridge};
+use crate::questions::Questions;
 use crate::update::{Around, Updater};
-use crate::{motw, notify, tray_win};
+use crate::{notify, tray_win, words};
 
 /// Time allowed for `manager.shutdown()` after a quit or session-end message.
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 /// Small pause so the `Quit` reply leaves the pipe before the server stops.
 const QUIT_REPLY_GRACE: Duration = Duration::from_millis(150);
+
+/// How often a question that is held back looks whether the desktop is free.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// The running tray icon, so notifications can reach it from anywhere.
 static TRAY: OnceLock<tray_win::TrayHandle> = OnceLock::new();
@@ -123,9 +130,11 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
             Settings::default()
         }
     };
+    words::follow(&settings.language);
     let ffmpeg = crate::tools::find_ffmpeg(exe_dir.as_deref());
     log.info(&format!(
-        "starting: ffmpeg {}",
+        "starting: version {}, ffmpeg {}",
+        crate::update::VERSION,
         if ffmpeg.is_some() {
             "found next to the daemon or in PATH"
         } else {
@@ -260,6 +269,9 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
     stop.cancel();
     // The manager budgets itself under 5 s; the outer timeout is the hard stop.
     let _ = tokio::time::timeout(SHUTDOWN_LIMIT, manager.shutdown()).await;
+    if let Some(tray) = TRAY.get() {
+        tray.saved();
+    }
     let _ = serve.await;
     let _ = tokio::task::spawn_blocking(stop_tray).await;
     log.info("stopped");
@@ -354,29 +366,46 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
     let mut events = manager.events();
     let mut state = WatchState::default();
     tokio::spawn(async move {
-        // Reconcile restored tasks: open confirm windows for AwaitingConfirm,
+        // Reconcile restored tasks: queue the questions for AwaitingConfirm,
         // and seed `finished_seen` with already-Done tasks so we do not re-notify them.
         if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
+            state.awake.see_all(&tasks);
+            log.info(&format!("{} tasks from before", tasks.len()));
             for task in tasks {
+                state.journal.known(&task);
                 match &task.state {
                     TaskState::Done => {
                         state.finished_seen.insert(task.id);
                     }
                     TaskState::AwaitingConfirm => {
-                        handle_task_event(task, &windows, &log, &mut state, &live);
+                        state.confirm_opened.insert(task.id);
+                        state.questions.add(task.id, None);
                     }
                     _ => {}
                 }
             }
         }
+        let mut look_again = tokio::time::interval(LOOK_AGAIN);
+        look_again.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            match events.recv().await {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                _ = look_again.tick(), if !state.questions.is_empty() => {
+                    ask(&mut state.questions, &windows).await;
+                    continue;
+                }
+            };
+            match event {
                 Ok(Event::Task { task }) => {
+                    state.awake.see(&task);
                     handle_task_event(*task, &windows, &log, &mut state, &live);
                 }
                 Ok(Event::Removed { id }) => {
-                    state.confirm_opened.remove(&id);
+                    state.no_question(id);
                     state.finished_seen.remove(&id);
+                    state.under_way.remove(&id);
+                    state.awake.forget(id);
+                    log.info(&state.journal.removed(id));
                 }
                 Ok(Event::Settings { settings }) => {
                     live.apply(&settings);
@@ -385,6 +414,7 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
                     // Events were lost: re-list tasks and settings so tray and
                     // confirm windows stay in sync.
                     if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
+                        state.awake.see_all(&tasks);
                         for task in tasks {
                             handle_task_event(task, &windows, &log, &mut state, &live);
                         }
@@ -396,8 +426,21 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
+            if std::mem::take(&mut state.new_question) {
+                ask(&mut state.questions, &windows).await;
+            }
         }
     });
+}
+
+/// Opens the questions that may open now.
+async fn ask(questions: &mut Questions, windows: &WindowLauncher) {
+    let Ok(desktop) = tokio::task::spawn_blocking(notify::Desktop::now).await else {
+        return;
+    };
+    while let Some(id) = questions.next(&desktop, Instant::now(), |id| windows.is_open(id)) {
+        windows.confirm(id);
+    }
 }
 
 /// The settings the service itself follows while it runs.
@@ -567,6 +610,7 @@ impl Live {
             .store(settings.done_window, Ordering::SeqCst);
         *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = settings.capture;
         self.bridge.set(ndm::Options::from(settings));
+        words::follow(&settings.language);
         self.updater.look_again();
     }
 }
@@ -590,7 +634,10 @@ fn capture_sink(
                     "cannot take a download from the NDM extension: {}",
                     error.message
                 ));
-                notify_tray("下载没有开始", &error.message);
+                notify_tray(
+                    words::t("下载没有开始", "The download did not start"),
+                    &words::reason(&error),
+                );
             }
         });
     })
@@ -598,12 +645,24 @@ fn capture_sink(
 
 #[derive(Default)]
 struct WatchState {
-    /// Tasks whose confirm window was already opened this session.
+    /// Tasks whose question was opened or queued this session.
     confirm_opened: HashSet<TaskId>,
+    questions: Questions,
+    new_question: bool,
     /// Done tasks whose notification and zone marker were already handled.
     finished_seen: HashSet<TaskId>,
     /// Tasks that were on their way this session, so that their failure is news.
     under_way: HashSet<TaskId>,
+    awake: Awake,
+    journal: Journal,
+}
+
+impl WatchState {
+    fn no_question(&mut self, id: TaskId) {
+        if self.confirm_opened.remove(&id) {
+            self.questions.answered(id);
+        }
+    }
 }
 
 fn handle_task_event(
@@ -613,18 +672,21 @@ fn handle_task_event(
     state: &mut WatchState,
     live: &Live,
 ) {
+    if let Some(line) = state.journal.line(&task) {
+        log.info(&line);
+    }
     if task.state.is_active() {
         state.under_way.insert(task.id);
     }
     match &task.state {
         TaskState::AwaitingConfirm => {
             if state.confirm_opened.insert(task.id) {
-                log.info(&format!("task {} is waiting for confirmation", task.id));
-                windows.confirm(task.id);
+                state.questions.add(task.id, Some(Instant::now()));
+                state.new_question = true;
             }
         }
         TaskState::Done => {
-            state.confirm_opened.remove(&task.id);
+            state.no_question(task.id);
             if !state.finished_seen.insert(task.id) {
                 return;
             }
@@ -641,18 +703,16 @@ fn handle_task_event(
             }
         }
         TaskState::Failed { error } => {
-            state.confirm_opened.remove(&task.id);
-            if state.under_way.remove(&task.id) {
-                log.info(&format!("task {} failed: {:?}", task.id, error.kind));
-                if !live.progress.shows(task.id) {
-                    let notify = live.notify_done.load(Ordering::SeqCst);
-                    let body = format!("{}\n{}", task.file_name, error.message);
-                    notify_result("下载失败", body, log, notify);
-                }
+            state.no_question(task.id);
+            if state.under_way.remove(&task.id) && !live.progress.shows(task.id) {
+                let notify = live.notify_done.load(Ordering::SeqCst);
+                let body = format!("{}\n{}", task.file_name, words::reason(error));
+                let title = words::t("下载失败", "Download failed");
+                notify_result(title, body, log, notify);
             }
         }
         _ => {
-            state.confirm_opened.remove(&task.id);
+            state.no_question(task.id);
         }
     }
 }
@@ -662,7 +722,7 @@ fn mark_finished(path: &std::path::Path, log: &Arc<Log>) {
     let path = path.to_path_buf();
     let log = Arc::clone(log);
     tokio::spawn(async move {
-        let outcome = tokio::task::spawn_blocking(move || motw::mark(&path)).await;
+        let outcome = tokio::task::spawn_blocking(move || sluice_core::motw::mark(&path)).await;
         match outcome {
             Ok(Ok(())) => {}
             Ok(Err(err)) => log.warn(&format!("cannot write the zone marker: {err}")),
@@ -674,7 +734,9 @@ fn mark_finished(path: &std::path::Path, log: &Arc<Log>) {
 /// Shows a balloon when a tray exists, notifications are on, and no full-screen
 /// program or quiet-hours state owns the desktop.
 fn notify_finished(file_name: &str, log: &Arc<Log>, notify_done: bool) {
-    notify_result("下载完成", format!("{file_name} 已保存"), log, notify_done);
+    let title = words::t("下载完成", "Download complete");
+    let body = format!("{file_name} {}", words::t("已保存", "is saved"));
+    notify_result(title, body, log, notify_done);
 }
 
 fn notify_result(title: &'static str, body: String, log: &Arc<Log>, notify: bool) {

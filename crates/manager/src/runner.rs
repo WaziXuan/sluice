@@ -3,6 +3,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use serde_json::Value;
@@ -18,7 +19,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::actor::Msg;
+use crate::actor::{Msg, PendingDupCheck};
 
 /// Engines available for new work, keyed by kind.
 #[derive(Clone, Default)]
@@ -149,6 +150,32 @@ pub(crate) fn spawn_free_probe(
             .unwrap_or_else(|_| Err(probe_panicked()));
         let _ = tx.send(Msg::FreeProbeDone { epoch, result });
     })
+}
+
+/// Looks at a captured file before the browser is told anything. One that takes longer
+/// than `limit` is given up.
+pub(crate) fn spawn_look(
+    tx: UnboundedSender<Msg>,
+    engines: Engines,
+    pending: Box<PendingDupCheck>,
+    request: RequestSpec,
+    limit: Duration,
+) {
+    let kind = pending.request.capture.kind;
+    tokio::spawn(async move {
+        let probe = run_probe(
+            engines,
+            kind.unwrap_or(TaskKind::Http),
+            request,
+            kind.is_none(),
+        );
+        let look = tokio::time::timeout(limit, AssertUnwindSafe(probe).catch_unwind()).await;
+        let info = match look {
+            Ok(Ok(Ok(info))) => Some(info),
+            _ => None,
+        };
+        let _ = tx.send(Msg::CaptureLooked { pending, info });
+    });
 }
 
 pub(crate) type RelinkProbe = (ProbeInfo, Option<Value>);

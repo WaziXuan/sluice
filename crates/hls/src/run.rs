@@ -1536,6 +1536,9 @@ fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Publishes `src` atomically without overwriting or leaving an empty placeholder.
 pub(crate) async fn publish_unique(src: &Path, target: &Path, ext: &str) -> Result<PathBuf> {
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+    // The service tries again and logs it: some drives have no place for the mark.
+    let unmarked = src.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || sluice_core::motw::mark(&unmarked)).await;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let stem = target
         .file_stem()
@@ -1575,6 +1578,7 @@ pub(crate) async fn publish_unique(src: &Path, target: &Path, ext: &str) -> Resu
                         Ok(())
                     })();
                     drop(writer);
+                    let _ = sluice_core::motw::mark(&staging_copy);
                     if res.is_err() {
                         // Only remove the staging file after `create_new` succeeded.
                         let _ = std::fs::remove_file(&staging_copy);
@@ -1667,6 +1671,10 @@ mod tests {
             .block_on(publish_unique(&src2, &target, "mp4"))
             .expect("second");
         assert_eq!(second, dir.path().join("movie (3).mp4"));
+        if cfg!(windows) {
+            assert!(sluice_core::motw::read(&first).is_some(), "marked at once");
+            assert_eq!(sluice_core::motw::read(&target), None, "not ours");
+        }
         assert_eq!(std::fs::read(&second).expect("second bytes"), b"second");
         assert_eq!(std::fs::read(&target).expect("still there"), b"existing");
     }

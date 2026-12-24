@@ -1,7 +1,8 @@
 //! One actor task owns all queue state; engines run in their own tokio tasks
 //! and report back through a channel. Every command is handled here in order.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,10 +39,15 @@ pub(crate) const CORRELATION_TTL: Duration = Duration::from_secs(600);
 pub(crate) const MAX_CORRELATIONS: usize = 512;
 /// Maximum number of async disk-check retries when candidate revisions race.
 pub(crate) const MAX_DISK_CHECK_ROUNDS: u8 = 4;
+/// How long the first look at a captured file may take, counted from the request. The
+/// extension waits 3 s.
+pub(crate) const LOOK_LIMIT: Duration = Duration::from_millis(2500);
 /// How long `AwaitLink` waits for the browser.
 pub(crate) const AWAIT_LINK: Duration = Duration::from_secs(600);
 /// How often the actor samples engine progress.
 const TICK: Duration = Duration::from_millis(100);
+/// How often a task that could not be saved is tried again.
+const SAVE_AGAIN: Duration = Duration::from_secs(1);
 /// Shutdown budget, kept just under the public 5 s limit.
 pub(crate) const SHUTDOWN_BUDGET: Duration = Duration::from_millis(4800);
 
@@ -63,6 +69,10 @@ pub(crate) struct PendingDupCheck {
     /// `(task_id, rev, target_exists, target_size, part_exists)`.
     pub(crate) checked: Vec<(TaskId, u64, bool, Option<u64>, bool)>,
     pub(crate) round: u8,
+    /// When the request came in: the browser waits only so long.
+    pub(crate) since: Instant,
+    /// What the first look at the file found.
+    pub(crate) looked: Option<ProbeInfo>,
     pub(crate) reply: PendingDupReply,
 }
 
@@ -103,6 +113,11 @@ pub(crate) enum Msg {
         target_size: Option<u64>,
         part_exists: bool,
         check_error: Option<Error>,
+    },
+    /// `None`: Sluice cannot get the file, or not in time.
+    CaptureLooked {
+        pending: Box<PendingDupCheck>,
+        info: Option<ProbeInfo>,
     },
     DupDiskCheckFailed {
         pending: Box<PendingDupCheck>,
@@ -294,6 +309,10 @@ impl Task {
         if !self.state().is_active() {
             view.pieces = Vec::new();
         }
+        if *self.state() == TaskState::Done {
+            // Nothing left to choose, and a long list of finished videos stays small.
+            view.variants = Vec::new();
+        }
         view
     }
 }
@@ -340,6 +359,9 @@ pub(crate) struct Actor {
     pub(crate) pending_removals: HashMap<TaskId, oneshot::Sender<Result<Reply>>>,
     /// `Probe` command replies waiting for the probe task.
     pub(crate) pending_probes: HashMap<u64, oneshot::Sender<Result<Reply>>>,
+    /// Tasks whose last change is not on disk yet.
+    unsaved: RefCell<HashSet<TaskId>>,
+    save_again_at: Instant,
     pub(crate) shutting_down: bool,
     pub(crate) shutdown_done: Option<oneshot::Sender<()>>,
     pub(crate) shutdown_deadline: Option<Instant>,
@@ -380,6 +402,8 @@ impl Actor {
             relinks,
             pending_removals: HashMap::new(),
             pending_probes: HashMap::new(),
+            unsaved: RefCell::default(),
+            save_again_at: Instant::now(),
             shutting_down: false,
             shutdown_done: None,
             shutdown_deadline: None,
@@ -437,14 +461,14 @@ impl Actor {
             .prune_correlations(persist::wall_ms(), |id| self.tasks.contains_key(&id))
             .is_err()
         {
-            eprintln!("sluice-manager: 无法清理关联索引");
+            sluice_core::note("无法清理关联索引");
         }
         if self
             .store
             .initialize_batch_rows(!self.tasks.is_empty())
             .is_err()
         {
-            eprintln!("sluice-manager: 无法初始化批次索引");
+            sluice_core::note("无法初始化批次索引");
         }
         self.restore_relink_sessions();
         self.dispatch();
@@ -483,6 +507,7 @@ impl Actor {
 
     pub(crate) fn remove_task_entry(&mut self, id: TaskId) {
         self.tasks.remove(&id);
+        self.unsaved.get_mut().remove(&id);
         self.order.retain(|other| *other != id);
     }
 
@@ -513,8 +538,35 @@ impl Actor {
         self.store.save_task_with_priority(&record, Some(priority))
     }
 
+    /// A failure is tried again by `save_again`: another program may hold the file.
     pub(crate) fn persist_task(&self, task: &Task) {
-        let _ = self.persist_task_checked(task);
+        let mut unsaved = self.unsaved.borrow_mut();
+        match self.persist_task_checked(task) {
+            Ok(()) => {
+                unsaved.remove(&task.id);
+            }
+            Err(error) => {
+                if unsaved.insert(task.id) {
+                    sluice_core::note(&format!(
+                        "task {} is not saved yet: {}",
+                        task.id, error.message
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn save_again(&mut self) {
+        if self.save_again_at <= Instant::now() {
+            self.save_now();
+        }
+    }
+
+    pub(crate) fn save_now(&mut self) {
+        self.save_again_at = Instant::now() + SAVE_AGAIN;
+        for id in self.unsaved.get_mut().clone() {
+            self.persist(id);
+        }
     }
 
     pub(crate) fn persist(&self, id: TaskId) {

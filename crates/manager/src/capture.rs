@@ -1,7 +1,7 @@
 //! Pure per-task capture decisions for `Command::Capture`.
 //! Untrusted input: the extension and size come from the browser.
 
-use sluice_core::{CaptureMode, Error, ErrorKind, RequestSpec, Settings};
+use sluice_core::{CaptureMode, Error, ErrorKind, ProbeInfo, RequestSpec, Settings};
 
 use crate::name::extension_of;
 
@@ -217,6 +217,19 @@ fn evaluate_site(
             (Decision::Decline, CaptureReason::GlobalOff)
         }
     }
+}
+
+/// True when the server sent a web page, such as a sign-in form, for something that the
+/// browser saves as another kind of file.
+pub(crate) fn unexpected_page(file_name: Option<&str>, info: &ProbeInfo) -> bool {
+    let kind = info.content_type.as_deref().unwrap_or_default();
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    let page = ["text/html", "application/xhtml+xml"]
+        .iter()
+        .any(|page| kind.eq_ignore_ascii_case(page));
+    let wanted = ext_of(file_name)
+        .is_some_and(|ext| matches!(ext.as_str(), "html" | "htm" | "xhtml" | "shtml"));
+    page && !wanted
 }
 
 /// Key for merging duplicate captures: same link within the time window.

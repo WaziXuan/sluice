@@ -373,3 +373,74 @@ async fn a_link_that_expires_midway_fails_soon() {
     assert!(started.elapsed().as_secs_f64() < 1.5);
     assert!(server.seen().len() - before <= 40);
 }
+
+/// The folder is on a drive that is not there yet: nothing may be started over, and the
+/// download goes on from where it was once the drive is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resuming_without_the_folder_keeps_the_saved_progress() {
+    let server = start_server().await;
+    let body = pattern(4 * MIB, 3);
+    let route = |bytes_per_sec| Route {
+        body: body.clone(),
+        bytes_per_sec,
+        headers: vec![("ETag".into(), "\"v1\"".into())],
+        ..Default::default()
+    };
+    server.set("/f.bin", route(Some(MIB as u64)));
+    let url = server.url("/f.bin");
+    let engine = engine();
+    let info = probe(&engine, &url).await.expect("probe");
+    let dir = temp_dir();
+    let folder = dir.path().join("drive");
+    let away = dir.path().join("away");
+    let target = folder.join("f.bin");
+
+    let first = RunHarness::new();
+    let mut progress = first.receiver();
+    let cancel = first.cancel.clone();
+    tokio::spawn(async move {
+        let _ = progress.wait_for(|p| p.done > MIB as u64).await;
+        cancel.cancel();
+    });
+    assert_kind(
+        first.run(&engine, job(&url, &info, &target, 2)).await,
+        ErrorKind::Cancelled,
+    );
+    let mut again = job(&url, &info, &target, 2);
+    again.checkpoint = first.sink.last();
+
+    fs::rename(&folder, &away).expect("take the folder away");
+    for blocked in [false, true] {
+        if blocked {
+            fs::write(&folder, b"").expect("a file where the folder was");
+        }
+        let run = RunHarness::new();
+        let e = assert_kind(run.run(&engine, again.clone()).await, ErrorKind::Io);
+        assert!(e.message.contains("请确认磁盘已连接"), "{}", e.message);
+        assert_eq!(run.sink.count(), 0, "the checkpoint was replaced");
+    }
+    assert!(!folder.is_dir());
+
+    fs::remove_file(&folder).expect("remove the file");
+    fs::rename(&away, &folder).expect("bring the folder back");
+    server.set("/f.bin", route(None));
+    let last = RunHarness::new();
+    let start = last.receiver();
+    last.run(&engine, again.clone()).await.expect("goes on");
+    assert_eq!(read_all(&target), body.as_ref());
+    assert!(start.borrow().done >= MIB as u64);
+    let asked = server.seen();
+    let since_zero = asked.iter().filter(|s| {
+        let range = s
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("range"));
+        range.is_some_and(|(_, v)| v.starts_with("bytes=0-") && v != "bytes=0-0")
+    });
+    assert_eq!(since_zero.count(), 1, "started over");
+
+    // Only the `.part` is gone: the user deleted it, so it does start over.
+    fs::remove_file(&target).expect("remove");
+    RunHarness::new().run(&engine, again).await.expect("anew");
+    assert_eq!(read_all(&target), body.as_ref());
+}

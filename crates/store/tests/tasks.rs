@@ -840,3 +840,63 @@ fn concurrent_store_instances_publish_complete_index_documents() {
         }
     });
 }
+
+#[cfg(windows)]
+fn hold(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let open = fs::OpenOptions::new().read(true).share_mode(0).open(path);
+    open.expect("hold the file")
+}
+
+/// Another program holds one task file: the others load, and nothing happens to it.
+#[cfg(windows)]
+#[test]
+fn a_task_file_that_cannot_be_read_does_not_stop_the_others() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().to_path_buf()).unwrap();
+    for id in 1..=3 {
+        store.save_task(&sample_record(id)).unwrap();
+    }
+    drop(store);
+    let held = hold(&task_file(dir.path(), 3));
+    let store = Store::open(dir.path().to_path_buf()).unwrap();
+    let ids: Vec<u64> = store
+        .load_tasks()
+        .unwrap()
+        .iter()
+        .map(|r| r.view.id.0)
+        .collect();
+    assert_eq!(ids, [1, 2]);
+    assert_eq!(store.next_id().unwrap(), TaskId(4), "its id stays taken");
+    drop(held);
+    assert_eq!(store.load_tasks().unwrap().len(), 3);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_task_file_held_for_a_moment_is_waited_for() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().to_path_buf()).unwrap();
+    store.save_task(&sample_record(1)).unwrap();
+    let held = hold(&task_file(dir.path(), 1));
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(held);
+    });
+    assert_eq!(store.load_tasks().unwrap().len(), 1);
+}
+
+/// Nothing is written on a start that has nothing new, so a full drive does not matter.
+#[test]
+fn opening_again_does_not_write_the_counter() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().to_path_buf()).unwrap();
+    store.next_id().unwrap();
+    let counter = dir.path().join("next-id");
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let file = fs::File::options().write(true).open(&counter).unwrap();
+    file.set_modified(old).unwrap();
+    drop(file);
+    Store::open(dir.path().to_path_buf()).unwrap();
+    assert_eq!(fs::metadata(&counter).unwrap().modified().unwrap(), old);
+}

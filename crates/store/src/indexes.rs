@@ -89,14 +89,14 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<Vec<T>>> {
         .read_to_end(&mut bytes)
         .map_err(|_| Error::new(ErrorKind::Io, "无法读取辅助索引"))?;
     if bytes.len() > MAX_INDEX_BYTES {
-        eprintln!("sluice-store: 辅助索引过大，已忽略索引内容");
+        sluice_core::note("sluice-store: 辅助索引过大，已忽略索引内容");
         return Ok(None);
     }
     match serde_json::from_slice::<Index<T>>(&bytes) {
         Ok(Index { version: 1, rows }) => Ok(Some(rows)),
         _ => {
             // Avoid formatting deserialization errors: they can quote bad input.
-            eprintln!("sluice-store: 无法读取辅助索引，已忽略索引内容");
+            sluice_core::note("sluice-store: 无法读取辅助索引，已忽略索引内容");
             Ok(None)
         }
     }

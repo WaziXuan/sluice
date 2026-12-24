@@ -61,7 +61,7 @@ fn reveal_proxy(body: &mut Value) {
 /// Reads `settings.json`. Never fails because of bad content: damaged files are
 /// quarantined and defaults returned; newer-format files are left untouched.
 pub(crate) fn load(path: &Path) -> Result<Settings> {
-    let Some(bytes) = atomic::read_optional(path)? else {
+    let Some(bytes) = atomic::read_patiently(path)? else {
         let mut settings = Settings::default();
         normalize(&mut settings);
         return Ok(settings);

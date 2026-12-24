@@ -1,4 +1,4 @@
-//! Deciding whether a completion notification may pop up.
+//! Deciding whether a notification or a window may pop up.
 
 /// `SHQueryUserNotificationState` values, kept numeric so the logic can be
 /// tested without Windows.
@@ -24,10 +24,100 @@ pub fn suppress_for_state(state: i32) -> bool {
 /// `foreground_state`, unless a test says what the desktop is doing: whoever runs the
 /// tests may have a game open.
 pub fn desktop_state() -> Option<i32> {
-    match std::env::var("SLUICE_DESKTOP_STATE") {
-        Ok(state) => state.parse().ok(),
-        Err(_) => foreground_state(),
+    match said_by_a_test() {
+        Some(said) => said.split(' ').next()?.parse().ok(),
+        None => foreground_state(),
     }
+}
+
+/// `<state>`, `<state> browser`, or `@<file>` that holds one of these.
+fn said_by_a_test() -> Option<String> {
+    let said = std::env::var("SLUICE_DESKTOP_STATE").ok()?;
+    match said.strip_prefix('@') {
+        Some(file) => Some(std::fs::read_to_string(file).unwrap_or_default()),
+        None => Some(said),
+    }
+}
+
+/// What the user is doing, as far as a question must know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Desktop {
+    pub state: Option<i32>,
+    /// A browser is in front.
+    pub browser: bool,
+}
+
+impl Desktop {
+    pub fn now() -> Self {
+        let state = desktop_state();
+        let browser = match said_by_a_test() {
+            Some(said) => said.ends_with("browser"),
+            None => foreground_program().is_some_and(|name| is_browser(&name)),
+        };
+        Self { state, browser }
+    }
+
+    /// Whether a question may open. Unlike a notification it is something the user began,
+    /// so only a full screen or an empty chair holds it.
+    pub fn may_ask(&self, just_clicked: bool) -> bool {
+        match self.state {
+            Some(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN) => just_clicked && self.browser,
+            Some(QUNS_NOT_PRESENT | QUNS_PRESENTATION_MODE) => false,
+            _ => true,
+        }
+    }
+}
+
+fn is_browser(program: &str) -> bool {
+    const BROWSERS: [&str; 10] = [
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "chromium.exe",
+        "arc.exe",
+        "360chrome.exe",
+        "qqbrowser.exe",
+    ];
+    BROWSERS
+        .iter()
+        .any(|name| program.eq_ignore_ascii_case(name))
+}
+
+/// File name of the program whose window is in front.
+#[cfg(windows)]
+fn foreground_program() -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let mut pid = 0;
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    // SAFETY: the out pointers are valid for each call, `len` is the size of `path`, and the
+    // handle is closed once.
+    let ok = unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        ok
+    };
+    let path = String::from_utf16_lossy(path.get(..len as usize)?);
+    (ok != 0).then(|| path.rsplit('\\').next().unwrap_or_default().to_owned())
+}
+
+#[cfg(not(windows))]
+fn foreground_program() -> Option<String> {
+    None
 }
 
 /// Whether a "download finished" notification should be shown.
@@ -69,6 +159,23 @@ mod tests {
         for state in [5, 7, 0] {
             assert!(!suppress_for_state(state), "state {state}");
         }
+    }
+
+    #[test]
+    fn a_question_waits_for_a_game_but_not_for_a_click_in_the_browser() {
+        let may = |state, browser, clicked| Desktop { state, browser }.may_ask(clicked);
+        for state in [2, 3] {
+            assert!(!may(Some(state), false, true), "game {state}");
+            assert!(may(Some(state), true, true), "click {state}");
+            assert!(!may(Some(state), true, false), "film {state}");
+        }
+        for state in [1, 4] {
+            assert!(!may(Some(state), true, true), "state {state}");
+        }
+        for state in [Some(5), Some(6), Some(7), None] {
+            assert!(may(state, false, false), "state {state:?}");
+        }
+        assert!(is_browser("Chrome.exe") && !is_browser("game.exe"));
     }
 
     #[test]
