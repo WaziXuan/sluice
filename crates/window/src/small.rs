@@ -108,7 +108,9 @@ fn file_head(ui: &mut Ui, task: &TaskView, line: impl FnOnce(&mut Ui)) {
 }
 
 fn kind(ui: &mut Ui, name: &str, kind: TaskKind) {
-    let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(32.0, 40.0), Sense::hover());
+    // The symbol itself, not the empty room round it, begins at the edge.
+    let r = egui::Rect::from_min_size(r.min - vec2(8.0, 0.0), vec2(40.0, 40.0));
     file_tile(ui.painter(), r, sluice_core::Category::of(name, kind));
 }
 
