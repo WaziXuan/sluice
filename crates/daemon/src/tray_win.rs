@@ -3,8 +3,9 @@
 //! Every `unsafe` call lives in this file with a `// SAFETY:` note.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use sluice_core::CaptureMode;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -44,6 +45,10 @@ const ICON_ID: u32 = 1;
 /// `NIN_KEYSELECT` is not exported by every windows-sys version; it is WM_USER + 1.
 const NIN_KEYSELECT: u32 = 0x0401;
 
+/// How long Windows waits for us at the end of the session. It ends programs that take
+/// 5 s, and as soon as they answered.
+const SAVE_WAIT: Duration = Duration::from_millis(4500);
+
 const MENU_OPEN: u32 = 101;
 const MENU_PAUSE_ALL: u32 = 102;
 const MENU_RESUME_ALL: u32 = 103;
@@ -65,8 +70,28 @@ fn copy_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
     }
 }
 
+/// Set once every download has stopped and is saved.
+#[derive(Default)]
+struct Saved {
+    yes: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Saved {
+    fn set(&self) {
+        *self.yes.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, limit: Duration) {
+        let yes = self.yes.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.changed.wait_timeout_while(yes, limit, |yes| !*yes);
+    }
+}
+
 struct TrayShared {
     cb: Callback,
+    saved: Arc<Saved>,
     capture: Arc<Mutex<CaptureMode>>,
     taskbar_created: AtomicU32,
 }
@@ -98,6 +123,7 @@ fn action_for(id: u32) -> Option<(TrayEvent, Option<CaptureMode>)> {
 pub struct TrayHandle {
     stop: Arc<AtomicBool>,
     hwnd_bits: Arc<AtomicUsize>,
+    saved: Arc<Saved>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -108,14 +134,27 @@ impl TrayHandle {
         let hwnd_bits = Arc::new(AtomicUsize::new(0));
         let stop_thread = Arc::clone(&stop);
         let hwnd_thread = Arc::clone(&hwnd_bits);
+        let saved = Arc::<Saved>::default();
+        let shared = TrayShared {
+            cb,
+            saved: Arc::clone(&saved),
+            capture,
+            taskbar_created: AtomicU32::new(0),
+        };
         let join = std::thread::Builder::new()
             .name("sluice-tray".to_string())
-            .spawn(move || run_loop(cb, capture, stop_thread, hwnd_thread))?;
+            .spawn(move || run_loop(shared, stop_thread, hwnd_thread))?;
         Ok(Self {
             stop,
             hwnd_bits,
+            saved,
             join: Mutex::new(Some(join)),
         })
+    }
+
+    /// Everything is saved: Windows may end the session.
+    pub fn saved(&self) {
+        self.saved.set();
     }
 
     /// Asks the tray thread to remove the icon and exit.
@@ -295,12 +334,8 @@ fn show_menu(shared: &TrayShared, hwnd: HWND) {
     }
 }
 
-fn run_loop(
-    cb: Callback,
-    capture: Arc<Mutex<CaptureMode>>,
-    stop: Arc<AtomicBool>,
-    hwnd_bits: Arc<AtomicUsize>,
-) {
+/// The hidden window that gets the messages. `shared` must outlive it.
+fn create_window(shared: *mut TrayShared) -> HWND {
     let class_name = wide("SluiceTrayWindow");
     let title = wide("Sluice");
     let instance: windows_sys::Win32::Foundation::HINSTANCE = std::ptr::null_mut();
@@ -323,14 +358,9 @@ fn run_loop(
     unsafe {
         RegisterClassExW(&wc);
     }
-    let shared = Box::into_raw(Box::new(TrayShared {
-        cb,
-        capture,
-        taskbar_created: AtomicU32::new(0),
-    }));
-    // SAFETY: `shared` stays alive until after the loop; CreateWindowExW only
+    // SAFETY: `shared` stays alive for as long as the window; CreateWindowExW only
     // stores the pointer. A message-only popup is never shown on screen.
-    let hwnd = unsafe {
+    unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
@@ -345,7 +375,12 @@ fn run_loop(
             instance,
             shared.cast::<core::ffi::c_void>(),
         )
-    };
+    }
+}
+
+fn run_loop(shared: TrayShared, stop: Arc<AtomicBool>, hwnd_bits: Arc<AtomicUsize>) {
+    let shared = Box::into_raw(Box::new(shared));
+    let hwnd = create_window(shared);
     if hwnd.is_null() {
         // SAFETY: the pointer came from Box::into_raw above and was not stored.
         unsafe {
@@ -442,12 +477,13 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
-        WM_QUERYENDSESSION => {
-            (shared.cb)(TrayEvent::SessionEnding);
-            1
-        }
+        // Only a question: another program may still say no, and then nothing ends.
+        WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
-            (shared.cb)(TrayEvent::SessionEnding);
+            if wparam != 0 {
+                (shared.cb)(TrayEvent::SessionEnding);
+                shared.saved.wait(SAVE_WAIT);
+            }
             0
         }
         WM_CLOSE => {
@@ -468,6 +504,7 @@ unsafe extern "system" fn wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 
     #[test]
     fn menu_ids_map_to_actions() {
@@ -489,6 +526,57 @@ mod tests {
         );
         assert_eq!(action_for(MENU_QUIT), Some((TrayEvent::Quit, None)));
         assert_eq!(action_for(9999), None);
+    }
+
+    fn send(hwnd: HWND, msg: u32, wparam: WPARAM) -> LRESULT {
+        // SAFETY: the window belongs to this thread and is alive.
+        unsafe { SendMessageW(hwnd, msg, wparam, 0) }
+    }
+
+    /// On a hidden window without an icon, as Windows does it.
+    #[test]
+    fn the_end_of_the_session_waits_until_everything_is_saved() {
+        let saved = Arc::<Saved>::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (later, seen) = (Arc::clone(&saved), Arc::clone(&order));
+        let cb = move |event| {
+            assert_eq!(event, TrayEvent::SessionEnding);
+            let (later, seen) = (Arc::clone(&later), Arc::clone(&seen));
+            seen.lock().unwrap().push("asked");
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                seen.lock().unwrap().push("saved");
+                later.set();
+            });
+        };
+        let mut shared = TrayShared {
+            cb: Arc::new(cb),
+            saved,
+            capture: Arc::new(Mutex::new(CaptureMode::Ask)),
+            taskbar_created: AtomicU32::new(0),
+        };
+        let hwnd = create_window(&mut shared);
+        assert!(!hwnd.is_null());
+        // Asked, and then another program says no.
+        assert_eq!(send(hwnd, WM_QUERYENDSESSION, 0), 1);
+        send(hwnd, WM_ENDSESSION, 0);
+        assert!(order.lock().unwrap().is_empty());
+        // The real end.
+        assert_eq!(send(hwnd, WM_QUERYENDSESSION, 0), 1);
+        send(hwnd, WM_ENDSESSION, 1);
+        order.lock().unwrap().push("answered");
+        assert_eq!(*order.lock().unwrap(), ["asked", "saved", "answered"]);
+        // SAFETY: created above on this thread.
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn a_download_that_does_not_stop_cannot_hold_the_session() {
+        let start = std::time::Instant::now();
+        Saved::default().wait(Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

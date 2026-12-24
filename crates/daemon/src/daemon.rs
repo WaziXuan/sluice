@@ -258,6 +258,9 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
     stop.cancel();
     // The manager budgets itself under 5 s; the outer timeout is the hard stop.
     let _ = tokio::time::timeout(SHUTDOWN_LIMIT, manager.shutdown()).await;
+    if let Some(tray) = TRAY.get() {
+        tray.saved();
+    }
     let _ = serve.await;
     let _ = tokio::task::spawn_blocking(stop_tray).await;
     log.info("stopped");
