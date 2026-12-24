@@ -13,7 +13,7 @@ use crate::motion;
 use crate::theme::*;
 use crate::widgets::*;
 
-fn title(ui: &mut Ui, text_: &str) {
+pub fn title(ui: &mut Ui, text_: &str) {
     ui.label(sbt(text_, 17.0, text()));
     ui.add_space(10.0);
 }
@@ -92,10 +92,6 @@ impl App {
 
         let resp = dialog("new-download", ctx, 520.0, |ui| {
             title(ui, lang.act_new());
-            if button(ui, lang.batch_add()).clicked() {
-                batch = true;
-                return;
-            }
             let before = (p.links.clone(), p.user.clone(), p.password.clone());
             // One line for one short link, up to four for a long one or for several.
             ScrollArea::vertical()
@@ -217,10 +213,13 @@ impl App {
                 if button(ui, lang.act_cancel()).clicked() {
                     close = true;
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    batch = quiet_button(ui, lang.batch_add()).clicked();
+                });
             });
         });
         if batch {
-            p.batch = Some(crate::batch::Dialog::open());
+            p.batch = Some(crate::batch::Dialog::open(&p.links));
             ctx.request_repaint();
             return;
         }
@@ -364,7 +363,7 @@ impl App {
 }
 
 /// Puts the cursor into a field once; a dialog's first frame is too early for that.
-fn take_focus(wanted: &mut bool, field: &egui::Response) {
+pub fn take_focus(wanted: &mut bool, field: &egui::Response) {
     if *wanted {
         if field.has_focus() {
             *wanted = false;

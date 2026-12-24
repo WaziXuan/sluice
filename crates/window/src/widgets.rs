@@ -217,6 +217,14 @@ pub fn button(ui: &mut Ui, label: &str) -> Response {
     press(ui, egui::Button::new(label).min_size(vec2(0.0, CONTROL_H)))
 }
 
+/// For what is seldom needed: only text until the pointer is over it.
+pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
+    let b = egui::Button::new(txt(label, 13.0, text2()))
+        .frame_when_inactive(false)
+        .min_size(vec2(0.0, CONTROL_H));
+    press(ui, b)
+}
+
 pub fn ico_button(ui: &mut Ui, code: char, label: &str) -> Response {
     let job = ico_txt(code, label, FontFamily::Proportional, text());
     press(ui, egui::Button::new(job).min_size(vec2(0.0, CONTROL_H)))
@@ -355,6 +363,19 @@ pub fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
         w.inactive.bg_stroke = Stroke::new(1.0, border_strong());
         w.hovered.bg_stroke = Stroke::new(1.0, text3());
         ui.add(edit.margin(Margin::symmetric(10, 7)))
+    })
+    .inner
+}
+
+/// A field in a list: its outline shows under the pointer and while it is used.
+pub fn quiet_field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, border_strong());
+        v.extreme_bg_color = Color32::TRANSPARENT;
+        v.text_edit_bg_color = None;
+        ui.add(edit.margin(Margin::symmetric(10, 5)))
     })
     .inner
 }

@@ -36,7 +36,7 @@ texts! {
     batch_paste: "粘贴链接，每行一条", "Paste one link per line";
     batch_split_input: "请把输入拆成较小的批次", "Split the input into smaller batches";
     batch_preview: "预览", "Preview";
-    batch_edit_links: "替换链接", "Replace links";
+    batch_edit_links: "修改链接", "Edit links";
     batch_name_template: "名称模板 {name} {index} {ext}", "Name template {name} {index} {ext}";
     batch_template_invalid: "无法应用此模板", "Couldn't apply this template";
     batch_scan: "正在检查已有名称", "Checking existing names";
@@ -54,6 +54,7 @@ texts! {
     batch_probe_failed: "无法探测", "Probe failed";
     batch_ready: "可下载", "Ready";
     batch_path_too_long: "目标路径过长", "Target path too long";
+    sizes_probing: "正在获取大小…", "Getting sizes…";
     act_download: "下载", "Download";
     act_later: "稍后下载", "Download later";
     act_cancel: "取消", "Cancel";
@@ -306,6 +307,13 @@ impl Lang {
         match self {
             Lang::Zh => format!("下载 {n} 个文件"),
             Lang::En => format!("Download {n} files"),
+        }
+    }
+
+    pub fn sizes_total(self, size: &str) -> String {
+        match self {
+            Lang::Zh => format!("共 {size}"),
+            Lang::En => format!("{size} in all"),
         }
     }
 

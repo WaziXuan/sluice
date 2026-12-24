@@ -13,6 +13,7 @@ use sluice_core::{
 };
 
 use crate::backend::{Backend, Incoming, ReplyError, Sequencer, WorkerMsg};
+use crate::batch::ProbeResult;
 use crate::i18n::Lang;
 use crate::model::{self, Filter, Op, ProxyForm, Selection, Sort};
 use crate::play::Play;
@@ -68,6 +69,8 @@ pub enum Intent {
     Plugin,
     /// What a plugin makes of the link in the new-download dialog.
     Resolve,
+    /// How large a link of the batch dialog is.
+    Size,
     /// Sites a plugin asked for were approved; its link is tried again.
     Allow,
     /// Something the small window does before it closes.
@@ -663,6 +666,9 @@ impl App {
                 if let Some(p) = &mut self.new_panel {
                     p.probe_seq = None;
                     p.probed.clear();
+                    if let Some(batch) = &mut p.batch {
+                        batch.forget_sizes();
+                    }
                 }
                 self.plugins.scripts.on_error(None);
                 if let Some(r) = &mut self.relink {
@@ -761,6 +767,15 @@ impl App {
 
     fn on_probe(&mut self, seq: u64, result: Result<ProbeInfo, String>) {
         self.pending.remove(&seq);
+        let size = match &result {
+            Ok(ProbeInfo { total, .. }) => total.map_or(ProbeResult::Unknown, ProbeResult::Size),
+            Err(_) => ProbeResult::Failed,
+        };
+        if let Some(batch) = self.new_panel.as_mut().and_then(|p| p.batch.as_mut())
+            && batch.on_size(seq, size)
+        {
+            return;
+        }
         let Some(p) = self.new_panel.as_mut().filter(|p| p.probe_seq == Some(seq)) else {
             return;
         };
@@ -784,6 +799,7 @@ impl App {
         };
         match result {
             result if matches!(intent, Intent::Resolve) => self.on_resolved(seq, result),
+            Err(_) if intent == Intent::Size => self.on_probe(seq, Err(String::new())),
             Err(e) if self.probing(seq) => {
                 // A site that turns us away may only want a sign-in, so offer the fields.
                 let refused = e.kind == ErrorKind::LinkExpired;
@@ -895,7 +911,7 @@ impl App {
             Intent::Add => self.lang.err_add(),
             Intent::Settings => self.lang.err_save(),
             Intent::Tune => self.lang.err_tune(),
-            Intent::Bridge | Intent::Update | Intent::Resolve => return,
+            Intent::Bridge | Intent::Update | Intent::Resolve | Intent::Size => return,
             Intent::Plugin | Intent::Allow => "",
             Intent::Other => "",
         };
@@ -1096,7 +1112,7 @@ impl App {
             p.dir = Some(folder);
         }
         if p.batch.is_some() {
-            return;
+            return self.tick_sizes();
         }
         let Some(at) = p.probe_at else {
             return;
@@ -1137,6 +1153,28 @@ impl App {
                 seq,
                 Ok(crate::demo::demo_probe("lecture-08-networking.mp4")),
             );
+        }
+    }
+
+    /// Asks how large the links of the batch dialog are.
+    fn tick_sizes(&mut self) {
+        let Some(p) = self.new_panel.as_mut().filter(|_| self.connected) else {
+            return;
+        };
+        let wanted = p.batch.as_mut().map(|b| b.wanted()).unwrap_or_default();
+        for (number, link) in wanted {
+            let Some(request) = self.new_panel.as_ref().map(|p| p.request(&link)) else {
+                return;
+            };
+            let seq = self.request(Command::Probe { request }, Intent::Size);
+            if let Some(batch) = self.new_panel.as_mut().and_then(|p| p.batch.as_mut()) {
+                batch.asked(seq, number);
+            }
+            if self.demo {
+                let mut info = crate::demo::demo_probe("");
+                info.total = Some(number as u64 * 37_000_000);
+                self.on_probe(seq, Ok(info));
+            }
         }
     }
 
