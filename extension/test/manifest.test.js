@@ -48,6 +48,13 @@ test('manifest: MV3, exact permission set, fixed key, files exist', () => {
   for (const ref of refs) assert.ok(files.has(ref), `missing ${ref}`);
 });
 
+test('the store package holds every file the extension runs on', () => {
+  const script = fs.readFileSync(path.join(root, '../scripts/package-webstore.py'), 'utf8');
+  const packed = script.match(/FILES = """([\s\S]*?)"""/)[1].trim().split(/\s+/);
+  const needed = walk('.').filter((f) => !f.startsWith('test/') && !f.endsWith('.md') && f !== 'manifest.json');
+  assert.deepEqual(packed.sort(), needed.sort());
+});
+
 test('locales: zh_CN and en define the same keys and every used msg key exists', () => {
   const zh = readJson('_locales/zh_CN/messages.json');
   const en = readJson('_locales/en/messages.json');
