@@ -607,6 +607,8 @@ async fn run_piece(
 /// Moves the finished `.part` to the target name without ever replacing an existing
 /// file: if the target exists, `name (2).ext` is used instead.
 pub(crate) fn place_finished(part: &Path, target: &Path) -> Result<PathBuf> {
+    // The service tries again and logs it: some drives have no place for the mark.
+    let _ = sluice_core::motw::mark(part);
     let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
     let base = target
         .file_name()

@@ -6,6 +6,7 @@ pub mod engine;
 pub mod error;
 pub mod limiter;
 pub mod logo;
+pub mod motw;
 pub mod note;
 pub mod protocol;
 pub mod regrow;

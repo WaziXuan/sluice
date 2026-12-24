@@ -11,7 +11,6 @@ mod host_file;
 mod journal;
 mod launcher;
 mod logs;
-mod motw;
 mod ndm;
 mod notify;
 mod paths;

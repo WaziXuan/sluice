@@ -26,7 +26,7 @@ use crate::launcher::WindowLauncher;
 use crate::logs::Log;
 use crate::ndm::{self, Bridge};
 use crate::update::{Around, Updater};
-use crate::{motw, notify, tray_win};
+use crate::{notify, tray_win};
 
 /// Time allowed for `manager.shutdown()` after a quit or session-end message.
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
@@ -677,7 +677,7 @@ fn mark_finished(path: &std::path::Path, log: &Arc<Log>) {
     let path = path.to_path_buf();
     let log = Arc::clone(log);
     tokio::spawn(async move {
-        let outcome = tokio::task::spawn_blocking(move || motw::mark(&path)).await;
+        let outcome = tokio::task::spawn_blocking(move || sluice_core::motw::mark(&path)).await;
         match outcome {
             Ok(Ok(())) => {}
             Ok(Err(err)) => log.warn(&format!("cannot write the zone marker: {err}")),

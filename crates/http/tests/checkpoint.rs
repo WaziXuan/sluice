@@ -205,3 +205,29 @@ async fn without_a_way_to_claim_the_file_nothing_starts() {
         assert!(common::other_files(dir.path(), &[]).is_empty());
     }
 }
+
+/// Sluice may be ended the moment after a file got its name.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_file_has_the_mark_of_the_web_at_once() {
+    let server = start_server().await;
+    for (path, ranges) in [("/parts.bin", true), ("/whole.bin", false)] {
+        server.set(
+            path,
+            Route {
+                body: pattern(MIB, 3),
+                ranges,
+                ..Route::default()
+            },
+        );
+        let url = server.url(path);
+        let engine = engine();
+        let info = probe(&engine, &url).await.expect("probe");
+        let dir = temp_dir();
+        let run = RunHarness::new();
+        let target = dir.path().join("a.exe");
+        let done = run.run(&engine, job(&url, &info, &target, 4)).await;
+        let mark = sluice_core::motw::read(&done.expect("done").path);
+        assert_eq!(mark.as_deref(), Some(sluice_core::motw::CONTENT));
+    }
+}
