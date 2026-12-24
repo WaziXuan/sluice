@@ -140,26 +140,36 @@ impl MediaPlaylist {
         self.pieces.iter().any(|piece| piece.map.is_some())
     }
 
-    /// Digest of the piece addresses without their query strings (plus maps and
-    /// keys, so a change in encryption restarts too). A changed fingerprint means
-    /// the old pieces cannot be reused.
+    /// Digest of what the playlist is made of: names, lengths, order and encryption of
+    /// the pieces. Hosts, folders and queries change with every signed link, so they are
+    /// left out. Another fingerprint means that stored pieces cannot be used.
     pub fn fingerprint(&self) -> String {
+        self.digest(|url| file_name(url).to_owned())
+    }
+
+    /// Digest that covers the whole addresses too, but for their queries. With the same
+    /// one, stored pieces need no other proof.
+    pub fn addresses(&self) -> String {
+        self.digest(safe_url_of)
+    }
+
+    fn digest(&self, address: impl Fn(&Url) -> String) -> String {
         let mut hasher = Fnv128::new();
         hasher.write_u64(self.media_sequence);
         for map in &self.maps {
             hasher.write_str("map");
-            hasher.write_str(&safe_url_of(&map.uri));
+            hasher.write_str(&address(&map.uri));
             hasher.write_range(map.byte_range);
             hasher.write_u64(map.key.map_or(u64::MAX, |k| k as u64));
         }
         for key in &self.keys {
             hasher.write_str("key");
-            hasher.write_str(&safe_url_of(&key.uri));
+            hasher.write_str(&address(&key.uri));
             hasher.write_opt_iv(key.iv);
         }
         for piece in &self.pieces {
             hasher.write_str("p");
-            hasher.write_str(&safe_url_of(&piece.uri));
+            hasher.write_str(&address(&piece.uri));
             hasher.write_u64(piece.duration.to_bits());
             hasher.write_range(piece.byte_range);
             hasher.write_u64(piece.map.map_or(u64::MAX, |m| m as u64));
@@ -168,6 +178,10 @@ impl MediaPlaylist {
         }
         hasher.finish()
     }
+}
+
+fn file_name(url: &Url) -> &str {
+    url.path().rsplit('/').next().unwrap_or_default()
 }
 
 pub(crate) struct Fnv128(u128);
@@ -1282,12 +1296,18 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_ignores_queries_but_not_addresses() {
+    fn fingerprint_ignores_hosts_folders_and_queries_but_not_names() {
         let a = media("#EXTM3U\n#EXTINF:1,\na.ts?token=one\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n");
         let b = media("#EXTM3U\n#EXTINF:1,\na.ts?token=two\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n");
         let c = media("#EXTM3U\n#EXTINF:1,\na.ts\n#EXTINF:1,\nc.ts\n#EXT-X-ENDLIST\n");
+        let d = media(
+            "#EXTM3U\n#EXTINF:1,\nhttp://cdn2.test/x1/a.ts\n#EXTINF:1,\n/x2/b.ts\n#EXT-X-ENDLIST\n",
+        );
         assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.fingerprint(), d.fingerprint());
         assert_ne!(a.fingerprint(), c.fingerprint());
+        assert_eq!(a.addresses(), b.addresses());
+        assert_ne!(a.addresses(), d.addresses());
         assert_eq!(a.fingerprint().len(), 32);
         assert!(!a.fingerprint().contains("token"));
         let keyed = media(

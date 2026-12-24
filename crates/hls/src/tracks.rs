@@ -17,7 +17,6 @@ pub(crate) fn variant_id(index: usize, version: &str) -> String {
 }
 
 pub(crate) struct Selection<'a> {
-    pub index: usize,
     pub variant: &'a MasterVariant,
     pub track: Option<&'a MediaEntry>,
     pub explicit: bool,
@@ -57,7 +56,6 @@ pub(crate) fn select<'a>(
         None => (automatic, false),
     };
     Ok(Selection {
-        index,
         variant,
         track,
         explicit: explicit_track.is_some(),
@@ -140,23 +138,11 @@ pub(crate) fn external_audio<'a>(
 }
 
 // The selected rendition is part of the checkpoint even when two playlists
-// reference the same pieces. Store only a digest of the selection.
-pub(crate) fn checkpoint_scope(
-    master: &Url,
-    index: usize,
-    variant: &MasterVariant,
-    track: Option<&MediaEntry>,
-) -> String {
+// reference the same pieces. Its addresses are not: they change with signed links.
+pub(crate) fn checkpoint_scope(variant: &MasterVariant, track: Option<&MediaEntry>) -> String {
     let mut digest = Fnv128::new();
-    digest.write_str(master.as_str());
-    digest.write_u64(index as u64);
-    digest.write_str(variant.uri.as_str());
     digest.write_u64(variant.bandwidth);
-    for field in [
-        variant.audio_group.as_ref(),
-        variant.subtitle_group.as_ref(),
-        variant.codecs.as_ref(),
-    ] {
+    for field in [variant.audio_group.as_ref(), variant.codecs.as_ref()] {
         digest.write_str(field.map_or("", String::as_str));
     }
     if let Some((width, height)) = variant.resolution {
@@ -167,7 +153,7 @@ pub(crate) fn checkpoint_scope(
         digest.write_str("audio");
         digest.write_str(track.name.as_deref().unwrap_or(""));
         digest.write_str(track.language.as_deref().unwrap_or(""));
-        digest.write_str(track.uri.as_ref().map_or("", Url::as_str));
+        digest.write_u64(u64::from(track.uri.is_some()));
     }
     digest.finish()
 }

@@ -292,21 +292,65 @@ pub async fn fetch_bytes(
     what: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<Fetched> {
-    let mut map = header_map(headers);
-    // Ask for the raw bytes: a client with decompression enabled would
-    // otherwise decode bodies and break offsets and piece sizes.
+    let map = raw_header_map(headers);
+    let safe = safe_url_of(url);
+    with_retries(cancel, || {
+        fetch_once(client, url, &map, &safe, limit, what, cancel)
+    })
+    .await
+}
+
+/// The size of what is at `url`, as the server says it.
+pub async fn remote_size(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &[(String, String)],
+    cancel: &CancellationToken,
+) -> Result<Option<u64>> {
+    let mut map = raw_header_map(headers);
     map.insert(
-        reqwest::header::ACCEPT_ENCODING,
-        reqwest::header::HeaderValue::from_static("identity"),
+        reqwest::header::RANGE,
+        HeaderValue::from_static("bytes=0-0"),
     );
     let safe = safe_url_of(url);
+    let response = with_retries(Some(cancel), || {
+        send(client, url, &map, &safe, Some(cancel))
+    })
+    .await?;
+    let name = match response.status().as_u16() {
+        206 => "content-range",
+        _ => "content-length",
+    };
+    let value = header_string(response.headers(), name);
+    // "bytes 0-0/1234", or the number alone.
+    Ok(value.and_then(|value| value.rsplit('/').next()?.trim().parse().ok()))
+}
+
+/// Asks for the raw bytes: a client with decompression enabled would
+/// otherwise decode bodies and break offsets and piece sizes.
+fn raw_header_map(headers: &[(String, String)]) -> HeaderMap {
+    let mut map = header_map(headers);
+    map.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    map
+}
+
+async fn with_retries<T, F>(
+    cancel: Option<&CancellationToken>,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T>
+where
+    F: Future<Output = std::result::Result<T, AttemptFail>>,
+{
     let mut failures: u32 = 0;
     loop {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled_error());
         }
-        match fetch_once(client, url, &map, &safe, limit, what, cancel).await {
-            Ok(fetched) => return Ok(fetched),
+        match attempt().await {
+            Ok(value) => return Ok(value),
             Err(fail) if fail.retryable => {
                 failures += 1;
                 if failures >= MAX_ATTEMPTS {
@@ -323,6 +367,34 @@ pub async fn fetch_bytes(
     }
 }
 
+/// One request; anything but a success is an error.
+async fn send(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &HeaderMap,
+    safe: &str,
+    cancel: Option<&CancellationToken>,
+) -> std::result::Result<reqwest::Response, AttemptFail> {
+    let send = client.get(url.clone()).headers(headers.clone()).send();
+    let resp = match cancel {
+        Some(token) => tokio::select! {
+            _ = token.cancelled() => return Err(AttemptFail::cancelled()),
+            result = send => result,
+        },
+        None => send.await,
+    };
+    let resp = resp.map_err(|e| AttemptFail::from_reqwest(e, safe))?;
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        return Ok(resp);
+    }
+    Err(AttemptFail {
+        error: status_error(status, safe),
+        retryable: status == 429 || (500..=599).contains(&status),
+        retry_after: retry_after_from_headers(resp.headers()),
+    })
+}
+
 async fn fetch_once(
     client: &reqwest::Client,
     url: &Url,
@@ -332,28 +404,7 @@ async fn fetch_once(
     what: &str,
     cancel: Option<&CancellationToken>,
 ) -> std::result::Result<Fetched, AttemptFail> {
-    let send = client.get(url.clone()).headers(headers.clone()).send();
-    let resp = match cancel {
-        Some(token) => tokio::select! {
-            _ = token.cancelled() => return Err(AttemptFail::cancelled()),
-            result = send => result,
-        },
-        None => send.await,
-    };
-    let resp = match resp {
-        Ok(resp) => resp,
-        Err(e) => return Err(AttemptFail::from_reqwest(e, safe)),
-    };
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        let retry_after = retry_after_from_headers(resp.headers());
-        let retryable = status == 429 || (500..=599).contains(&status);
-        return Err(AttemptFail {
-            error: status_error(status, safe),
-            retryable,
-            retry_after,
-        });
-    }
+    let resp = send(client, url, headers, safe, cancel).await?;
     let final_url = resp.url().clone();
     let content_type = header_string(resp.headers(), "content-type");
     let etag = header_string(resp.headers(), "etag");

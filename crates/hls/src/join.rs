@@ -257,7 +257,8 @@ async fn concat_inner(files: &[PathBuf], tmp: &Path, cancel: &CancellationToken)
 
 /// Formats a downloaded file may turn out to be. Never a playlist: that could name
 /// other files of this computer.
-const FILE_FORMATS: &str = "mov,matroska,webm,mpegts,mpeg,avi,flv,asf,mp3,aac,ac3,eac3,ogg,flac,wav";
+const FILE_FORMATS: &str =
+    "mov,matroska,webm,mpegts,mpeg,avi,flv,asf,mp3,aac,ac3,eac3,ogg,flac,wav";
 
 /// What a playlist of our own may lead to.
 const PIECE_FORMATS: &str = "hls,mpegts,mov,aac,mp3,ac3,eac3";

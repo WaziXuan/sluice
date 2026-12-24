@@ -937,7 +937,7 @@ async fn cancellation_returns_within_two_seconds_and_resume_skips_done_pieces() 
 }
 
 #[tokio::test]
-async fn changed_fingerprint_starts_over_and_never_joins_old_pieces() {
+async fn changed_fingerprint_neither_joins_nor_removes_old_pieces() {
     let server = TestServer::start().await;
     let first = pattern(1000, 500);
     let second = pattern(1200, 501);
@@ -969,7 +969,21 @@ async fn changed_fingerprint_starts_over_and_never_joins_old_pieces() {
     );
     std::fs::write(part_dir.join(".sluice-owner"), job.id.0.to_string()).expect("owner");
     let parts = job_context(None);
-    let outcome = run_job(&engine(None), job, parts).await.expect("run");
+    let error = run_job(&engine(None), job, parts).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::RemoteChanged);
+    assert_eq!(
+        std::fs::read(part_dir.join("piece_000000.seg")).expect("kept"),
+        b"stale"
+    );
+    assert!(!target.exists() && !target.with_extension("ts").exists());
+
+    // Without a checkpoint nothing in the folder counts.
+    let url = server.url("/fp/list.m3u8");
+    let job = make_job(&url, vec![], dir.path(), "fp.mp4", 2, false, None, None);
+    let before = server.seen().len();
+    let outcome = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect("run");
     let mut expected = first.as_ref().to_vec();
     expected.extend_from_slice(&second);
     assert_eq!(std::fs::read(&outcome.path).expect("read"), expected);
@@ -977,6 +991,7 @@ async fn changed_fingerprint_starts_over_and_never_joins_old_pieces() {
     let fetched: Vec<_> = server
         .seen()
         .into_iter()
+        .skip(before)
         .filter(|s| s.path.starts_with("/fp/") && s.path.ends_with(".ts"))
         .map(|s| s.path)
         .collect();
@@ -2343,6 +2358,181 @@ async fn a_piece_that_is_a_playlist_opens_no_other_file() {
                 let _ = run_job(&engine(Some(ffmpeg.clone())), job, job_context(None)).await;
                 assert!(!holds(dir.path(), &canary), "{list} {sound_only} {piece}");
             }
+        }
+    }
+}
+
+/// Serves a video of six pieces at `/{folder}/`, the addresses of the pieces starting
+/// with `prefix`. Those from `missing` on are not there.
+fn serve_video(server: &TestServer, folder: &str, prefix: &str, seed: u64, missing: u64) {
+    let mut list = String::from("#EXTM3U\n");
+    for index in 0..6 {
+        list.push_str(&format!("#EXTINF:1,\n{prefix}s{index}.ts?sig={folder}\n"));
+        let body = pattern(3000 + (seed * 7 + index) as usize, seed * 100 + index);
+        let status = if index < missing { 200 } else { 404 };
+        let there = Route {
+            status,
+            ..route(body)
+        };
+        server.set(&format!("/{folder}/s{index}.ts"), there);
+    }
+    list.push_str("#EXT-X-ENDLIST\n");
+    server.set(&format!("/{folder}/list.m3u8"), route(list));
+}
+
+fn whole_video(seed: u64) -> Vec<u8> {
+    (0..6)
+        .flat_map(|index| pattern(3000 + (seed * 7 + index) as usize, seed * 100 + index))
+        .collect()
+}
+
+/// Runs a download that stops after four pieces and returns its checkpoint.
+async fn stopped_after_four(url: &str, dir: &std::path::Path) -> serde_json::Value {
+    let job = make_job(url, vec![], dir, "v.mp4", 1, false, None, None);
+    let parts = job_context(None);
+    let sink = parts.sink.clone();
+    run_job(&engine(None), job, parts).await.unwrap_err();
+    let checkpoint = sink.last().expect("checkpoint");
+    assert_eq!(checkpoint["done"], serde_json::json!([0, 1, 2, 3]));
+    checkpoint
+}
+
+fn piece_paths(server: &TestServer, from: usize) -> Vec<String> {
+    let seen = server.seen().into_iter().skip(from);
+    let whole = seen.filter(|r| {
+        !r.headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+    });
+    let mut paths: Vec<_> = whole
+        .filter_map(|r| r.path.split('?').next().map(str::to_owned))
+        .filter(|p| p.ends_with(".ts"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[tokio::test]
+async fn pieces_are_kept_when_only_tokens_and_hosts_change() {
+    let server = TestServer::start().await;
+    serve_video(&server, "one", "", 1, 4);
+    serve_video(&server, "two", "", 1, 6);
+    let master = |list: String| {
+        route(format!(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9,RESOLUTION=64x36\n{list}\n"
+        ))
+    };
+    server.set("/m1.m3u8", master("one/list.m3u8?sid=1".into()));
+    let elsewhere = server
+        .url("/two/list.m3u8?sid=2")
+        .replace("127.0.0.1", "localhost");
+    server.set("/m2.m3u8", master(elsewhere));
+    // A folder that changes, then a master with another token, folder and host.
+    for (first, second) in [
+        ("/one/list.m3u8?t=1", "/two/list.m3u8?t=2"),
+        ("/m1.m3u8?t=1", "/m2.m3u8?t=2"),
+    ] {
+        for relink in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut checkpoint = stopped_after_four(&server.url(first), dir.path()).await;
+            let url = server.url(second);
+            if relink {
+                checkpoint = engine(None)
+                    .preflight_relink(
+                        &RequestSpec::new(&url),
+                        None,
+                        &checkpoint,
+                        &Default::default(),
+                    )
+                    .await
+                    .expect("the same video");
+            }
+            let before = server.seen().len();
+            let job = make_job(
+                &url,
+                vec![],
+                dir.path(),
+                "v.mp4",
+                1,
+                false,
+                Some(checkpoint),
+                None,
+            );
+            let outcome = run_job(&engine(None), job, job_context(None))
+                .await
+                .expect("resume");
+            assert_eq!(std::fs::read(outcome.path).expect("read"), whole_video(1));
+            assert_eq!(piece_paths(&server, before), ["/two/s4.ts", "/two/s5.ts"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_video_with_the_same_names_is_not_mixed_in() {
+    let server = TestServer::start().await;
+    serve_video(&server, "one", "", 1, 4);
+    serve_video(&server, "two", "", 2, 6);
+    let dir = tempfile::tempdir().expect("dir");
+    let checkpoint = stopped_after_four(&server.url("/one/list.m3u8"), dir.path()).await;
+    let url = server.url("/two/list.m3u8");
+    let error = engine(None)
+        .check_relink(
+            &RequestSpec::new(&url),
+            None,
+            &checkpoint,
+            &Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::RemoteChanged);
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "v.mp4",
+        1,
+        false,
+        Some(checkpoint),
+        None,
+    );
+    let part = part_dir_for(&job.target);
+    let error = run_job(&engine(None), job, job_context(None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::RemoteChanged);
+    let saved = std::fs::read(part.join("piece_000003.seg")).expect("still there");
+    assert_eq!(saved, pattern(3010, 103).as_ref());
+}
+
+#[tokio::test]
+async fn a_checkpoint_of_the_last_version_goes_on_at_a_new_address() {
+    let server = TestServer::start().await;
+    serve_video(&server, "one", "", 1, 4);
+    serve_video(&server, "two", "", 1, 6);
+    serve_video(&server, "three", "", 3, 6);
+    serve_video(&server, "unsaid", "", 1, 6);
+    // One that does not say how long its files are.
+    for index in 0..6 {
+        let body = Route {
+            send_length: false,
+            ranges: false,
+            ..route(pattern(3000 + (7 + index) as usize, 100 + index))
+        };
+        server.set(&format!("/unsaid/s{index}.ts"), body);
+    }
+    for (folder, same) in [("two", true), ("unsaid", true), ("three", false)] {
+        let dir = tempfile::tempdir().expect("dir");
+        stopped_after_four(&server.url("/one/list.m3u8"), dir.path()).await;
+        let old = serde_json::json!({"v": 2, "fingerprint": "f:s", "done": [0, 1, 2, 3], "audio_done": []});
+        let url = server.url(&format!("/{folder}/list.m3u8"));
+        let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, Some(old), None);
+        let result = run_job(&engine(None), job, job_context(None)).await;
+        match result {
+            Ok(outcome) if same => {
+                assert_eq!(std::fs::read(outcome.path).expect("read"), whole_video(1));
+            }
+            Err(error) if !same => assert_eq!(error.kind, ErrorKind::RemoteChanged),
+            other => panic!("{folder}: {other:?}"),
         }
     }
 }
