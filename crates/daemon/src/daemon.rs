@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sluice_core::protocol::{Capture, Command, Event, Reply};
 use sluice_core::{
@@ -17,6 +17,7 @@ use sluice_manager::identity::{CaptureIntent, CaptureRequest, DuplicateOutcome};
 use sluice_plugin::{Registry, Tried};
 use sluice_store::Store;
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::args::Args;
@@ -25,6 +26,7 @@ use crate::journal::Journal;
 use crate::launcher::WindowLauncher;
 use crate::logs::Log;
 use crate::ndm::{self, Bridge};
+use crate::questions::Questions;
 use crate::update::{Around, Updater};
 use crate::{notify, tray_win};
 
@@ -32,6 +34,9 @@ use crate::{notify, tray_win};
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 /// Small pause so the `Quit` reply leaves the pipe before the server stops.
 const QUIT_REPLY_GRACE: Duration = Duration::from_millis(150);
+
+/// How often a question that is held back looks whether the desktop is free.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// The running tray icon, so notifications can reach it from anywhere.
 static TRAY: OnceLock<tray_win::TrayHandle> = OnceLock::new();
@@ -358,7 +363,7 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
     let mut events = manager.events();
     let mut state = WatchState::default();
     tokio::spawn(async move {
-        // Reconcile restored tasks: open confirm windows for AwaitingConfirm,
+        // Reconcile restored tasks: queue the questions for AwaitingConfirm,
         // and seed `finished_seen` with already-Done tasks so we do not re-notify them.
         if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
             state.awake.see_all(&tasks);
@@ -370,20 +375,30 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
                         state.finished_seen.insert(task.id);
                     }
                     TaskState::AwaitingConfirm => {
-                        handle_task_event(task, &windows, &log, &mut state, &live);
+                        state.confirm_opened.insert(task.id);
+                        state.questions.add(task.id, None);
                     }
                     _ => {}
                 }
             }
         }
+        let mut look_again = tokio::time::interval(LOOK_AGAIN);
+        look_again.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            match events.recv().await {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                _ = look_again.tick(), if !state.questions.is_empty() => {
+                    ask(&mut state.questions, &windows).await;
+                    continue;
+                }
+            };
+            match event {
                 Ok(Event::Task { task }) => {
                     state.awake.see(&task);
                     handle_task_event(*task, &windows, &log, &mut state, &live);
                 }
                 Ok(Event::Removed { id }) => {
-                    state.confirm_opened.remove(&id);
+                    state.no_question(id);
                     state.finished_seen.remove(&id);
                     state.under_way.remove(&id);
                     state.awake.forget(id);
@@ -408,8 +423,21 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
+            if std::mem::take(&mut state.new_question) {
+                ask(&mut state.questions, &windows).await;
+            }
         }
     });
+}
+
+/// Opens the questions that may open now.
+async fn ask(questions: &mut Questions, windows: &WindowLauncher) {
+    let Ok(desktop) = tokio::task::spawn_blocking(notify::Desktop::now).await else {
+        return;
+    };
+    while let Some(id) = questions.next(&desktop, Instant::now(), |id| windows.is_open(id)) {
+        windows.confirm(id);
+    }
 }
 
 /// The settings the service itself follows while it runs.
@@ -610,14 +638,24 @@ fn capture_sink(
 
 #[derive(Default)]
 struct WatchState {
-    /// Tasks whose confirm window was already opened this session.
+    /// Tasks whose question was opened or queued this session.
     confirm_opened: HashSet<TaskId>,
+    questions: Questions,
+    new_question: bool,
     /// Done tasks whose notification and zone marker were already handled.
     finished_seen: HashSet<TaskId>,
     /// Tasks that were on their way this session, so that their failure is news.
     under_way: HashSet<TaskId>,
     awake: Awake,
     journal: Journal,
+}
+
+impl WatchState {
+    fn no_question(&mut self, id: TaskId) {
+        if self.confirm_opened.remove(&id) {
+            self.questions.answered(id);
+        }
+    }
 }
 
 fn handle_task_event(
@@ -636,11 +674,12 @@ fn handle_task_event(
     match &task.state {
         TaskState::AwaitingConfirm => {
             if state.confirm_opened.insert(task.id) {
-                windows.confirm(task.id);
+                state.questions.add(task.id, Some(Instant::now()));
+                state.new_question = true;
             }
         }
         TaskState::Done => {
-            state.confirm_opened.remove(&task.id);
+            state.no_question(task.id);
             if !state.finished_seen.insert(task.id) {
                 return;
             }
@@ -657,7 +696,7 @@ fn handle_task_event(
             }
         }
         TaskState::Failed { error } => {
-            state.confirm_opened.remove(&task.id);
+            state.no_question(task.id);
             if state.under_way.remove(&task.id) {
                 if !live.progress.shows(task.id) {
                     let notify = live.notify_done.load(Ordering::SeqCst);
@@ -667,7 +706,7 @@ fn handle_task_event(
             }
         }
         _ => {
-            state.confirm_opened.remove(&task.id);
+            state.no_question(task.id);
         }
     }
 }

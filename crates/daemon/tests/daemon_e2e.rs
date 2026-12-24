@@ -1133,6 +1133,10 @@ async fn await_confirm_launches_the_window_next_to_the_daemon() {
     fs::copy(FAKE_WINDOW_EXE, &window_exe).expect("copy window");
     let window_log = home.path().join("window.log");
 
+    // A game is running.
+    let desktop = home.path().join("desktop");
+    fs::write(&desktop, "3").expect("desktop");
+
     let pipe = random_pipe("confirm");
     let mut command = Command::new(&daemon_exe);
     command
@@ -1140,6 +1144,7 @@ async fn await_confirm_launches_the_window_next_to_the_daemon() {
         .env("SLUICE_HOME", home.path())
         .env("SLUICE_PIPE", &pipe)
         .env("SLUICE_FAKE_WINDOW_LOG", &window_log)
+        .env("SLUICE_DESKTOP_STATE", format!("@{}", desktop.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1188,6 +1193,9 @@ async fn await_confirm_launches_the_window_next_to_the_daemon() {
     let awaiting = wait_for_state(&client, id, |s| matches!(s, TaskState::AwaitingConfirm)).await;
     assert_eq!(awaiting.state, TaskState::AwaitingConfirm);
 
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!window_log.exists(), "a window over the game");
+    fs::write(&desktop, "5").expect("desktop");
     let deadline = Instant::now() + Duration::from_secs(5);
     let launch = loop {
         if let Ok(text) = fs::read_to_string(&window_log)

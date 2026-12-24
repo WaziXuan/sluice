@@ -14,6 +14,7 @@ mod logs;
 mod ndm;
 mod notify;
 mod paths;
+mod questions;
 mod release;
 mod swap;
 mod tools;
