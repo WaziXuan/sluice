@@ -1,7 +1,13 @@
 //! File names taken from untrusted server input: cleaning, Content-Disposition,
 //! URL path fallback and extension guessing from Content-Type.
 
+use base64::{
+    Engine as _, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
+use encoding_rs::{Encoding, GBK};
 use percent_encoding::percent_decode_str;
+use sluice_core::names::without_tricks;
 use url::Url;
 
 const FALLBACK_NAME: &str = "download";
@@ -12,7 +18,7 @@ const MAX_EXT_CHARS: usize = 16;
 /// inside the chosen folder. Never returns an empty string or a path.
 ///
 /// Rules (docs/DESIGN.md, section 3): path separators, drive letters, `..`, control characters,
-/// characters Windows forbids, trailing dots and spaces and reserved device names are
+/// hidden marks, characters Windows forbids, trailing dots and spaces and reserved device names are
 /// all removed or replaced; long names are shortened while keeping the extension.
 pub fn clean_file_name(raw: &str) -> String {
     sanitize(raw).unwrap_or_else(|| FALLBACK_NAME.to_string())
@@ -23,7 +29,7 @@ pub fn clean_file_name(raw: &str) -> String {
 pub(crate) fn sanitize(raw: &str) -> Option<String> {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let mut name = String::with_capacity(last.len());
-    for ch in last.chars() {
+    for ch in without_tricks(last).chars() {
         let code = ch as u32;
         if code < 0x20 || code == 0x7f {
             continue;
@@ -108,20 +114,17 @@ fn is_reserved(name: &str) -> bool {
     false
 }
 
-/// `name (n).ext` for n >= 2; `name` itself for 1. Keeps the last extension.
+/// `name (n).ext` for n >= 2; `name` itself for 1. Keeps the last extension. The name is
+/// that of the task, cleaned long ago, and stays as it is.
 pub(crate) fn numbered_name(name: &str, n: u64) -> String {
-    let cleaned = clean_file_name(name);
     if n <= 1 {
-        return cleaned;
+        return name.to_string();
     }
-    let (stem, ext) = match cleaned.rfind('.') {
-        Some(idx) if idx > 0 && !cleaned[idx + 1..].is_empty() => {
-            (&cleaned[..idx], &cleaned[idx..])
-        }
-        _ => (cleaned.as_str(), ""),
+    let (stem, ext) = match name.rfind('.') {
+        Some(idx) if idx > 0 && !name[idx + 1..].is_empty() => name.split_at(idx),
+        _ => (name, ""),
     };
-    let candidate = format!("{stem} ({n}){ext}");
-    sanitize(&candidate).unwrap_or_else(|| format!("{FALLBACK_NAME} ({n})"))
+    format!("{stem} ({n}){ext}")
 }
 
 /// Candidate names for a finished download: `name`, then `name (2).ext`, `name (3).ext`
@@ -239,8 +242,7 @@ fn url_file_name(url: &Url) -> Option<String> {
 }
 
 /// Extracts the file name from a `Content-Disposition` header value.
-/// `filename*` wins over `filename`; raw header bytes are decoded as UTF-8 when valid
-/// (servers often send UTF-8 there) and as Latin-1 otherwise.
+/// `filename*` wins over `filename`; see `decode_header_bytes` for raw header bytes.
 pub(crate) fn disposition_file_name(raw: &[u8]) -> Option<String> {
     let text = decode_header_bytes(raw);
     let params = split_params(&text);
@@ -258,7 +260,7 @@ pub(crate) fn disposition_file_name(raw: &[u8]) -> Option<String> {
         .iter()
         .rev()
         .find(|(key, _)| key == "filename")
-        .map(|(_, value)| value.clone())
+        .map(|(_, value)| unescape(value.clone()))
         .filter(|value| !value.is_empty())
 }
 
@@ -328,34 +330,94 @@ fn unquote(text: &str) -> String {
     out
 }
 
+/// Bytes in an encoding nobody named: UTF-8, else Chinese when it looks like it, else
+/// Latin-1.
 fn decode_header_bytes(raw: &[u8]) -> String {
     match std::str::from_utf8(raw) {
         Ok(text) => text.to_string(),
-        Err(_) => latin1(raw),
+        Err(_) => common_gbk(raw).unwrap_or_else(|| latin1(raw)),
     }
 }
 
+/// Text in GBK. An accented letter and the one after it can also be read as a Chinese
+/// character, but hardly ever as a common one, whose bytes are both above 0xA0.
+fn common_gbk(raw: &[u8]) -> Option<String> {
+    let text = strictly(GBK, raw)?;
+    let common = text.chars().any(|c| {
+        let one = c.to_string();
+        let (bytes, _, _) = GBK.encode(&one);
+        bytes.len() == 2 && bytes[1] > 0xA0
+    });
+    common.then_some(text)
+}
+
+fn strictly(encoding: &'static Encoding, bytes: &[u8]) -> Option<String> {
+    encoding
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .map(|text| text.into_owned())
+}
+
 fn decode_charset(charset: &str, bytes: &[u8]) -> String {
-    let cs = charset.trim().to_ascii_lowercase();
-    match cs.as_str() {
-        "utf-8" | "utf8" => match std::str::from_utf8(bytes) {
-            Ok(text) => text.to_string(),
-            Err(_) => latin1(bytes),
-        },
-        "iso-8859-1" | "iso8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252"
-        | "us-ascii" | "ascii" => {
-            // Servers often label UTF-8 bytes as Latin-1; when the bytes form valid
-            // non-ASCII UTF-8, that is far more likely the intended text.
-            if let Ok(text) = std::str::from_utf8(bytes)
-                && !text.is_ascii()
-            {
-                return text.to_string();
-            }
-            latin1(bytes)
-        }
-        _ => decode_header_bytes(bytes),
+    // Servers often put another label on UTF-8; bytes that form valid non-ASCII UTF-8 are
+    // far more likely that.
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && !text.is_ascii()
+    {
+        return text.to_string();
+    }
+    match charset.trim().to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" | "iso-8859-1" | "iso8859-1" | "latin1" | "latin-1" | "windows-1252"
+        | "cp1252" | "us-ascii" | "ascii" => latin1(bytes),
+        other => Encoding::for_label(other.as_bytes())
+            .and_then(|encoding| strictly(encoding, bytes))
+            .unwrap_or_else(|| decode_header_bytes(bytes)),
     }
 }
+
+/// A plain `filename=` that is escaped although it should not be: as in a mail header
+/// (RFC 2047), or as in an address.
+fn unescape(value: String) -> String {
+    if let Some(text) = decode_words(&value) {
+        return text;
+    }
+    match percent_decode_str(&value).decode_utf8() {
+        Ok(text) => text.into_owned(),
+        Err(_) => value,
+    }
+}
+
+/// `=?charset?B?...?=` or `=?charset?Q?...?=`, one or more; `None` for anything else.
+fn decode_words(value: &str) -> Option<String> {
+    // Neighbours are joined before decoding: a character can be cut in two.
+    let mut words: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let mut parts = rest.strip_prefix("=?")?.splitn(3, '?');
+        let (charset, encoding) = (parts.next()?, parts.next()?);
+        let (text, after) = parts.next()?.split_once("?=")?;
+        let bytes = match encoding {
+            "B" | "b" => FORGIVING.decode(text).ok()?,
+            "Q" | "q" => {
+                let escaped = text.replace('%', "%25").replace('_', " ").replace('=', "%");
+                percent_decode_str(&escaped).collect()
+            }
+            _ => return None,
+        };
+        match words.last_mut() {
+            Some((same, all)) if same.eq_ignore_ascii_case(charset) => all.extend(bytes),
+            _ => words.push((charset, bytes)),
+        }
+        rest = after.trim_start();
+    }
+    let decoded = words.iter().map(|(set, bytes)| decode_charset(set, bytes));
+    Some(decoded.collect::<String>()).filter(|text| !text.is_empty())
+}
+
+/// Base64 with or without the padding.
+const FORGIVING: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&byte| byte as char).collect()
@@ -390,6 +452,8 @@ mod tests {
             ("a..b.txt", "a.b.txt"),
             ("中文 文件.mp4", "中文 文件.mp4"),
             ("trailing. ", "trailing"),
+            ("invoice\u{202E}fdp.exe", "invoicefdp.exe"),
+            ("report.pdf                    .exe", "report.pdf .exe"),
         ];
         for (input, expected) in cases {
             assert_eq!(
@@ -424,7 +488,36 @@ mod tests {
                 Some("hello world.txt"),
             ),
             ("attachment; filename=plain.txt", Some("plain.txt")),
-            ("attachment; filename=\"a%20b.txt\"", Some("a%20b.txt")),
+            ("attachment; filename=\"a%20b.txt\"", Some("a b.txt")),
+            (
+                "attachment; filename=\"%E6%B5%8B%E8%AF%95.zip\"",
+                Some("测试.zip"),
+            ),
+            // Not UTF-8 when decoded, so it was meant as it is.
+            ("attachment; filename=\"5%B2.txt\"", Some("5%B2.txt")),
+            ("attachment; filename=\"100% a.txt\"", Some("100% a.txt")),
+            (
+                "attachment; filename*=GBK''%B2%E2%CA%D4.zip",
+                Some("测试.zip"),
+            ),
+            (
+                "attachment; filename*=Big5''%B4%FA%B8%D5.zip",
+                Some("測試.zip"),
+            ),
+            (
+                "attachment; filename=\"=?UTF-8?B?5rWL6K+VLnppcA==?=\"",
+                Some("测试.zip"),
+            ),
+            (
+                "attachment; filename=\"=?gb2312?Q?=B2=E2_=CA=D4?= =?gb2312?q?.zip?=\"",
+                Some("测 试.zip"),
+            ),
+            // One character cut in two.
+            (
+                "attachment; filename=\"=?utf-8?Q?=E6=B5?= =?utf-8?Q?=8B.zip?=\"",
+                Some("测.zip"),
+            ),
+            ("attachment; filename=\"=?x?B?.zip\"", Some("=?x?B?.zip")),
             ("inline", None),
             ("attachment; filename=\"\"", None),
             (
@@ -454,6 +547,11 @@ mod tests {
         );
         let latin = b"attachment; filename=\"caf\xe9.txt\"";
         assert_eq!(disposition_file_name(latin).as_deref(), Some("café.txt"));
+        // Two bytes that could also be one Chinese character.
+        let latin = b"attachment; filename=\"caf\xe9s.txt\"";
+        assert_eq!(disposition_file_name(latin).as_deref(), Some("cafés.txt"));
+        let gbk = b"attachment; filename=\"\xb2\xe2\xca\xd4.zip\"";
+        assert_eq!(disposition_file_name(gbk).as_deref(), Some("测试.zip"));
     }
 
     #[test]
@@ -462,7 +560,7 @@ mod tests {
         assert_eq!(numbered_name("a.mp4", 2), "a (2).mp4");
         assert_eq!(numbered_name("a.tar.gz", 2), "a.tar (2).gz");
         assert_eq!(numbered_name("a", 3), "a (3)");
-        assert_eq!(numbered_name("../../a.mp4", 2), "a (2).mp4");
+        assert_eq!(numbered_name("a..b.mp4", 2), "a..b (2).mp4");
     }
 
     #[test]

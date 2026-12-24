@@ -2,7 +2,10 @@
 //! streams the body into the writer thread.
 //! Classifies failures as retry, fatal or cancelled.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 
 use bytes::BytesMut;
 use reqwest::header::HeaderValue;
@@ -20,6 +23,9 @@ use crate::writer::WriterHandle;
 pub(crate) enum Failure {
     Cancelled,
     Fatal(Error),
+    /// The server does not want this connection. Either it allows no more of them, or the
+    /// link is no longer valid; only whether others still get data can tell.
+    Refused(Error),
     Retry {
         err: Error,
         reduce: bool,
@@ -30,9 +36,15 @@ pub(crate) enum Failure {
 /// A connection that delivers nothing for this long is replaced, if other connections
 /// have run out of work: one stuck piece must not hold up a finished file.
 const STALL: Duration = Duration::from_secs(5);
-// Keep each batch smaller than the smallest possible half of a split piece.
 const WRITE_BATCH: usize = 128 * 1024;
+/// Far apart, small writes keep a hard disk busy with moving its head.
+const MAX_WRITE_BATCH: usize = 1024 * 1024;
 const MAX_BATCH_DELAY: Duration = Duration::from_millis(25);
+/// So long may every connection be refused after some have worked: a server can count one
+/// that has just ended for a moment longer.
+const REFUSED_AFTER_WORK: Duration = Duration::from_secs(2);
+/// The same while none has worked yet, but some are still waiting for an answer.
+const REFUSED_AT_START: Duration = Duration::from_millis(500);
 
 /// The connection budget for range requests; shrinks when the server pushes back, grows
 /// again afterwards and follows the user's choice while the download runs.
@@ -41,6 +53,16 @@ pub(crate) struct ConnectionLimiter {
     active: std::sync::atomic::AtomicUsize,
     notify: Notify,
     regrow: Regrow,
+    work: Mutex<Work>,
+}
+
+/// Which connections get data.
+#[derive(Default)]
+struct Work {
+    delivering: usize,
+    worked: bool,
+    /// Since when all connections are refused.
+    refused: Option<tokio::time::Instant>,
 }
 
 impl ConnectionLimiter {
@@ -50,7 +72,43 @@ impl ConnectionLimiter {
             active: std::sync::atomic::AtomicUsize::new(0),
             notify: Notify::new(),
             regrow: Regrow::new(allowed.max(1)),
+            work: Mutex::default(),
         }
+    }
+
+    fn work(&self) -> MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The server accepted a connection, which delivers until the result is dropped.
+    fn delivering(&self) -> Delivering<'_> {
+        let mut work = self.work();
+        work.delivering += 1;
+        work.worked = true;
+        work.refused = None;
+        Delivering(self)
+    }
+
+    /// The server refused a connection. `true` when that is final: nobody else gets data.
+    /// Otherwise the others go on, and this one waits until there is room.
+    pub(crate) fn refused(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let (delivering, last) = {
+            let mut work = self.work();
+            if work.delivering > 0 {
+                (work.delivering, false)
+            } else {
+                let since = *work.refused.get_or_insert_with(tokio::time::Instant::now);
+                let patience = match work.worked {
+                    true => REFUSED_AFTER_WORK,
+                    false if self.active.load(Ordering::Acquire) > 0 => REFUSED_AT_START,
+                    false => Duration::ZERO,
+                };
+                (0, since.elapsed() >= patience)
+            }
+        };
+        self.shrink_to(delivering);
+        last
     }
 
     /// The user changed the number of connections.
@@ -79,11 +137,15 @@ impl ConnectionLimiter {
     /// the limit actually changed, so a server pushing back adapts the pool instead
     /// of failing the task.
     pub(crate) fn shrink(&self) -> bool {
+        self.shrink_to(1)
+    }
+
+    fn shrink_to(&self, least: usize) -> bool {
         use std::sync::atomic::Ordering;
         self.regrow.refused();
         let mut current = self.allowed.load(Ordering::Acquire);
         loop {
-            if current <= 1 {
+            if current <= least.max(1) {
                 return false;
             }
             let next = current - 1;
@@ -129,6 +191,14 @@ impl ConnectionLimiter {
                 _ = &mut notified => {}
             }
         }
+    }
+}
+
+struct Delivering<'a>(&'a ConnectionLimiter);
+
+impl Drop for Delivering<'_> {
+    fn drop(&mut self) {
+        self.0.work().delivering -= 1;
     }
 }
 
@@ -231,16 +301,19 @@ pub(crate) async fn attempt_range(
         replaceable,
     )
     .await?;
+    let _delivering = limit.delivering();
+    let measured = shared.measure(index);
     let mut pos = start_pos;
     let mut pending = BytesMut::new();
     loop {
         let current_end = shared.end(index);
-        if pos >= current_end || permit.give_up_if_too_many() {
+        if pos >= current_end || permit.give_up_if_too_many() || measured.too_slow() {
             return Ok(());
         }
         // A writer acknowledgement also updates the segment map and progress
         // watch. Amortize that handoff across small HTTP/TLS reads. Keep the
         // original per-read rate limit and commit partial data before retrying.
+        let batch = batch_size(current_end - pos);
         let mut ended = None;
         let deadline = tokio::time::Instant::now() + MAX_BATCH_DELAY;
         let piece_bytes = loop {
@@ -274,14 +347,14 @@ pub(crate) async fn attempt_range(
                 _ = ctx.limiter.acquire(take as u64) => {}
             }
             let last = take as u64 == remaining;
-            if pending.is_empty() && (take >= WRITE_BATCH || last) {
+            if pending.is_empty() && (take >= batch || last) {
                 break bytes.slice(..take);
             }
             if pending.is_empty() {
                 pending.reserve(WRITE_BATCH);
             }
             pending.extend_from_slice(&bytes[..take]);
-            if pending.len() >= WRITE_BATCH || last {
+            if pending.len() >= batch || last {
                 break pending.split().freeze();
             }
         };
@@ -340,11 +413,32 @@ pub(crate) fn classify_write_error(err: Error) -> Failure {
     }
 }
 
+/// How much to collect for one write when `left` bytes of the piece are missing. Well
+/// under half of them, as another worker can take the second half at any time.
+fn batch_size(left: u64) -> usize {
+    (left / 4).clamp(WRITE_BATCH as u64, MAX_WRITE_BATCH as u64) as usize
+}
+
 /// Returns `true` when cancelled while sleeping.
 pub(crate) async fn sleep_or_cancel(duration: Duration, cancel: &CancellationToken) -> bool {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => true,
         _ = tokio::time::sleep(duration) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_never_reaches_into_the_half_somebody_may_take() {
+        assert_eq!(batch_size(1 << 30), MAX_WRITE_BATCH);
+        assert_eq!(batch_size(1), WRITE_BATCH);
+        // The smallest piece that is still split.
+        for left in [512 * 1024, 2 << 20, 3 << 20, 1 << 30] {
+            assert!((batch_size(left) as u64) < left / 2, "{left}");
+        }
     }
 }

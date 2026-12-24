@@ -3034,6 +3034,7 @@ version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "encoding_rs",
  "futures-util",
  "httpdate",
  "hyper-util",

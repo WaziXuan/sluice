@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::client::{header_string, send_get, status_error};
 use crate::name::{choose_file_name, is_m3u8_content_type};
-use crate::source::{HttpSource, parse_url};
+use crate::source::{HttpSource, Mirror, parse_url};
 
 /// Enough bytes to see `#EXTM3U` at the start of a playlist.
 const SNIFF_BYTES: usize = 1024;
@@ -31,14 +31,22 @@ struct Observed {
     resumable: bool,
 }
 
-pub(crate) async fn probe(client: &reqwest::Client, request: &RequestSpec) -> Result<ProbeInfo> {
+/// Also returns where the link led, if it redirects.
+pub(crate) async fn probe(
+    client: &reqwest::Client,
+    request: &RequestSpec,
+) -> Result<(ProbeInfo, Option<Mirror>)> {
     let url = parse_url(&request.url)?;
     if url.scheme() == "ftp" {
-        return crate::ftp::probe(&url).await;
+        return Ok((crate::ftp::probe(&url).await?, None));
     }
     let source = HttpSource::new(client, url, request);
+    let info = probe_http(&source).await?;
+    Ok((info, source.mirror()))
+}
 
-    let response = send_get(&source, Some("bytes=0-0")).await?;
+async fn probe_http(source: &HttpSource) -> Result<ProbeInfo> {
+    let response = send_get(source, Some("bytes=0-0")).await?;
     let status = response.status().as_u16();
     let observed = match status {
         206 => {
@@ -76,7 +84,7 @@ pub(crate) async fn probe(client: &reqwest::Client, request: &RequestSpec) -> Re
                     "无法下载：服务器拒绝了下载请求（416）",
                 ));
             }
-            let plain = send_get(&source, None).await?;
+            let plain = send_get(source, None).await?;
             let plain_status = plain.status().as_u16();
             if !(200..=299).contains(&plain_status) {
                 return Err(status_error(plain_status));
@@ -92,7 +100,7 @@ pub(crate) async fn probe(client: &reqwest::Client, request: &RequestSpec) -> Re
     let mut kind = other_kind(&observed);
     if kind == TaskKind::Http
         && (looks_like_m3u8_url(&observed.final_url) || wants_sniff(&observed))
-        && sniff_is_m3u8(&source).await
+        && sniff_is_m3u8(source).await
     {
         kind = TaskKind::Hls;
     }

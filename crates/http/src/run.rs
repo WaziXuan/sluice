@@ -13,13 +13,14 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::checkpoint::{Checkpoint, FORMAT_VERSION};
-use crate::client::backoff;
+use crate::client::{backoff, retry_wait};
 use crate::disk;
-use crate::name::{clean_file_name, numbered_names};
+use crate::name::numbered_names;
+use crate::pace::LOOK_EVERY;
 use crate::plan::initial_pieces;
 use crate::range::{ConnectionLimiter, Failure, Meta, WorkerCtx, attempt_range, sleep_or_cancel};
 use crate::single::run_single;
-use crate::source::{Source, parse_url};
+use crate::source::{Mirror, Source, parse_url};
 use crate::state::Shared;
 use crate::writer::{FlushKind, WriterHandle, WriterThread};
 
@@ -30,11 +31,20 @@ const MAX_REPLACED: u32 = 3;
 /// Checkpoint interval; also flushed when 16 MiB more have arrived.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
-pub(crate) async fn run(client: &reqwest::Client, job: Job, ctx: JobContext) -> Result<Outcome> {
+/// `mirror` is where the link led when it was probed.
+pub(crate) async fn run(
+    client: &reqwest::Client,
+    job: Job,
+    ctx: JobContext,
+    mirror: Option<Mirror>,
+) -> Result<Outcome> {
     let url = parse_url(&job.request.url)?;
     let source = Arc::new(Source::new(client, url, &job.request));
     let resumable = job.probe.resumable && job.probe.total.is_some_and(|total| total > 0);
     if resumable {
+        if let Source::Http(http) = &*source {
+            http.use_mirror(mirror);
+        }
         run_resumable(source, job, ctx).await
     } else {
         run_single(&source, job, ctx).await
@@ -288,6 +298,14 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
     }
     let mut connections_open = true;
 
+    let speeds = async {
+        loop {
+            tokio::time::sleep(LOOK_EVERY).await;
+            shared.look_at_speeds();
+        }
+    };
+    tokio::pin!(speeds);
+
     let mut error: Option<Error> = None;
     let mut stopping = false;
     loop {
@@ -325,6 +343,8 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
                     error = Some(e);
                 }
             }
+            // Never ends; lives as long as the loop.
+            () = &mut speeds => {}
             joined = workers.join_next(), if !workers.is_empty() => {
                 match joined {
                     Some(Ok(Ok(()))) => {}
@@ -468,6 +488,7 @@ async fn run_piece(
     index: usize,
 ) -> Result<()> {
     let mut failures = 0u32;
+    let mut refusals = 0u32;
     let first_slot = shared.next_range(index).map_or(0, |(pos, _)| pos);
     let mut last_slot = first_slot;
     loop {
@@ -523,6 +544,15 @@ async fn run_piece(
             }
             Err(Failure::Cancelled) => return Err(cancelled_error()),
             Err(Failure::Fatal(error)) => return Err(error),
+            Err(Failure::Refused(error)) => {
+                if limit.refused() {
+                    return Err(error);
+                }
+                refusals = if progressed { 0 } else { refusals + 1 };
+                if sleep_or_cancel(backoff(refusals), &ctx.cancel).await {
+                    return Err(cancelled_error());
+                }
+            }
             Err(Failure::Retry {
                 err,
                 reduce,
@@ -539,10 +569,7 @@ async fn run_piece(
                 if failures > MAX_RETRIES {
                     return Err(err);
                 }
-                let wait = match retry_after {
-                    Some(wait) => wait,
-                    None => backoff(failures.saturating_sub(1)),
-                };
+                let wait = retry_wait(retry_after, failures.saturating_sub(1));
                 if sleep_or_cancel(wait, &ctx.cancel).await {
                     return Err(cancelled_error());
                 }
@@ -558,10 +585,9 @@ pub(crate) fn place_finished(part: &Path, target: &Path) -> Result<PathBuf> {
     let base = target
         .file_name()
         .and_then(|name| name.to_str())
-        .map(clean_file_name)
-        .unwrap_or_else(|| "download".to_string());
+        .unwrap_or("download");
     let part_name = part.file_name().and_then(|name| name.to_str());
-    for candidate_name in numbered_names(&base) {
+    for candidate_name in numbered_names(base) {
         if Some(candidate_name.as_str()) == part_name {
             continue;
         }

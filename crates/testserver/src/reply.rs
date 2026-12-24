@@ -86,7 +86,7 @@ pub(crate) fn respond(request: &Request, inner: &Inner) -> Reply {
             Some(guard) => Some(guard),
             None => {
                 return simple_reply(
-                    503,
+                    route.busy_status,
                     head_only,
                     keep_alive,
                     &[],

@@ -10,7 +10,10 @@ use sluice_core::{Error, ErrorKind, ProxySetting, RequestSpec, Result};
 
 use crate::local_proxy::LocalProxy;
 use crate::page::PageResolver;
+use crate::range::Failure;
+use crate::run::cancelled_error;
 use crate::source::HttpSource;
+use crate::system_proxy::SystemProxy;
 
 /// Generic desktop browser User-Agent; carries no machine or version details of ours.
 pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -50,6 +53,15 @@ pub(crate) fn build_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwe
     finish(builder, proxy, fallback)
 }
 
+/// For `HttpEngine`, which follows redirects itself.
+pub(crate) fn build_file_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .gzip(false)
+        .brotli(false)
+        .redirect(Policy::none());
+    finish(builder, proxy, fallback)
+}
+
 pub(crate) fn page_client(
     proxy: &ProxySetting,
     fallback: bool,
@@ -75,13 +87,19 @@ fn finish(
         .user_agent(USER_AGENT);
     let builder = match proxy {
         ProxySetting::None => builder.no_proxy(),
-        // reqwest reads the Windows system proxy (and environment) on its own.
-        ProxySetting::System => builder,
+        // reqwest would read it only once.
+        ProxySetting::System => {
+            let system = SystemProxy::new(fallback);
+            builder.proxy(reqwest::Proxy::custom(move |url| system.proxy_for(url)))
+        }
         ProxySetting::Manual { url } => {
-            let proxy = reqwest::Proxy::all(url.as_str())
+            let address = reqwest::Url::parse(url).ok().map(names_by_proxy);
+            let proxy = address
+                .as_ref()
+                .map_or(url.as_str(), |address| address.as_str());
+            let proxy = reqwest::Proxy::all(proxy)
                 .map_err(|_| Error::new(ErrorKind::InvalidInput, "无法设置代理：代理地址无效"))?;
-            let local = reqwest::Url::parse(url)
-                .ok()
+            let local = address
                 .filter(|_| fallback)
                 .and_then(|address| Some((LocalProxy::new(url)?, address)));
             builder.proxy(match local {
@@ -95,6 +113,15 @@ fn finish(
     builder
         .build()
         .map_err(|_| Error::new(ErrorKind::Internal, "无法创建 HTTP 客户端"))
+}
+
+/// Lets a SOCKS5 proxy look up the names, as Chrome does: this computer may get wrong
+/// answers for them, and would show its DNS server what is asked for.
+pub(crate) fn names_by_proxy(mut proxy: reqwest::Url) -> reqwest::Url {
+    if proxy.scheme() == "socks5" {
+        let _ = proxy.set_scheme("socks5h");
+    }
+    proxy
 }
 
 fn redirect_policy() -> Policy {
@@ -257,6 +284,12 @@ pub(crate) fn backoff(retry: u32) -> Duration {
     Duration::from_secs_f64(capped_ms as f64 * jitter / 1000.0)
 }
 
+/// The wait before retry number `retry`: what the server asks for, but never less than
+/// without its wish. `Retry-After: 0` would use up all tries at once.
+pub(crate) fn retry_wait(asked: Option<Duration>, retry: u32) -> Duration {
+    backoff(retry).max(asked.unwrap_or_default())
+}
+
 /// Sends the request with an optional Range, retrying 429/5xx
 /// and transient network errors a few times. Any other status is returned as is.
 pub(crate) async fn send_get(
@@ -265,25 +298,25 @@ pub(crate) async fn send_get(
 ) -> Result<reqwest::Response> {
     let mut retries = 0u32;
     loop {
-        match source.send(range, None).await {
+        match source.ask(range, None, Ok).await {
             Ok(response) => {
                 let status = response.status().as_u16();
                 if (status == 429 || (500..600).contains(&status)) && retries < PROBE_RETRIES {
-                    let wait = retry_after(response.headers()).unwrap_or_else(|| backoff(retries));
+                    let wait = retry_wait(retry_after(response.headers()), retries);
                     tokio::time::sleep(wait).await;
                     retries += 1;
                     continue;
                 }
                 return Ok(response);
             }
-            Err(err) => {
-                if !err.is_redirect() && !err.is_builder() && retries < PROBE_RETRIES {
-                    tokio::time::sleep(backoff(retries)).await;
-                    retries += 1;
-                    continue;
-                }
-                return Err(map_request_error(&err));
+            Err(Failure::Retry { .. }) if retries < PROBE_RETRIES => {
+                tokio::time::sleep(backoff(retries)).await;
+                retries += 1;
             }
+            Err(Failure::Retry { err, .. } | Failure::Fatal(err) | Failure::Refused(err)) => {
+                return Err(err);
+            }
+            Err(Failure::Cancelled) => return Err(cancelled_error()),
         }
     }
 }

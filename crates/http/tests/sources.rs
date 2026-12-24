@@ -400,3 +400,120 @@ async fn other_schemes_are_refused() {
         .expect_err("scheme");
     assert_eq!(error.kind, ErrorKind::InvalidInput);
 }
+
+/// Like `answer_range`, at `rate` bytes per second. False when the client went away.
+fn answer_slowly(stream: &mut TcpStream, head: &str, file: &[u8], rate: usize) -> bool {
+    let (start, end) = range(head, file.len());
+    let part = &file[start..=end];
+    let _ = write!(
+        stream,
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Type: application/zip\r\nETag: \"a\"\r\n\r\n",
+        part.len(),
+        file.len()
+    );
+    let started = Instant::now();
+    let mut sent = 0;
+    for bytes in part.chunks((rate / 50).clamp(200, 64 * 1024)) {
+        if stream.write_all(bytes).is_err() {
+            return false;
+        }
+        sent += bytes.len();
+        let due = Duration::from_secs_f64(sent as f64 / rate as f64);
+        std::thread::sleep(due.saturating_sub(started.elapsed()));
+    }
+    true
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_slow_connection_does_not_hold_up_the_end() {
+    let file = pattern(32 * MIB, 11);
+    let served = file.clone();
+    let slow = AtomicUsize::new(0);
+    let address = listen(move |mut stream| {
+        while let Some((head, _)) = request(&mut stream) {
+            // The first connection for the last piece only dribbles: over a minute for 2 MiB.
+            let (start, end) = range(&head, served.len());
+            let last = start == 28 * MIB && end > start;
+            let rate = match last && slow.fetch_add(1, Ordering::SeqCst) == 0 {
+                true => 30 * 1024,
+                false => 4 * MIB,
+            };
+            if !answer_slowly(&mut stream, &head, &served, rate) {
+                return;
+            }
+        }
+    });
+    let url = format!("http://{address}/f.zip");
+    let engine = engine();
+    let info = probe(&engine, &url).await.expect("probe");
+    let dir = temp_dir();
+    let started = Instant::now();
+    let outcome = RunHarness::new()
+        .run(&engine, job(&url, &info, &dir.path().join("f.zip"), 8))
+        .await
+        .expect("run");
+    assert_eq!(read_all(&outcome.path), file.as_ref());
+    let took = started.elapsed().as_secs_f64();
+    assert!(took < 12.0, "{took:.1} s");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_is_slow_for_everyone_is_not_asked_again() {
+    let file = pattern(4 * MIB, 12);
+    let served = file.clone();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    let address = listen(move |mut stream| {
+        while let Some((head, _)) = request(&mut stream) {
+            log.lock().unwrap().push(range(&head, served.len()));
+            if !answer_slowly(&mut stream, &head, &served, 100 * 1024) {
+                return;
+            }
+        }
+    });
+    let url = format!("http://{address}/f.zip");
+    let engine = engine();
+    let info = probe(&engine, &url).await.expect("probe");
+    asked.lock().unwrap().clear();
+    let dir = temp_dir();
+    // Eight connections for four pieces: the others wait or take a share.
+    let harness = RunHarness::new();
+    let ctx = harness.context();
+    harness.connections.send_replace(8);
+    let outcome = engine
+        .run(job(&url, &info, &dir.path().join("f.zip"), 8), ctx)
+        .await
+        .expect("run");
+    assert_eq!(read_all(&outcome.path), file.as_ref());
+    // Every request got new bytes up to the end of a piece: none took over from another.
+    let mut asked = asked.lock().unwrap().clone();
+    let ends: std::collections::HashSet<_> = asked.iter().map(|(_, end)| *end).collect();
+    let requests = asked.len();
+    asked.sort_unstable();
+    asked.dedup();
+    assert_eq!(asked.len(), requests, "{asked:?}");
+    assert!(requests <= 16, "{asked:?}");
+    assert!(ends.len() >= 4);
+}
+
+#[tokio::test]
+async fn a_socks5_proxy_gets_the_name_of_the_site() {
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&kinds);
+    let address = listen(move |mut stream| {
+        let mut bytes = [0u8; 300];
+        let _ = stream.read(&mut bytes);
+        let _ = stream.write_all(&[5, 0]);
+        if stream.read(&mut bytes).is_ok_and(|n| n > 3) {
+            log.lock().unwrap().push(bytes[3]);
+        }
+    });
+    for fallback in [true, false] {
+        let url = format!("socks5://{address}");
+        let proxy = sluice_core::ProxySetting::Manual { url };
+        let client = sluice_http::build_file_client(&proxy, fallback).expect("client");
+        let _ = client.get("http://localhost:9/x").send().await;
+    }
+    // 1 and 4 would be addresses, 3 is a name.
+    assert_eq!(*kinds.lock().unwrap(), [3, 3]);
+}

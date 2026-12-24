@@ -6,10 +6,10 @@ use std::{path::Path, sync::Arc};
 use sluice_core::{Error, ErrorKind, Job, JobContext, Outcome, Result};
 
 use crate::checkpoint::{Checkpoint, FORMAT_VERSION};
-use crate::client::{backoff, retry_after, status_error};
+use crate::client::{backoff, retry_after, retry_wait, status_error};
 use crate::disk;
 use crate::probe::parse_content_range;
-use crate::range::{Failure, classify_send_error, classify_write_error, sleep_or_cancel};
+use crate::range::{Failure, classify_write_error, sleep_or_cancel};
 use crate::run::{
     MAX_RETRIES, cancelled_error, internal, part_path, place_finished, remote_changed,
 };
@@ -105,7 +105,7 @@ pub(crate) async fn run_single(source: &Source, job: Job, ctx: JobContext) -> Re
                 }
             }
             Err(Failure::Cancelled) => break Err(cancelled_error()),
-            Err(Failure::Fatal(error)) => break Err(error),
+            Err(Failure::Fatal(error) | Failure::Refused(error)) => break Err(error),
             Err(Failure::Retry {
                 err, retry_after, ..
             }) => {
@@ -113,7 +113,7 @@ pub(crate) async fn run_single(source: &Source, job: Job, ctx: JobContext) -> Re
                 if failures > MAX_RETRIES {
                     break Err(err);
                 }
-                let wait = retry_after.unwrap_or_else(|| backoff(failures.saturating_sub(1)));
+                let wait = retry_wait(retry_after, failures.saturating_sub(1));
                 if sleep_or_cancel(wait, &ctx.cancel).await {
                     break Err(cancelled_error());
                 }
@@ -260,10 +260,8 @@ async fn open_whole(
     http: &HttpSource,
     expect: &TargetExpect<'_>,
 ) -> std::result::Result<(Body, Option<u64>), Failure> {
-    let response = http
-        .send(None, None)
-        .await
-        .map_err(|err| classify_send_error(&err))?;
+    // Without ranges nothing shows whether an address used before still gives the file.
+    let (response, _) = http.ask_link(None, None).await?;
     let status = response.status().as_u16();
     let headers = response.headers();
     match status {

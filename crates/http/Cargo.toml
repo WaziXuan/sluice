@@ -8,10 +8,11 @@ publish.workspace = true
 sluice-core.workspace = true
 base64 = "0.22"
 bytes.workspace = true
+encoding_rs = "0.8"
 futures-util.workspace = true
 httpdate = "1"
 # Comes with reqwest; tells which proxy Windows is set to.
-hyper-util = { version = "0.1", default-features = false, features = ["client-proxy-system"] }
+hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
 md-5 = "0.10"
 percent-encoding = "2"
 reqwest = { workspace = true, features = ["system-proxy"] }

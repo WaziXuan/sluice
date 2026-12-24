@@ -6,7 +6,7 @@ use std::{
         Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use sluice_core::engine::Progress;
@@ -15,13 +15,16 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::checkpoint::Segment;
+use crate::pace::Pace;
 use crate::plan::{Piece, split_largest};
 
 /// A new checkpoint is requested after this many freshly written bytes.
 pub(crate) const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct Shared {
+    /// Locked before `pace` where both are needed.
     pieces: Mutex<Vec<Piece>>,
+    pace: Mutex<Pace>,
     total: Option<u64>,
     progress: watch::Sender<Progress>,
     since_checkpoint: AtomicU64,
@@ -38,6 +41,7 @@ impl Shared {
     ) -> Self {
         let shared = Self {
             pieces: Mutex::new(pieces),
+            pace: Mutex::default(),
             total,
             progress,
             since_checkpoint: AtomicU64::new(0),
@@ -51,6 +55,31 @@ impl Shared {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Piece>> {
         self.pieces.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pace(&self) -> std::sync::MutexGuard<'_, Pace> {
+        self.pace.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn done(&self, index: usize) -> u64 {
+        self.lock().get(index).map_or(0, |piece| piece.done)
+    }
+
+    /// Measures the connection of piece `index` until the result is dropped.
+    pub(crate) fn measure(&self, index: usize) -> Measured<'_> {
+        let done = self.done(index);
+        self.pace().opened(index, done, Instant::now());
+        Measured {
+            shared: self,
+            index,
+        }
+    }
+
+    /// Looks at the speeds of all connections; to be called every `LOOK_EVERY`.
+    pub(crate) fn look_at_speeds(&self) {
+        let idle = self.idle_workers() > 0;
+        let mut pieces = self.lock();
+        self.pace().look(&mut pieces, idle, Instant::now());
     }
 
     /// Bytes still to fetch for piece `index` as `(next offset, end)`.
@@ -253,6 +282,26 @@ impl Shared {
             pieces_done: None,
             merging: false,
         });
+    }
+}
+
+/// A connection whose speed is being measured.
+pub(crate) struct Measured<'a> {
+    shared: &'a Shared,
+    index: usize,
+}
+
+impl Measured<'_> {
+    /// Another connection should take over: this one is far slower than the rest.
+    pub(crate) fn too_slow(&self) -> bool {
+        self.shared.pace().take_reopen(self.index)
+    }
+}
+
+impl Drop for Measured<'_> {
+    fn drop(&mut self) {
+        let done = self.shared.done(self.index);
+        self.shared.pace().closed(self.index, done, Instant::now());
     }
 }
 
