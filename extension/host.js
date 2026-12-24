@@ -5,7 +5,27 @@ import { CAPTURE_TIMEOUT_MS, HOST_NAME, PROTOCOL_VERSION, hostReplyOutcome } fro
 
 let seqCounter = 0;
 const MAX_ACTIVE_CAPTURES = 4;
+const MAX_WAITING_CAPTURES = 64;
 let activeCaptures = 0;
+const waitingCaptures = [];
+
+/** One of the few places at the app, in order of arrival; false when too many wait already. */
+async function takePlace() {
+  if (activeCaptures < MAX_ACTIVE_CAPTURES) {
+    activeCaptures += 1;
+    return true;
+  }
+  if (waitingCaptures.length >= MAX_WAITING_CAPTURES) return false;
+  await new Promise((go) => { waitingCaptures.push(go); });
+  return true;
+}
+
+function leavePlace() {
+  const next = waitingCaptures.shift();
+  // The place passes on without being free in between.
+  if (next) next();
+  else activeCaptures -= 1;
+}
 
 function nextSeq() {
   seqCounter += 1;
@@ -46,7 +66,11 @@ function request(command, timeoutMs, signal, captureIntent) {
     let negotiating = !!captureIntent;
     let correlation;
     signal?.addEventListener('abort', abort, { once: true });
-    timer = setTimeout(() => finish({ outcome: 'timeout', correlation }), timeoutMs);
+    const startTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish({ outcome: 'timeout', correlation }), timeoutMs);
+    };
+    startTimer();
     port.onMessage.addListener((message) => {
       if (!message || typeof message !== 'object' || Array.isArray(message)) return;
       if ((negotiating || correlation || signal || command.cmd === 'diag' || message.seq !== undefined)
@@ -87,6 +111,8 @@ function request(command, timeoutMs, signal, captureIntent) {
         if (features.includes('quiet') && captureIntent.quiet) capture.quiet = true;
         if (captureIntent.relink) capture.relink = captureIntent.relink;
         seq = nextSeq();
+        // The app looks at the file before it answers. Starting the host must not use up that time.
+        startTimer();
         try {
           port.postMessage({ seq, cmd: 'capture', capture });
         } catch {
@@ -141,14 +167,19 @@ export async function hello(timeoutMs = 1200) {
   return null;
 }
 
-/** Returns `{ outcome, message }`; `outcome === 'accept'` means Sluice took the task. */
+/**
+ * Returns `{ outcome, message }`; `outcome === 'accept'` means Sluice took the task.
+ * The time limit starts when it is this capture's turn. `options.wanted` is asked then
+ * whether there is still something to hand over.
+ */
 export async function sendCapture(capture, timeoutMs = CAPTURE_TIMEOUT_MS, options = {}) {
-  if (activeCaptures >= MAX_ACTIVE_CAPTURES) return { outcome: 'busy' };
-  activeCaptures += 1;
+  const { wanted, ...intent } = options;
+  if (!(await takePlace())) return { outcome: 'busy' };
   try {
-    return await sendCaptureWithRetry(capture, timeoutMs, options);
+    if (wanted && !(await wanted())) return { outcome: 'gone' };
+    return await sendCaptureWithRetry(capture, timeoutMs, intent);
   } finally {
-    activeCaptures -= 1;
+    leavePlace();
   }
 }
 

@@ -2,12 +2,12 @@
 // responses, keeps per-tab lists in chrome.storage.session, owns the badge,
 // context menu and the native messaging conversation with sluice-host.
 
-import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, directFile, quietWindow, buildCapture, decideCapture, runCapture } from './lib/capture.js';
-import { findEntry, isDownloadable, newEntryId, publicEntry, soundEntries } from './lib/entries.js';
+import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, quietWindow, buildCapture, createHandovers, decideCapture, runCapture } from './lib/capture.js';
+import { countNew, findEntry, isDownloadable, newEntryId, publicEntry, soundEntries } from './lib/entries.js';
 import { buildGroups, matchPlayerToEntry, safeTitle } from './lib/groups.js';
 import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
 import { attachTrackOptions, isRestrictedChild, readPlaylistText, trackCatalog, visibleTrackOptions } from './lib/tracks.js';
-import { sniffResponse } from './lib/sniff.js';
+import { contentDispositionName, normalizeHeaders, sniffResponse } from './lib/sniff.js';
 import { checkHost, hello, sendCapture } from './host.js';
 import { FEEDBACK_TTL_MS, createFeedbackRouter } from './sw/feedback.js';
 import { createRecoveryManager, isTrustedRecoverySender } from './sw/recovery.js';
@@ -23,9 +23,12 @@ import {
   i18n as msg,
   isAltSkip,
   markTabProtected,
+  noteAddress,
   noteAltClick,
+  noteDocument,
   recentAltClick,
   readActivePlayerId,
+  readDocument,
   readEntries,
   readHiddenSites,
   readPageTitle,
@@ -38,6 +41,7 @@ import {
 import { captureReceiptFromResult, forgetRequests, lookupRequest, recordRequest } from './sw/requests.js';
 import { createSiteService } from './sw/sites.js';
 import { isAllowed, openWelcome, setAllowed, whenAllowed } from './sw/consent.js';
+import { cookieGoesAlong } from './lib/cookies.js';
 import {
   POLL_INTERVAL_MS,
   TASK_PORT_NAME,
@@ -54,6 +58,7 @@ const CLICK_DEDUPE_MS = 300;
 const recentExplicitClicks = new Map();
 const copyGrants = new Map();
 const quiet = quietWindow((enabled) => chrome.downloads.setUiOptions({ enabled }));
+const handovers = createHandovers();
 const popupPorts = new Set();
 let pollTimer = null;
 let pollBusy = false;
@@ -90,7 +95,6 @@ let boundRelink = null;
 let startingRelink = false;
 
 // Site rules (task 07): exact-host preferences and the global temporary pause.
-// The same `autoDecision` (lib/capture.js) is consulted by both takeover paths.
 const sites = createSiteService({
   local: chrome.storage.local,
   getConnState: () => connTracker.current(),
@@ -103,7 +107,7 @@ isAllowed().then((yes) => { if (yes) quiet.restore(); });
 
 async function applyBadge(tabId, summaries) {
   const entries = typeof tabId === 'number' && tabId >= 0 ? await readEntries(tabId) : [];
-  const badge = computeBadge(badgeCounts(summaries, entries.length));
+  const badge = computeBadge(badgeCounts(summaries, countNew(entries)));
   const target = typeof tabId === 'number' && tabId >= 0 ? { tabId } : {};
   try {
     chrome.action.setBadgeBackgroundColor?.({ ...target, color: badge.color })?.catch?.(() => {});
@@ -221,7 +225,12 @@ function pageUrlOf(tab) {
 
 async function sendBrowserCapture(capture, tabId, page, options = {}) {
   const quietDesktop = (await feedback.getMode()) !== 'standard';
-  const result = await handOver(capture, tabId, page, { ...options, quiet: quietDesktop });
+  const result = await handOver(capture, tabId, page, {
+    ...options,
+    quiet: quietDesktop,
+    // It may have waited for its turn, and the user may have changed their mind meanwhile.
+    wanted: async () => await isAllowed() && (!options.wanted || await options.wanted()),
+  });
   if (result.outcome === 'accept') await recordAcceptedCapture(result);
   // Best effort, and never in the way of the download itself.
   tellPage(result, tabId, page).catch(() => {});
@@ -259,7 +268,7 @@ async function handOver(capture, tabId, page, options) {
     if (attempt.reason === 'expired' || attempt.reason === 'no_waiting_session') boundRelink = null;
     return sendCapture(capture, undefined, { ...options, site });
   }
-  const result = await sendCapture(capture, undefined, { site, relink: binding.token });
+  const result = await sendCapture(capture, undefined, { site, relink: binding.token, wanted: options.wanted });
   await recoveryManager.finishAttempt({
     ...attempt, outcome: result.outcome === 'accept' ? 'continued' : 'kept_progress',
   });
@@ -326,9 +335,12 @@ async function groupsForTab(tabId, activePlayerId = null, pageTitleOverride = ''
   return { groups, docGen };
 }
 
-async function cookieHeaderFor(url) {
+/** `page` is the top page the file was asked for from, or the file itself when it was opened there. */
+async function cookieHeaderFor(url, page) {
   try {
-    const cookies = await chrome.cookies.getAll({ url });
+    // Chrome 116 to 118 cannot be asked for cookies kept per page.
+    const cookies = await chrome.cookies.getAll({ url, partitionKey: {} })
+      .then((all) => all.filter((c) => cookieGoesAlong(c, url, page)), () => chrome.cookies.getAll({ url }));
     if (!Array.isArray(cookies) || cookies.length === 0) return '';
     // Only the header line goes to the host; it is never logged or stored.
     return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
@@ -359,17 +371,42 @@ function clearClicksForTab(tabId) {
   }
 }
 
-function resetPage(tabId) {
-  pages.get(tabId)?.playlists.clear();
-  pages.delete(tabId);
+// Tabs for which Chrome asked for a new page, and its address.
+const navigating = new Map();
+
+/** Forgets a tab's page. What was found at `since` or later already belongs to the next one. */
+function resetPage(tabId, since = 0) {
+  if (!since) {
+    pages.get(tabId)?.playlists.clear();
+    pages.delete(tabId);
+  }
   lastCounts.delete(tabId);
   clearClicksForTab(tabId);
   feedback.onTabReset(tabId);
-  const cleared = clearTab(tabId);
-  return cleared.then(() => {
+  const cleared = clearTab(tabId, since);
+  return cleared.then((kept) => {
+    for (const { kind, url } of kept) {
+      if (kind === 'hls') inspectPlaylist(tabId, url, pageFor(tabId)).catch(() => {});
+    }
     notifyTab(tabId);
     return syncBadge(tabId).catch(() => {});
   });
+}
+
+/**
+ * A page answered by its own service worker, or taken back from Chrome's memory, loads
+ * without a request that could be seen here. Its script tells which document it is in.
+ */
+async function sawDocument({ tab, frameId, documentId, documentLifecycle, url }) {
+  if (!tab || !(tab.id >= 0) || frameId !== 0 || !documentId
+    || (documentLifecycle && documentLifecycle !== 'active')) return;
+  const page = pageFor(tab.id);
+  if (page.document === documentId) return;
+  const known = page.document || await readDocument(tab.id);
+  if (pages.get(tab.id) !== page || page.document === documentId) return;
+  if (known && known !== documentId) resetPage(tab.id, page.since).catch(() => {});
+  pageFor(tab.id).document = documentId;
+  await noteDocument(tab.id, documentId, url);
 }
 
 async function applyPlaylistInfo(tabId, url, info, expectedGen = '') {
@@ -437,27 +474,40 @@ function resolvedDownloadUrl(item) {
   return item.url;
 }
 
-async function handleDownload(item) {
+/** The download as it is now: undefined when it is gone, null when Chrome does not say. */
+async function downloadNow(id) {
+  try {
+    return (await chrome.downloads.search({ id }))[0];
+  } catch {
+    return null;
+  }
+}
+
+async function handleDownload(created) {
+  // The event leaves out which extension started the download; Chrome knows it already.
+  const current = await downloadNow(created.id);
+  if (current === undefined) return undefined;
+  const item = current ? { ...created, ...current } : created;
   diagService.noteDownload(item);
   const resolvedUrl = resolvedDownloadUrl(item);
   const workItem = resolvedUrl === item.url ? item : { ...item, url: resolvedUrl };
   const quick = decideCapture(workItem, {});
-  if (!quick.take) return;
+  if (!quick.take) return undefined;
 
   const reqInfo = await lookupRequest(resolvedUrl);
   const sourceTabId = typeof item.tabId === 'number' && item.tabId >= 0
     ? item.tabId
     : (reqInfo && typeof reqInfo.tabId === 'number' && reqInfo.tabId >= 0 ? reqInfo.tabId : -1);
   const tab = await getTab(sourceTabId);
-  if (tab && tab.incognito) return;
+  if (tab && tab.incognito) return undefined;
   // In an incognito window the extension runs in a split context; never capture there.
-  if (chrome.extension && chrome.extension.inIncognitoContext) return;
+  if (chrome.extension && chrome.extension.inIncognitoContext) return undefined;
 
   const initialCtx = {
     incognito: !!(tab && tab.incognito),
     altHeld: await isAltSkip(sourceTabId),
   };
-  if (initialCtx.incognito) return;
+  if (initialCtx.incognito) return undefined;
   // The top-level page decides the site; the file's own host (often a CDN) is
   // never used when a page is known.
   const observedReferrer = (typeof item.referrer === 'string' && /^https?:\/\//i.test(item.referrer))
@@ -484,19 +534,25 @@ async function handleDownload(item) {
       if (typeof item.referrer === 'string' && /^https?:\/\//i.test(item.referrer)) referrer = item.referrer;
       if (!referrer && reqInfo && typeof reqInfo.referrer === 'string') referrer = reqInfo.referrer;
       if (!referrer) referrer = pageUrlOf(tab);
-      const cookie = await cookieHeaderFor(resolvedUrl);
+      const cookie = await cookieHeaderFor(resolvedUrl, reqInfo?.top ? resolvedUrl : pageUrlOf(tab) || resolvedUrl);
       return {
         postRequest: requestMethod !== '' && requestMethod !== 'GET',
         cookie,
         referrer,
         userAgent: (reqInfo && reqInfo.ua) || navigator.userAgent,
         size,
+        fileName: reqInfo?.name,
         pageTitle: tab && typeof tab.title === 'string' && tab.title !== '' ? tab.title : null,
       };
     },
     send: async (capture) => {
       const result = await sendBrowserCapture(capture, sourceTabId, pageUrlOf(tab) || observedReferrer, {
         siteMode: initialCtx.siteMode,
+        // Chrome may have finished the file while this waited; then one copy is enough.
+        wanted: async () => {
+          const current = await downloadNow(item.id);
+          return current === null || current?.state === 'in_progress';
+        },
       });
       return result.outcome;
     },
@@ -530,7 +586,7 @@ async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, se
       { url: link },
       {
         kind,
-        cookie: await cookieHeaderFor(link),
+        cookie: await cookieHeaderFor(link, page || referrer),
         referrer: (reqInfo && reqInfo.referrer) || referrer || '',
         userAgent: (reqInfo && reqInfo.ua) || navigator.userAgent,
         size: reqInfo && typeof reqInfo.size === 'number' ? reqInfo.size : null,
@@ -587,6 +643,7 @@ async function startupCleanup() {
 /** Drops everything noted about pages so far. */
 async function forgetAll() {
   pages.clear();
+  navigating.clear();
   owners.clear();
   lastCounts.clear();
   recentExplicitClicks.clear();
@@ -618,8 +675,17 @@ async function forgetAll() {
 
 // --- listeners ---------------------------------------------------------------
 
-chrome.tabs.onUpdated.addListener(whenAllowed((tabId, changeInfo) => {
-  if (changeInfo.status === 'loading' || changeInfo.url) resetPage(tabId).catch(() => {});
+chrome.tabs.onUpdated.addListener(whenAllowed((tabId, { status, url }) => {
+  if (status !== 'loading' && !url) return;
+  // Chrome reports a page that only writes to its own address in the same words as a new one.
+  if (navigating.delete(tabId) || !/^https?:/i.test(url || '')) resetPage(tabId).catch(() => {});
+  pageFor(tabId).since = Date.now();
+  if (url) {
+    noteAddress(tabId, url).then(() => {
+      notifyTab(tabId);
+      return syncBadge(tabId);
+    }).catch(() => {});
+  }
 }));
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -628,6 +694,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     boundRelink = null;
     recoveryManager.cancel(sessionRef, Date.now()).catch(() => {});
   }
+  navigating.delete(tabId);
   resetPage(tabId).catch(() => {});
 });
 
@@ -638,11 +705,29 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
 
 chrome.downloads.onCreated.addListener(whenAllowed((item) => {
   const finish = quiet.claim(resolvedDownloadUrl(item));
-  handleDownload(item).catch(() => {}).finally(() => finish?.());
+  // This request became a file; the page stays.
+  for (const [tabId, url] of navigating) if (url === resolvedDownloadUrl(item)) navigating.delete(tabId);
+  handovers.begin(item.id, handleDownload(item).catch(() => {}).finally(() => finish?.()));
 }));
+
+// Comes after onCreated. Without an opinion on the name, only the moment of the answer counts.
+chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
+  isAllowed().then((yes) => (yes ? handovers.over(item.id) : undefined)).finally(() => {
+    try {
+      suggest();
+    } catch {
+      // the download is gone
+    }
+  });
+  return true;
+});
 
 function releaseRequest(details) {
   owners.delete(details.requestId);
+  // No page came of it.
+  if (details.type === 'main_frame' && (details.error || [204, 205].includes(details.statusCode))) {
+    navigating.delete(details.tabId);
+  }
 }
 const requestFilter = { urls: ['<all_urls>'], types: REQUEST_TYPES };
 const ownRequest = (details) => typeof chrome.runtime.id === 'string'
@@ -653,6 +738,7 @@ chrome.webRequest.onErrorOccurred.addListener(whenAllowed(releaseRequest), reque
 chrome.webRequest.onBeforeRequest.addListener(
   whenAllowed((details) => {
     if (ownRequest(details)) return;
+    if (details.tabId >= 0 && details.type === 'main_frame') navigating.set(details.tabId, details.url);
     // Redirect hops keep the initial owner. Main-frame navigation starts before
     // the new page is loaded, so only bind subresources to their initiating page.
     if (details.tabId >= 0 && details.type !== 'main_frame' && details.requestId
@@ -680,6 +766,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     const patch = {};
     if (referer) patch.referrer = referer;
     if (ua) patch.ua = ua;
+    if (details.type) patch.top = details.type === 'main_frame';
     if (typeof details.method === 'string') patch.method = details.method.toUpperCase();
     if (typeof details.tabId === 'number' && details.tabId >= 0) patch.tabId = details.tabId;
     if (Object.keys(patch).length > 0) recordRequest(details.url, patch);
@@ -697,6 +784,9 @@ chrome.webRequest.onHeadersReceived.addListener(
       && attachment(details)) {
       quiet.prepare(details.url);
     }
+    // The site's own name for the file; the address often says something else.
+    const name = contentDispositionName(normalizeHeaders(details.responseHeaders)['content-disposition']);
+    if (name && !name.includes('\uFFFD')) recordRequest(details.url, { name });
     const owner = owners.get(details.requestId);
     if (owner && owner !== pages.get(tabId)?.token) return;
     const sniffed = sniffResponse({
@@ -803,64 +893,6 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 // --- runtime messages --------------------------------------------------------
 
-// Resolve only the one-use ticket in the exact document that reported the click.
-// A page-controlled message must never be allowed to request arbitrary cookies.
-async function directClick(message, sender) {
-  if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.documentId
-    || !sender.tab || sender.tab.incognito || sender.tab.id < 0 || message.url !== undefined
-    || !/^[a-f0-9]{32}$/.test(message.ticket) || !/^https?:\/\//i.test(sender.url)) return {};
-  const [reply] = await chrome.scripting.executeScript({
-    target: { tabId: sender.tab.id, documentIds: [sender.documentId] },
-    world: 'ISOLATED',
-    func: (key) => globalThis.__sluiceTakeClick?.(key) || null,
-    args: [message.ticket],
-  });
-  const url = reply?.result?.url;
-  if (!directFile(url) || !(await isAllowed())) return {};
-  const request = await lookupRequest(url);
-  if (!decideCapture({ url, method: request?.method }).take) return {};
-  const origin = new URL(sender.url).origin + '/';
-  if (sender.url.startsWith('https:') && !url.startsWith('https:')) return {};
-  // Same site decision as onCreated (Alt bypass, global off, pause, site rule).
-  const siteCtx = await sites.captureContext(
-    sites.originFor({ tabUrl: sender.url, referrer: reply.result.referrer }).site,
-    { altHeld: await isAltSkip(sender.tab.id) },
-  );
-  // Consent was taken back while the ticket was being read: let the page's own
-  // anchor click run (the content script replays it when we return {}).
-  if (!siteCtx.consent) return {};
-  const siteCheck = autoDecision(siteCtx);
-  if (!siteCheck.take) {
-    // Leave it to Chrome exactly once; byExtensionId keeps onCreated from taking it.
-    await quiet.restore();
-    if (!(await isAllowed())) return {};
-    await chrome.downloads.download({ url });
-    return { ok: true };
-  }
-  const capture = buildCapture({ url }, {
-    cookie: await cookieHeaderFor(url),
-    referrer: reply.result.referrer === origin ? origin : '',
-    userAgent: navigator.userAgent,
-    pageTitle: sender.tab.title || null,
-    explicit: false,
-  });
-  if (!(await isAllowed())) return {};
-  const result = await sendBrowserCapture(capture, sender.tab.id, pageUrlOf(sender.tab) || sender.url, {
-    siteMode: siteCtx.siteMode,
-  });
-  if (result.outcome === 'accept') {
-    return { ok: true };
-  }
-  if (result.outcome === 'unknown' || (result.relinkBound && result.outcome !== 'decline')) {
-    await setTabError(sender.tab.id, msg('captureUnknown'));
-    return { ok: true };
-  }
-  // Chrome tags this with byExtensionId, preventing another automatic handoff.
-  await quiet.restore();
-  await chrome.downloads.download({ url });
-  return { ok: true };
-}
-
 async function handleMessage(message, sender) {
   if (!message || typeof message !== 'object' || typeof message.type !== 'string') return {};
   const senderTab = sender && sender.tab ? sender.tab : null;
@@ -915,10 +947,9 @@ async function handleMessage(message, sender) {
   if (!(await isAllowed())) {
     return { entries: [], hidden: false, host: '', error: '', needsConsent: true, ok: false };
   }
+  await sawDocument(sender ?? {});
 
   switch (message.type) {
-    case 'directClick':
-      return directClick(message, sender);
     case 'reportPlayers': {
       if (senderTabId < 0) return { ok: false };
       const gen = await getTabGen(senderTabId);

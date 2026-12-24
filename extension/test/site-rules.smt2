@@ -24,7 +24,7 @@
 ; - Host is already normalized (exact match, no subdomain widening).
 ; - Wall clock now_ms is a positive integer in milliseconds.
 ; - Explicit manual actions (context menu / popup pick) are out of scope here;
-;   this models the automatic capture paths (directClick and onCreated).
+;   this models the automatic capture path (onCreated).
 
 (set-logic QF_LIA)
 
@@ -185,34 +185,5 @@
 (assert (not (decide_take 0)))
 (assert (broken_take site_rule))
 (echo "broken_site_direct_beats_global_off (expect sat):")
-(check-sat)
-(pop)
-
-; Two serialized lookups of the same isolated-world ticket. A lookup consumes
-; the ticket before browser I/O. Model only the site-browser fallback and
-; assume Chrome emits byExtensionId for an accepted downloads.download call.
-(declare-const plain_get Bool)
-(declare-const still_allowed Bool)
-(declare-const ticket_present Bool)
-(declare-const first_lookup Bool)
-(define-fun fallback_eligible () Bool (and plain_get still_allowed))
-(define-fun replay_first () Bool (and first_lookup ticket_present fallback_eligible))
-(define-fun ticket_after_first () Bool (and ticket_present (not first_lookup)))
-(define-fun replay_second () Bool (and ticket_after_first fallback_eligible))
-(define-fun recaptured ((started Bool) (extension_marked Bool)) Bool
-  (and started (not extension_marked)))
-
-(push)
-(assert (or (and replay_first replay_second)
-            (and replay_first (not fallback_eligible))
-            (recaptured replay_first true)))
-(echo "inv6_direct_browser_fallback (expect unsat):")
-(check-sat)
-(pop)
-
-(push)
-(assert replay_first)
-(assert (recaptured replay_first false))
-(echo "broken_missing_extension_marker (expect sat):")
 (check-sat)
 (pop)

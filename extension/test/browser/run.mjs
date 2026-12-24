@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { browser } from './browser.mjs';
@@ -29,6 +29,19 @@ const server = createServer((req, res) => {
     res.setHeader('Content-Disposition', 'attachment; filename="file.zip"');
     return res.end(Buffer.alloc(3 << 20, 7));
   }
+  if (req.url.startsWith('/ref.zip')) {
+    if (req.headers.referer !== `${site}/`) { res.writeHead(403); return res.end(); }
+    res.setHeader('Content-Type', 'application/zip');
+    return res.end(Buffer.alloc(3 << 20, 8));
+  }
+  if (req.url.startsWith('/get.php')) {
+    res.setHeader('Content-Disposition', 'attachment; filename="thesis.zip"');
+    return res.end(Buffer.alloc(2 << 20, 6));
+  }
+  if (req.url.startsWith('/many')) {
+    res.setHeader('Content-Disposition', `attachment; filename="many${req.url.slice(6)}.zip"`);
+    return res.end(Buffer.alloc(2 << 20, 9));
+  }
   if (req.url.startsWith('/list.m3u8')) {
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST\n');
@@ -38,6 +51,15 @@ const server = createServer((req, res) => {
     return res.end(clip);
   }
   res.setHeader('Content-Type', 'text/html');
+  if (req.url.startsWith('/two')) {
+    return res.end('<video muted autoplay loop width="480" height="300" src="/clip.mp4"></video><video muted preload="auto" width="200" src="/clip.mp4?other=1"></video>');
+  }
+  if (req.url.startsWith('/player')) {
+    return res.end(`<body style="margin:0"><my-player style="display:block;width:480px;margin-left:100px;overflow:hidden"></my-player><script>
+      customElements.define('my-player', class extends HTMLElement { connectedCallback() {
+        this.attachShadow({ mode: location.search.slice(1) }).innerHTML = '<div><video muted autoplay loop width="480" height="300" src="/clip.mp4"></video></div>';
+      } })</script>`);
+  }
   if (req.url.startsWith('/outer')) {
     // Another site as far as Chrome is concerned, so the frame gets a process of its own.
     return res.end(`<title>Outer</title><iframe id="f" width="500" height="320" src="${site.replace('127.0.0.1', 'localhost')}/inner"></iframe>`);
@@ -45,7 +67,7 @@ const server = createServer((req, res) => {
   if (req.url.startsWith('/inner')) {
     return res.end('<body style="margin:0"><video muted autoplay loop width="480" height="300" src="/clip.mp4"></video>');
   }
-  return res.end('<title>Test page</title><a id="get" href="/file?n=1">get</a>');
+  return res.end('<title>Test page</title><a id="get" href="/file?n=1">get</a> <a id="ref" href="/ref.zip">ref</a>');
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const site = `http://127.0.0.1:${server.address().port}`;
@@ -62,18 +84,17 @@ const env = {
 mkdirSync(join(home, 'dl'));
 writeFileSync(join(home, 'settings.json'), JSON.stringify({
   version: 1,
-  settings: { download_dir: join(home, 'dl'), capture: 'direct', capture_min_bytes: 0, progress_window: false },
+  settings: { download_dir: join(home, 'dl'), capture: 'direct', progress_window: false },
 }));
 const daemon = app && spawn(app, ['--no-tray', '--no-window'], { env: { ...process.env, ...env }, stdio: 'ignore', windowsHide: true });
 if (daemon) await wait(1500);
-const b = await browser(chrome, env);
+const downloads = join(home, 'browser');
+const b = await browser(chrome, env, downloads);
 let failed = 0;
 async function step(name, body) {
   try { await body(); console.log(`ok   ${name}`); } catch (e) { failed += 1; console.log(`FAIL ${name}\n     ${e.message}`); }
 }
 try {
-  const downloads = join(home, 'browser');
-  await b.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
   const { id } = await b.send('Extensions.loadUnpacked', { path: root });
   const own = (t) => t.url.startsWith(`chrome-extension://${id}/`);
   const targets = async () => (await b.send('Target.getTargets')).targetInfos;
@@ -110,10 +131,61 @@ try {
     await until('mode', async () => (await stored('feedbackMode')) === 'quiet');
   });
 
+  await step('the popup shows nothing that is hidden, and says when Chrome does the downloading', async () => {
+    await until('connection', () => b.run(popup, `!['', 'unchecked'].includes(document.getElementById('connWrap').dataset.status ?? '')`));
+    assert.equal(await b.run(popup, `[...document.querySelectorAll('[hidden]')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => e.id).join()`), '');
+    assert.equal(await b.run(popup, `document.getElementById('connOffline').hidden`), !!app);
+    if (!app) assert.equal(await b.run(popup, `getComputedStyle(document.getElementById('siteSection')).display`), 'none');
+  });
+
   await step('a video playlist on a page is found', async () => {
     page = await open(`${site}/watch`);
     await b.run(page, `fetch('/list.m3u8?token=1').then((r) => r.text())`);
     await until('entry', () => b.run(worker, `chrome.storage.session.get(null).then((v) => JSON.stringify(v).includes('list.m3u8'))`));
+  });
+
+  await step('the list stays when the page changes its own address, and goes with the page', async () => {
+    const listed = () => b.run(worker, `chrome.tabs.query({}).then(async (tabs) => {
+      const tab = tabs.find((t) => t.url?.startsWith('${site}/watch') || t.url?.startsWith('${site}/next'));
+      return ((await chrome.storage.session.get('tabs:' + tab.id))['tabs:' + tab.id] ?? []).length;
+    })`);
+    await b.run(page, `history.replaceState(null, '', '/watch?t=30')`);
+    await wait(300);
+    await b.run(page, `history.pushState(null, '', '/watch/2'); location.hash = 'comments'`);
+    await wait(500);
+    assert.equal(await listed(), 1);
+    await b.run(page, `void (location.href = '/next')`);
+    await until('empty list', async () => (await listed()) === 0);
+    await b.run(page, `history.back()`).catch(() => {});
+    await wait(500);
+    page = await open(`${site}/watch`);
+  });
+
+  // What the popup would say for the tab at this address, once `ready` likes it.
+  const popupList = async (url, ready) => {
+    await until('popup list', async () => {
+      const state = JSON.parse(await b.run(popup, `chrome.tabs.query({}).then((tabs) => chrome.runtime.sendMessage({
+        type: 'popupState', tabId: tabs.find((t) => t.url === '${url}').id })).then((s) => JSON.stringify(s))`));
+      return ready(state);
+    });
+  };
+
+  await step('the popup knows which video plays, without the button on the page and after a pause', async () => {
+    page = await open(`${site}/two`);
+    await popupList(`${site}/two`, (s) => s.current.length === 1 && s.current[0].name === 'clip.mp4' && s.others.length === 1);
+    await b.run(page, `document.querySelectorAll('video').forEach((v) => v.pause())`);
+    await wait(400);
+    await popupList(`${site}/two`, (s) => s.current.length === 1);
+  });
+
+  await step('a player that hides its parts gets the button too', async () => {
+    await b.run(worker, `chrome.storage.local.set({ floating: true })`);
+    for (const mode of ['open', 'closed']) {
+      page = await open(`${site}/player?${mode}`);
+      await until(`button, ${mode}`, () => b.run(page, `document.getElementById('sluice-page-button-host')?.style.display === 'block'`));
+      await popupList(`${site}/player?${mode}`, (s) => s.current.length === 1);
+      assert.equal(await b.run(page, `document.getElementById('sluice-page-button-host').getBoundingClientRect().left`), 110);
+    }
   });
 
   await step('a video in an embedded page gets its button, which downloads that video', async () => {
@@ -158,6 +230,36 @@ try {
     });
     await until('card', () => b.run(page, `!!document.querySelector('sluice-feedback-host')`));
     assert.equal(existsSync(join(downloads, 'file.zip')), false);
+  });
+
+  // A real click: the page cannot fake the kind that the extension could act on.
+  const click = async (session, selector) => {
+    const [x, y] = await b.run(session, `(() => { const r = document.querySelector('${selector}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) await b.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 }, session);
+  };
+  await step('a site that checks where a click came from gets to see it', async () => {
+    page = await open(`${site}/`);
+    await wait(300);
+    await click(page, '#ref');
+    await until('file', () => existsSync(join(app ? join(home, 'dl') : downloads, 'ref.zip')));
+  });
+
+  if (app) await step('the file keeps the name its site gives it', async () => {
+    page = await open(`${site}/`);
+    await b.run(page, `document.getElementById('get').href = '/get.php?id=1'`);
+    await click(page, '#get');
+    await until('named file', () => existsSync(join(home, 'dl', 'thesis.zip')));
+  });
+
+  if (app) await step('ten files at once all go to Sluice, and none of them twice', async () => {
+    page = await open(`${site}/`);
+    await b.run(page, `for (let i = 1; i <= 10; i += 1) document.body.append(Object.assign(document.createElement('a'), { href: '/many?' + i, download: '', className: 'many' }));
+      document.getElementById('get').addEventListener('click', (e) => { e.preventDefault(); document.querySelectorAll('.many').forEach((a) => a.click()); })`);
+    await click(page, '#get');
+    const got = (place) => (existsSync(place) ? readdirSync(place).filter((name) => /^many\d+\.zip$/.test(name)) : []);
+    await until('ten files', () => got(join(home, 'dl')).length + got(downloads).length >= 10, 15000).catch(() => {});
+    await wait(500);
+    assert.deepEqual([got(join(home, 'dl')).length, got(downloads)], [10, []]);
   });
 } catch (e) {
   failed += 1;

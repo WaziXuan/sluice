@@ -56,6 +56,7 @@ export function initConnectionBar({
   const detail = getEl('connDetail');
   const hint = getEl('connHint');
   const checkBtn = getEl('connCheck');
+  const offline = getEl('connOffline');
 
   let seq = 0;
   let checking = false;
@@ -116,6 +117,11 @@ export function initConnectionBar({
     if (wrap) {
       wrap.dataset.status = status;
       wrap.hidden = false;
+    }
+    if (offline) {
+      const stopped = ['daemon_stopped', 'pipe_unavailable'].includes(effective.reason);
+      offline.textContent = msg(stopped ? 'connOfflineStopped' : 'connOffline');
+      offline.hidden = status !== 'unreachable';
     }
     setText(badge, msg(STATUS_KEYS[status]));
     if (badge) badge.className = `conn-badge conn-${status}`;

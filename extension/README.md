@@ -16,6 +16,7 @@ lib/                     没有 chrome.* 的纯逻辑，node --test 直接测
   sniff.js               按 Content-Type / 扩展名识别 m3u8、视频、音频，过滤
   entries.js             每页列表：去重、上限 50、受保护标记、对外字段
   m3u8.js                master playlist 清晰度与加密检测
+  cookies.js             哪些分区 Cookie 该随文件一起交出
   format.js              大小、主机名、类型文案
 sw/tabstate.js           chrome.storage.session 里的每页状态与角标
 sw/requests.js           webRequest 观察到的请求方法 / Referer / UA / 大小（短时缓存）
@@ -39,7 +40,8 @@ Chrome 应用店里的扩展 ID 是 `mjgnbhdfpodkooapecjkbahcgipidmpf`。两个 
 base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由 `key` 算出扩展 ID，不需要
 私钥。私钥只用于把目录签名打包成 `.crx` 的少见场景，**不在仓库中**，也不得提交。
 
-手动验证：`chrome://extensions` 打开开发者模式 → “加载已解压的扩展程序” 选择本目录，
+手动验证：`chrome://extensions` 打开开发者模式 → “加载已解压的扩展程序” 选择本目录
+（用安装包装好的在 `%LOCALAPPDATA%\Programs\Sluice\extension`），
 详情页显示的 ID 应为上面的值。
 
 ## 权限与理由
@@ -47,12 +49,11 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 | 权限 | 用途 |
 |---|---|
 | `downloads` | 监听 `chrome.downloads.onCreated` 接管下载；在后台确认后取消浏览器下载；用户点“下载”而后台不可用时回退到浏览器下载 |
-| `cookies` | 读取目标 URL 的 Cookie，放进 `RequestSpec::headers` 的 `Cookie` 头交给后台；只在内存里拼接，不写存储、不写日志 |
+| `cookies` | 读取目标 URL 的 Cookie（含 Chrome 按顶层网站分开保存的，只取当前网站那一份），放进 `RequestSpec::headers` 的 `Cookie` 头交给后台；只在内存里拼接，不写存储、不写日志 |
 | `webRequest` | 只观察（不阻塞、不改写）`onBeforeRequest` / `onBeforeSendHeaders` / `onHeadersReceived`：嗅探媒体响应，记录下载前的请求方法、Referer、UA、大小 |
 | `nativeMessaging` | 通过 `com.wazixuan.sluice`（`sluice-host`）发送 `Hello`、`Capture`、`Get` |
 | `storage` | `storage.session` 存每页嗅探列表、受保护标记、Alt 点击、最近错误；`storage.local` 存每个网站是否隐藏页面按钮 |
 | `contextMenus` | 右键菜单“用 Sluice 下载”（链接、图片、视频、音频） |
-| `scripting` | 在发起点击的文档的隔离环境里核对一次性凭据，读取用户实际点击的文件地址 |
 | `downloads.ui` | 网页跳转到附件时短暂隐藏下载提示，减少交接时闪现的“已取消”。Chrome 的开关影响该配置的全部窗口，每批最多请求隐藏 1.2 秒 |
 | `<all_urls>` | 嗅探与 Cookie 读取需要覆盖任意站点；只访问页面已经发出的请求与目标 URL |
 
@@ -65,8 +66,7 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 
 ### 接管下载
 
-- 同意后，在普通页面直接左键点击常见压缩包、安装包或 ISO 链接时，先交给桌面端按自动接管设置处理。此时还没有响应头，大小未知。成功时不创建 Chrome 下载。拒绝、断开或超时则由 Chrome 下载，扩展无法响应时恢复原链接点击。
-- 自动跳转和其他未提前识别的下载仍经过浏览器。检测到附件响应时临时隐藏提示，交接结束或到期时恢复。浏览器可能抢先显示气泡。同一配置的其他窗口也可能短暂看不到提示。仅在桌面端确认接收并取消浏览器任务后，移除该 ID 对应的用户取消记录。
+- 点击链接不会被拦截，一律先由 Chrome 自己请求。这样网站能收到原来的来源页（Referer），只能用一次的链接也先到 Chrome 手里。检测到附件响应时临时隐藏提示，交接结束或到期时恢复。浏览器可能抢先显示气泡。同一配置的其他窗口也可能短暂看不到提示。仅在桌面端确认接收并取消浏览器任务后，移除该 ID 对应的用户取消记录。
 - 手动检查时可分别测试普通 ISO 链接、自动跳转、Alt 点击、桌面端关闭接管和同时点击两个链接。确认成功时只有桌面任务，拒绝时只有 Chrome 下载，之后其他下载的提示正常。
 
 - 只处理 `http`/`https` 的 `chrome.downloads` 条目；`blob:`、`data:`、其他协议不接管。
@@ -76,7 +76,11 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 - 对已创建的 Chrome 下载，顺序固定：先判定 → 补全上下文（Cookie、Referer、UA、大小、POST 标记）→ 再判定 →
   `connectNative` 发送 `Command::Capture` → **只有回复 `ok` 或 `task` 才调用
   `chrome.downloads.cancel`**。
-- 3 秒超时、`connectNative` 抛错、端口断开、`declined`、`error`、无效消息：都不取消，
+- 文件名确定前（`onDeterminingFilename`）Chrome 会等交接有结果，最多 8 秒，所以很快下完的小文件不会出现两份。
+  扩展不改文件名；后台没运行、超时或 worker 退出时照常放行。
+- 同时交接最多 4 个，其余排队（最多 64 个）；轮到时 Chrome 已经下完的就不再交接。
+- 桌面端可以先看一眼文件再回答。回复 `not-fetchable`（它自己取不到）时由 Chrome 继续下载。
+- 3 秒超时（从桌面端收到请求算起）、`connectNative` 抛错、端口断开、`declined`、`error`、无效消息：都不取消，
   浏览器继续下载。判定逻辑在 `lib/capture.js` 的 `runCapture`，测试覆盖每个分支。
 - 后台 probe 失败时（例如 `Capture` 回复 `error`），浏览器下载没有被取消，照常完成；
   popup/页面里点“下载”而失败时用 `chrome.downloads.download` 让浏览器重新下载。
@@ -85,16 +89,19 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 
 - `webRequest.onHeadersReceived` 只观察，不改请求。按 Content-Type 和扩展名识别：
   - m3u8：`application/vnd.apple.mpegurl`、`application/x-mpegurl`、`application/mpegurl`、
-    `audio/mpegurl`、`audio/x-mpegurl`，或扩展名 `.m3u8`；
+    `audio/mpegurl`、`audio/x-mpegurl`，或扩展名 `.m3u8`、`.m3u8.txt`；
   - 视频：`video/*` 或常见视频扩展名；音频：`audio/*` 或常见音频扩展名。
 - 忽略分片：`.ts`、`.m4s`、`.m2ts`、`.m4f` 与 `video/mp2t`、`video/iso.segment` 等类型。
 - 小于 512 KB 的媒体忽略（`content-length`；206 用 `content-range` 的总长）。
 - 每页列表存在 `chrome.storage.session`（key `tabs:<tabId>`），按 URL 去重，最多 50 条，
-  新的在前。导航及原址刷新（`tabs.onUpdated` 的 `url` 变化或 `status` 变为 `loading`）、关闭（`tabs.onRemoved`）、替换
+  新的在前。打开新页面或刷新、关闭（`tabs.onRemoved`）、替换
   （`tabs.onReplaced`）时清除；浏览器启动时清掉已不存在的标签页。
+- 网页只改自己的地址（`history.pushState`、`#`）时列表保留；路径变了，之前发现的排到后面，不计入角标。
+  Chrome 对两种情况发同样的 `loading`，所以用“有没有 main_frame 请求”和页面脚本的 `documentId` 区分。
+- 列表满时先去掉旧文件，播放列表最后才去掉。页面有播放列表时，同一目录下只有编号不同的小文件（32 MB 以下）从第三个起不再列出。
 - 工具栏角标显示当前标签页的条目数。弹窗标题旁显示已加载的扩展版本。
 - 按完整 URL 去重，保留同页不同清晰度或不同资源参数。页面切换会隔离播放列表缓存，并忽略已跟踪的旧页面子请求。请求归属只在当前工作线程内有效。
-- 运行 `z3 extension/test/reload.smt2` 检查事件模型，预期两个 sat（旧行为反例）和六个 unsat。模型假定收到导航事件、能关联请求并且存储操作成功。实际 JS 的异步交错由 `test/consent.test.js` 测试。
+- 运行 `z3 extension/test/reload.smt2` 检查事件模型，预期两个 sat（旧行为反例）和七个 unsat。模型假定收到导航事件、能关联请求并且存储操作成功。实际 JS 的异步交错由 `test/consent.test.js` 测试。
 - m3u8 额外抓取一次（`credentials: 'include'`，内存中只去重不落盘）解析可选清晰度。默认“自动”发送主列表，手选时按条目 ID 和选项 ID 查找同源子列表。独立音轨保留主列表以免丢失声音；发现 DRM / 非 identity KEYFORMAT / 非 AES-128 加密时标记受保护。
 
 ### 受保护（EME）
@@ -110,6 +117,8 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 - 开启后，有 `<video>` 正在播放且列表含可下载视频或 HLS 时，播放器左上角显示小按钮；closed shadow DOM，样式与页面隔离，
   深浅色跟随 `prefers-color-scheme`。
 - 按钮跟随可见面积最大的播放中视频，滚动离开视口时隐藏。面板展开时固定到所选播放器，按 Esc 或点击外部收起。列表仍按标签页组织。
+- 播放器在 shadow DOM 里时，发现媒体而找不到播放器才去查找，至少间隔 2 秒。
+- 不论按钮是否开启，页面脚本都把正在播放（或刚暂停）的视频告诉 service worker，弹出页据此标出“当前播放器”。
 - 点开显示与弹出页相同的列表（来自 service worker 的同一份每页数据）。
 - “在本站隐藏”只影响当前站点，存入 `chrome.storage.local`（键 `hiddenSites`），
   该站点后续不再显示；弹出页底部的“在本站显示”可以恢复。
@@ -146,8 +155,8 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 10. **扩展自己的下载**：在弹出页点“下载”而后台不可用 → 回退的浏览器下载不会被再次
     接管（`byExtensionId`）。
 11. **Alt 点击**：按住 Alt 点击下载链接 → 浏览器自己下载；松开后再点 → 正常接管。
-12. **无痕窗口**：无痕窗口里下载 → 不接管（默认无痕不启用；`chrome.extension.
-    inIncognitoContext` 与 `tab.incognito` 双保险）。
+12. **无痕窗口**：无痕窗口里下载 → 不接管。清单里写了 `"incognito": "not_allowed"`，
+    Chrome 不让扩展在无痕窗口里运行，也就不会把普通窗口的 Cookie 用到那里。
 13. **嗅探识别**：打开含 `<video src="....mp4">` 的页面（>512 KB）→ 角标显示 1，弹出页
     列出名称、类型“视频”、大小；音频页面同理；`.m3u8` 页面显示“HLS”和清晰度（如
     `1080p, 720p`）——可用本地测试服务器或 `crates/testserver` 提供。

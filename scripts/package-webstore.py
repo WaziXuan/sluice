@@ -9,12 +9,12 @@ FILES = """
 _locales/en/messages.json _locales/zh_CN/messages.json
 background.js host.js content/media.js content/content.js content/feedback.js
 icons/icon16.png icons/icon32.png icons/icon48.png icons/icon128.png
-lib/capture.js lib/connection.js lib/diag.js lib/entries.js lib/format.js lib/groups.js lib/m3u8.js lib/sites.js lib/sniff.js lib/tracks.js
+lib/capture.js lib/connection.js lib/cookies.js lib/diag.js lib/entries.js lib/format.js lib/groups.js lib/m3u8.js lib/sites.js lib/sniff.js lib/tracks.js
 popup/connection.js popup/diag.js popup/popup.css popup/popup.html popup/popup.js popup/recovery.js popup/sites.js popup/tasks.js
 sw/consent.js sw/diag.js sw/feedback.js sw/recovery.js sw/requests.js sw/sites.js sw/tabstate.js sw/tasks.js
 welcome/welcome.css welcome/welcome.html welcome/welcome.js
 """.split()
-PERMISSIONS = {"downloads", "downloads.ui", "scripting", "cookies", "webRequest", "nativeMessaging", "storage", "contextMenus"}
+PERMISSIONS = {"downloads", "downloads.ui", "cookies", "webRequest", "nativeMessaging", "storage", "contextMenus"}
 
 
 def verify(path):

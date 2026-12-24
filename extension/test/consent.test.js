@@ -1,7 +1,6 @@
 // The service worker with a stand-in for chrome.*: nothing happens before the user agrees.
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { webcrypto } from 'node:crypto';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,6 +28,7 @@ globalThis.chrome = {
   contextMenus: { removeAll: (fn) => fn(), create: () => {}, onClicked: on('menu') },
   downloads: {
     onCreated: on('download'),
+    onDeterminingFilename: on('name'),
     cancel: async (id) => { calls.cancelled.push(id); },
     download: async () => 1,
   },
@@ -120,113 +120,26 @@ test('agreeing turns it on and taking it back clears what was noted', async () =
   assert.deepEqual(calls.cancelled, [2]);
 });
 
-test('verified top-level clicks hand off directly; missing host falls back once without recapture', async () => {
-  await ask({type:'setConsent',allowed:true}, welcome);
-  const url='https://cdn.test/disk.iso';
-  const sender={...script,frameId:0,documentId:'doc-7'};
-  const message={type:'directClick',ticket:'1'.repeat(32)};
-  const fallback=[];
-  const start=calls.sent.length;
-  chrome.scripting={executeScript:async ({target,world})=>{
-    assert.deepEqual(target,{tabId:7,documentIds:['doc-7']});
-    assert.equal(world,'ISOLATED');
-    return [{result:{url,referrer:'https://site.test/'}}];
-  }};
-  chrome.downloads.download=async ({url})=>{fallback.push(url);return 101};
-  await ask({...message,url},sender);
-  await ask(message,{...sender,frameId:2});
-  await ask(message,{...sender,tab:{...page,incognito:true}});
-  assert.equal(calls.sent.length,start);
-  assert.equal((await ask(message,sender)).ok,true);
-  assert.equal(calls.sent.length,start+1);
-  assert.equal(calls.sent.at(-1).capture.explicit,false);
-  assert.deepEqual(fallback,[]);
-  const normal=chrome.runtime.connectNative;
-  chrome.runtime.connectNative=()=>{throw Error('not installed')};
-  assert.equal((await ask(message,sender)).ok,true);
-  assert.deepEqual(fallback,[url]);
-  chrome.runtime.connectNative=normal;
-  listeners.download({...download(101),byExtensionId:'self'});
-  await settle();
-  assert.equal(calls.sent.length,start+1);
-  await ask({type:'setConsent',allowed:false},welcome);
-  await ask(message,sender);
-  assert.equal(calls.sent.length,start+1);
-});
-test('real content script hands off trusted clicks once and replays only when unreachable', async () => {
-  await ask({ type: 'setConsent', allowed: true }, welcome);
-  const sender = { ...script, frameId: 0, documentId: 'doc-7' };
-  const url = 'https://cdn.test/ubuntu-arm64.iso?mirror=1';
-  let click, changed, message, offline = false;
-  let prevented = 0, replayed = 0;
-  const win = { addEventListener(name, fn, capture) {
-    if (name === 'click' && !capture) click = fn;
-  } };
+test('a click on a file link stays with the page, so Chrome sends its Referer', async () => {
+  const added = [];
+  const win = { addEventListener(name, fn) { added.push([name, fn]); } };
   win.top = win;
-  class Anchor {
-    href = url;
-    isConnected = true;
-    target = '';
-    relList = { contains: () => false };
-    hasAttribute(name) { return this.attributes?.includes(name) ?? false; }
-    closest(selector) { return selector === 'form' && this.inForm ? {} : null; }
-    cloneNode() { return { click() { replayed++; } }; }
-  }
-  const context = {
+  runInNewContext(readFileSync(new URL('../content/content.js', import.meta.url), 'utf8'), {
     window: win, document: { readyState: 'loading', addEventListener() {} },
-    HTMLAnchorElement: Anchor, location: new URL(page.url), URL, crypto: webcrypto,
     chrome: {
-      runtime: { id: 'self', sendMessage(m) {
-        if (m.type === 'directClick') message = m;
-        if (offline) throw Error('unreachable');
-        return ask(m, sender);
-      } },
-      storage: { onChanged: { addListener(fn) { changed = fn; } } },
+      runtime: { id: 'self', sendMessage: async () => ({ allowed: true }) },
+      storage: { onChanged: { addListener() {} } },
     },
-  };
-  runInNewContext(readFileSync(new URL('../content/content.js', import.meta.url), 'utf8'), context);
-  let consumed;
-  chrome.scripting.executeScript = async ({ args }) => {
-    consumed = context.__sluiceTakeClick(args[0]);
-    return [{ result: consumed }];
-  };
-  const event = {
-    isTrusted: true, cancelable: true, button: 0, composedPath: () => [new Anchor()],
-    preventDefault() { prevented++; },
-  };
+  });
   await settle();
-  const start = calls.sent.length;
-  for (const anchor of [
-    { attributes: ['download'], download: '' },
-    { inForm: true },
-    { attributes: ['data-method'], dataset: { method: 'post' } },
-    { href: 'blob:https://site.test/file.iso' },
-    { href: 'data:application/octet-stream,bytes' },
-  ]) {
-    const link = Object.assign(new Anchor(), anchor);
-    const result = await click({ ...event, composedPath: () => [link] });
-    assert.equal(result, undefined);
-  }
-  assert.deepEqual([prevented, replayed, calls.sent.length], [0, 0, start]);
-  for (const patch of [{ altKey: true }, { ctrlKey: true }, { button: 1 }, { isTrusted: false },
-    { defaultPrevented: true }, { composedPath: () => [Object.assign(new Anchor(), { href: page.url })] }]) {
-    await click({ ...event, ...patch });
+  let prevented = 0;
+  for (const [name, fn] of added) {
+    if (name === 'click') {
+      fn({ isTrusted: true, cancelable: true, button: 0, preventDefault() { prevented += 1; },
+        composedPath: () => [{ href: 'https://cdn.test/a.zip' }] });
+    }
   }
   assert.equal(prevented, 0);
-  await click(event);
-  assert.equal(consumed.url, url);
-  assert.deepEqual(Object.keys(message).sort(), ['ticket', 'type']);
-  assert.equal(context.__sluiceTakeClick(message.ticket), null);
-  assert.equal(calls.sent.length, start + 1);
-  assert.equal(calls.sent.at(-1).capture.request.url, url);
-  assert.deepEqual([prevented, replayed], [1, 0]);
-  offline = true;
-  await click(event);
-  assert.deepEqual([prevented, replayed], [2, 1]);
-  await ask({ type: 'setConsent', allowed: false }, welcome);
-  changed({ consent: {} }, 'local');
-  await click(event);
-  assert.deepEqual([prevented, replayed], [2, 1]);
 });
 
 test('attachment response restores UI on both outcomes and cleans only accepted items', async () => {
@@ -252,6 +165,83 @@ test('attachment response restores UI on both outcomes and cleans only accepted 
   assert.deepEqual(toggles, [false, true, false, true]);
   assert.equal(calls.cancelled.includes(203), false);
   await ask({ type: 'setConsent', allowed: false }, welcome);
+});
+
+test('Chrome gets its answer about the file name after the handover, and at once for anything else', async () => {
+  const order = [];
+  const { cancel } = chrome.downloads;
+  chrome.downloads.cancel = async (id) => { order.push(`cancel ${id}`); };
+  const name = (id) => new Promise((done) => {
+    assert.equal(listeners.name(download(id), () => { order.push(`name ${id}`); done(); }), true);
+  });
+  try {
+    listeners.download(download(301));
+    await name(301); // not enabled: nothing to wait for
+    await ask({ type: 'setConsent', allowed: true }, welcome);
+    listeners.download(download(302));
+    await Promise.all([name(302), name(303)]);
+    assert.deepEqual(order, ['name 301', 'name 303', 'cancel 302', 'name 302']);
+  } finally {
+    chrome.downloads.cancel = cancel;
+    await ask({ type: 'setConsent', allowed: false }, welcome);
+  }
+});
+
+test('Chrome keeps a file the app could not get, and a file goes by the name its site gives it', async () => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  const before = calls.cancelled.length;
+  calls.reply = 'declined';
+  listeners.received({ ...video, url: 'https://cdn.test/get.php?id=1', type: 'main_frame', responseHeaders: [
+    { name: 'Content-Disposition', value: 'attachment; filename="thesis.pdf"' }] });
+  listeners.download({ ...download(310), url: 'https://cdn.test/get.php?id=1' });
+  await settle();
+  calls.reply = 'ok';
+  assert.equal(calls.sent.at(-1).capture.file_name, 'thesis.pdf');
+  assert.equal(calls.cancelled.length, before);
+  await ask({ type: 'setConsent', allowed: false }, welcome);
+});
+
+test('a download that an extension started is left alone, although the event does not say so', async () => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  const before = calls.sent.length;
+  let known = { byExtensionId: 'other', state: 'in_progress' };
+  chrome.downloads.search = async ({ id }) => (known ? [{ ...download(id), ...known }] : []);
+  try {
+    listeners.download(download(320));
+    await settle();
+    known = null; // removed meanwhile
+    listeners.download(download(321));
+    await settle();
+    assert.equal(calls.sent.length, before);
+    known = { state: 'in_progress' };
+    listeners.download(download(322));
+    await settle();
+    assert.equal(calls.sent.length, before + 1);
+  } finally {
+    delete chrome.downloads.search;
+    await ask({ type: 'setConsent', allowed: false }, welcome);
+  }
+});
+
+test('a file from an embedded page takes the cookies kept for the page around it, and no others', async (t) => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  const { getAll } = chrome.cookies;
+  t.after(async () => { chrome.cookies.getAll = getAll; await ask({ type: 'setConsent', allowed: false }, welcome); });
+  let old = false;
+  chrome.cookies.getAll = async (query) => {
+    if (!('partitionKey' in query)) return [{ name: 'plain', value: '1' }];
+    if (old) throw new TypeError('Unexpected property');
+    return [{ name: 'plain', value: '1' }, { name: 'here', value: '2', partitionKey: { topLevelSite: 'https://site.test' } },
+      { name: 'elsewhere', value: '3', partitionKey: { topLevelSite: 'https://bank.test' } }];
+  };
+  const sent = async (id) => {
+    listeners.download({ ...download(id), url: `https://cdn.test/${id}.zip`, tabId: 7 });
+    await settle();
+    return calls.sent.at(-1).capture.request.headers.find(([name]) => name === 'Cookie')[1];
+  };
+  assert.equal(await sent(340), 'plain=1; here=2');
+  old = true;
+  assert.equal(await sent(341), 'plain=1');
 });
 
 test('HLS selection resolves only stored choices, including extensionless child playlists', async (t) => {
@@ -326,9 +316,66 @@ test('clear is ordered after an arrival even when storage reads have not finishe
   await ask({ type: 'setConsent', allowed: true }, welcome);
   t.after(() => ask({ type: 'setConsent', allowed: false }, welcome));
   listeners.received(video);
-  listeners.updated(7, { url: page.url });
+  listeners.updated(7, { status: 'loading' });
   await settle();
   assert.equal((await ask({ type: 'getState' }, script)).entries.length, 0);
+});
+
+test('a page that changes its own address keeps its list; what was found before another path counts as old', async (t) => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  t.after(() => ask({ type: 'setConsent', allowed: false }, welcome));
+  const names = async () => (await ask({ type: 'popupState', tabId: 7 }, welcome)).entries.map((e) => e.name);
+  const stored = () => chrome.storage.session.all()['tabs:7'];
+  const load = async (url) => {
+    listeners.before({ ...video, url, type: 'main_frame', requestId: url });
+    listeners.updated(7, { status: 'loading', url });
+    await settle();
+  };
+  const see = async (name) => { listeners.received({ ...video, url: `https://cdn.test/${name}` }); await settle(); };
+  await load('https://site.test/a');
+  await see('one.mp4');
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/a?t=30' });
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/a?t=30#comments' });
+  await settle();
+  assert.deepEqual(await names(), ['one.mp4']);
+  assert.equal(stored()[0].old, undefined);
+  // Found long before the address changed.
+  const list = stored();
+  list[0].ts -= 60_000;
+  await chrome.storage.session.set({ 'tabs:7': list });
+  await see('two.mp4');
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/b' });
+  await settle();
+  assert.deepEqual(stored().map((e) => [e.name, !!e.old]), [['two.mp4', false], ['one.mp4', true]]);
+  await see('one.mp4');
+  assert.deepEqual(stored().map((e) => [e.name, !!e.old]), [['one.mp4', false], ['two.mp4', false]]);
+  // A link that became a download is no new page.
+  const file = { ...download(330), url: 'https://site.test/x.zip' };
+  listeners.before({ ...video, url: file.url, type: 'main_frame', requestId: 'file' });
+  listeners.download(file);
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/b?t=1' });
+  await settle();
+  assert.equal((await names()).length, 2);
+  await load('https://site.test/b');
+  assert.deepEqual(await names(), []);
+});
+
+test('a page that came without a visible request is noticed by its document', async (t) => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  t.after(() => ask({ type: 'setConsent', allowed: false }, welcome));
+  const from = (documentId) => ({ ...script, frameId: 0, documentId });
+  const state = async (documentId) => (await ask({ type: 'getState' }, from(documentId))).entries.map((e) => e.name);
+  listeners.updated(7, { status: 'loading' });
+  await state('first');
+  listeners.received(video);
+  await settle();
+  assert.deepEqual(await state('first'), ['v.mp4']);
+  await new Promise((done) => { setTimeout(done, 5); });
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/next' });
+  listeners.received({ ...video, url: 'https://cdn.test/early.mp4' });
+  await settle();
+  assert.deepEqual(await state('second'), ['early.mp4']);
+  assert.deepEqual(await state('second'), ['early.mp4']);
 });
 
 test('old HLS inspection cannot overwrite a fresh master at the same address', async (t) => {

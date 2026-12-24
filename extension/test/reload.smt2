@@ -1,5 +1,7 @@
 ; Run with z3 extension/test/reload.smt2. Model one arbitrary tab and URL.
 ; A generation represents one page object. Only observed requests are modeled.
+; "reload" is a new document. A page that only changes its own address ("moved")
+; keeps its entries and its generation; its entries may be marked as old.
 ; Count is for the exact URL, not the filename or a guessed content identity.
 ; Serial writes are modeled in enqueue order. Dropping entries at the cap can
 ; only reduce their multiplicity. This is not a model of Chrome event delivery.
@@ -8,6 +10,7 @@
 (declare-const origin Int)
 (declare-const count Int)
 (declare-const reload Bool)
+(declare-const moved Bool)
 (declare-const response Bool)
 (declare-const inspection Bool)
 (declare-const sameUrl Bool)
@@ -16,6 +19,7 @@
 (assert (and (<= 0 count) (<= count 1)))
 (assert (not (and reload (or response inspection))))
 (assert (not (and response inspection)))
+(assert (not (and moved (or reload response inspection))))
 (define-fun fresh () Bool (= origin generation))
 (define-fun insert () Bool (and response fresh sameUrl))
 (define-fun applyInfo () Bool (and inspection fresh sameUrl (= count 1)))
@@ -54,6 +58,11 @@
 (pop)
 (push)
 (assert (and (< origin generation) (or (> nextCount count) applyInfo)))
+(check-sat) ; unsat
+(pop)
+; Changing the address neither drops nor adds an entry.
+(push)
+(assert (and moved (not evicted) (or (not (= nextCount count)) (not (= nextGeneration generation)))))
 (check-sat) ; unsat
 (pop)
 ; A current response is not accidentally suppressed by the old generation.

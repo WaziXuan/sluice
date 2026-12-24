@@ -2,7 +2,7 @@
 // in service-worker memory: sniffed entries, DRM protection, Alt+click marks,
 // the last send error, and the site preferences for the in-page button.
 
-import { addEntry, markProtected } from '../lib/entries.js';
+import { addEntry, countNew, markProtected } from '../lib/entries.js';
 
 const ENTRIES_PREFIX = 'tabs:';
 const PROTECTED_PREFIX = 'protected:';
@@ -12,6 +12,9 @@ const GEN_PREFIX = 'gen:';
 const PLAYERS_PREFIX = 'players:';
 const ACTIVE_PLAYER_PREFIX = 'activePlayer:';
 const TITLE_PREFIX = 'title:';
+const PAGE_PREFIX = 'page:';
+// A single-page site often asks for the next video just before it changes its address.
+const NEW_ENOUGH_MS = 5000;
 const HIDDEN_SITES_KEY = 'hiddenSites';
 
 const session = chrome.storage.session;
@@ -95,7 +98,7 @@ export function updateTabEntries(tabId, updater) {
     let next = await updater(current);
     if (!Array.isArray(next)) next = current;
     await session.set({ [entriesKey(tabId)]: next });
-    refreshBadge(tabId, next.length);
+    refreshBadge(tabId, countNew(next));
     return next;
   });
 }
@@ -207,10 +210,62 @@ export function writeFramePlayers(tabId, { gen, frameId = 0, players = [], activ
   });
 }
 
-export function clearTab(tabId) {
+function addressOf(url) {
+  try {
+    const { origin, pathname } = new URL(url);
+    return origin === 'null' ? '' : origin + pathname;
+  } catch {
+    return '';
+  }
+}
+
+/** The document last seen in a tab, or '' when none was noted. */
+export function readDocument(tabId) {
+  return serialize(async () => {
+    const key = `${PAGE_PREFIX}${tabId}`;
+    try {
+      return (await session.get(key))[key]?.document || '';
+    } catch {
+      return '';
+    }
+  });
+}
+
+export function noteDocument(tabId, document, url) {
+  return serialize(async () => {
+    const key = `${PAGE_PREFIX}${tabId}`;
+    const page = (await session.get(key))[key] || {};
+    await session.set({ [key]: { document, address: page.address || addressOf(url) } });
+  });
+}
+
+/**
+ * The page changed its own address without loading anything. What was found stays, because
+ * it may not be requested again; behind another path it counts as old from now on.
+ */
+export function noteAddress(tabId, url, now = Date.now()) {
   if (typeof tabId !== 'number' || tabId < 0) return Promise.resolve();
   return serialize(async () => {
+    const key = `${PAGE_PREFIX}${tabId}`;
+    const page = (await session.get(key))[key] || {};
+    const address = addressOf(url);
+    await session.set({ [key]: { ...page, address } });
+    if (!page.address || page.address === address) return;
+    const entries = await readEntries(tabId);
+    await session.set({
+      [entriesKey(tabId)]: entries.map((e) => (e.ts >= now - NEW_ENOUGH_MS ? e : { ...e, old: true })),
+    });
+    await session.remove(`${PROTECTED_PREFIX}${tabId}`);
+  });
+}
+
+/** Forgets a tab's page; only what was found at `since` or later stays, and is returned. */
+export function clearTab(tabId, since = 0) {
+  if (typeof tabId !== 'number' || tabId < 0) return Promise.resolve([]);
+  return serialize(async () => {
+    let kept = [];
     try {
+      if (since > 0) kept = (await readEntries(tabId)).filter((e) => e.ts >= since);
       const genKey = `${GEN_PREFIX}${tabId}`;
       const stored = await session.get(genKey);
       const nextGen = (typeof stored[genKey] === 'number' && stored[genKey] > 0 ? stored[genKey] : 1) + 1;
@@ -222,8 +277,9 @@ export function clearTab(tabId) {
         `${PLAYERS_PREFIX}${tabId}`,
         `${ACTIVE_PLAYER_PREFIX}${tabId}`,
         `${TITLE_PREFIX}${tabId}`,
+        `${PAGE_PREFIX}${tabId}`,
       ]);
-      await session.set({ [genKey]: nextGen });
+      await session.set({ [genKey]: nextGen, ...(kept.length ? { [entriesKey(tabId)]: kept } : {}) });
     } catch {
       // nothing to clear
     }
@@ -233,6 +289,7 @@ export function clearTab(tabId) {
       // tab gone
     }
     altMemory.delete(tabId);
+    return kept;
   });
 }
 
@@ -341,6 +398,7 @@ export async function clearStaleTabs(liveTabIds) {
         || key.startsWith(PLAYERS_PREFIX)
         || key.startsWith(ACTIVE_PLAYER_PREFIX)
         || key.startsWith(TITLE_PREFIX)
+        || key.startsWith(PAGE_PREFIX)
       ) {
         const id = Number(key.slice(key.indexOf(':') + 1));
         if (!liveTabIds.has(id)) remove.push(key);

@@ -212,6 +212,12 @@
   "connHintMalformed": {
     "message": "Received an unrecognized reply from Sluice desktop. Restart or update Sluice, then select Check again."
   },
+  "connOffline": {
+    "message": "Sluice cannot be reached. Chrome does the downloading"
+  },
+  "connOfflineStopped": {
+    "message": "Sluice is not running. Chrome does the downloading"
+  },
   "connHintError": {
     "message": "Could not check the connection. Chrome downloads continue normally."
   },
@@ -602,7 +608,13 @@
     "message": "If you updated the Chrome extension, reload it in chrome://extensions and check again."
   },
   "diagRepairReloadUnpacked": {
-    "message": "If you updated the extension files, reload the folder in chrome://extensions and check again."
+    "message": "If you updated the extension files, reload the extension in chrome://extensions and check again. The installed folder is %LOCALAPPDATA%\\Programs\\Sluice\\extension."
+  },
+  "diagRepairOutdatedUnpacked": {
+    "message": "The extension is older than the desktop app needs. Download the latest release, run Install.cmd in it, then press reload on the Sluice card in chrome://extensions. If it was loaded from another folder, load %LOCALAPPDATA%\\Programs\\Sluice\\extension instead."
+  },
+  "diagRepairOutdatedStore": {
+    "message": "The extension is older than the desktop app needs. Chrome updates the store version by itself. Check again later."
   },
   "diagRepairSingleCopy": {
     "message": "In chrome://extensions, keep only one Sluice extension enabled, then check again."

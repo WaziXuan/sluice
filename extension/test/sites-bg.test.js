@@ -1,6 +1,6 @@
-// Integration tests for 07: the background decision paths (onCreated and the
-// direct-link early path) use one shared site decision, never take over twice
-// after a bypass, and expose host / effective mode / reason to the popup.
+// Integration tests for 07: the background decision path (onCreated) uses the
+// site decision, never takes over twice after a bypass, and exposes host /
+// effective mode / reason to the popup.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startProcessHost } from './fixtures/process-host.js';
@@ -31,7 +31,6 @@ const sent = [];
 const cancelled = [];
 const erased = [];
 const downloadsStarted = [];
-let scriptReply = null;
 const tabsById = new Map([
   [10, { id: 10, url: 'https://site-a.test/watch', title: 'Site A', incognito: false }],
   [20, { id: 20, url: 'https://site-b.test/watch', title: 'Site B', incognito: false }],
@@ -49,9 +48,6 @@ globalThis.chrome = {
     cancel: async (id) => { cancelled.push(id); },
     erase: async (q) => { erased.push(q); },
     download: async (opts) => { downloadsStarted.push(opts.url); return 900 + downloadsStarted.length; },
-  },
-  scripting: {
-    executeScript: async () => [{ result: scriptReply }],
   },
   tabs: {
     get: async (id) => tabsById.get(id) || null,
@@ -147,18 +143,19 @@ test('05B forwards a bound session and leaves a definitively declined click to C
   assert.equal((await ask(start, sender(10))).ok, false);
   const active = await ask(start, popup);
   assert.equal(active.ok, true);
-  const click = (id, name) => {
-    scriptReply = { url: `${origin}/${name}`, referrer: `${origin}/` };
-    return ask({ type: 'directClick', ticket: 'a'.repeat(32) }, sender(id));
+  const click = async (id, name) => {
+    const item = downloadItem({ tabId: id, url: `${origin}/${name}`, referrer: `${origin}/` });
+    listeners.download(item);
+    await settle(processes ? 800 : 60);
+    return cancelled.includes(item.id);
   };
   // Another tab at the very same origin follows the ordinary capture path.
-  assert.equal((await click(20, 'elsewhere.zip')).ok, true);
+  await click(20, 'elsewhere.zip');
   const outside = frames.filter((frame) => frame.cmd === 'capture').at(-1);
   assert.equal(Object.hasOwn(outside.capture, 'relink'), false);
-  const fallbackBefore = downloadsStarted.length;
-  assert.equal((await click(10, 'unrelated.zip')).ok, true);
-  assert.equal(downloadsStarted.length, fallbackBefore + 1);
-  assert.equal((await click(10, 'relink.zip')).ok, true);
+  assert.equal(await click(10, 'unrelated.zip'), false, 'declined: Chrome keeps it');
+  assert.equal(await click(10, 'relink.zip'), true);
+  assert.equal(downloadsStarted.length, 0);
   const bound = frames.filter((frame) => frame.cmd === 'capture' && frame.capture.relink);
   assert.equal(bound.length, 2);
   assert.equal(bound[0].capture.relink, bound[1].capture.relink);
@@ -218,7 +215,6 @@ async function resetAll() {
   erased.length = 0;
   downloadsStarted.length = 0;
   replyMode = 'ok';
-  scriptReply = null;
   await ask({ type: 'setConsent', allowed: true }, popup);
   await setGlobalMode('ask');
   listeners.updated(10, { status: 'loading' });
@@ -357,19 +353,6 @@ test('07B: global off, Alt, POST, incognito, extension-initiated, unknown size, 
   assert.equal(sent.length, 1, 'normal capture reaches the manager, which declines');
   assert.equal(sent[0].capture.explicit, false);
   assert.equal(cancelled.length, 0, 'browser download is kept when the manager declines');
-  // The direct-link path agrees while global off: the manager declines, the
-  // extension replays one browser download, and the byExtensionId onCreated is skipped.
-  scriptReply = { url: 'https://cdn.test/07/disk.iso', referrer: 'https://site-a.test/' };
-  const offClick = await ask({ type: 'directClick', ticket: 'a'.repeat(32) }, { ...scriptA, frameId: 0 });
-  assert.equal(offClick.ok, true);
-  assert.equal(sent.length, 2);
-  assert.equal(sent[1].capture.explicit, false);
-  assert.deepEqual(downloadsStarted, ['https://cdn.test/07/disk.iso']);
-  listeners.download(downloadItem({ tabId: 10, url: 'https://cdn.test/07/disk.iso', byExtensionId: 'self' }));
-  await settle();
-  assert.equal(sent.length, 2, 'extension-started fallback is not taken over again');
-  assert.equal(cancelled.length, 0);
-
   replyMode = 'ok';
   await setGlobalMode('ask');
   sent.length = 0;
@@ -476,124 +459,30 @@ test('07C: pause 15 minutes, remaining time, expiry, manual resume, corrupt/roll
   assert.ok(again.site.pauseRemainingMs <= 300000 && again.site.pauseRemainingMs > 299000, String(again.site.pauseRemainingMs));
 });
 
-test('07D: the direct-link early path and onCreated share the same decision (no double takeover after a bypass)', async () => {
+test('07D: every global and site choice sends what it should, and an Alt click is left alone', async () => {
   await resetAll();
-  // Site A set to browser: direct path falls back to a Chrome download and the
-  // onCreated for it (tagged by the extension) is skipped: exactly one copy.
-  await ask({ type: 'siteSetRule', tabId: 10, mode: 'browser' }, popup);
-  scriptReply = { url: 'https://cdn.test/07/disk.iso', referrer: 'https://site-a.test/' };
-  const result = await ask({ type: 'directClick', ticket: 'a'.repeat(32) }, { ...scriptA, frameId: 0 });
-  assert.equal(result.ok, true);
-  assert.equal(sent.length, 0);
-  assert.deepEqual(downloadsStarted, ['https://cdn.test/07/disk.iso']);
-  listeners.download(downloadItem({ tabId: 10, url: 'https://cdn.test/07/disk.iso', byExtensionId: 'self' }));
-  await settle();
-  assert.equal(sent.length, 0);
-  assert.equal(downloadsStarted.length, 1);
-  assert.equal(cancelled.length, 0);
-
-  // Alt-held click on a site with a direct rule: one-time bypass on the direct
-  // path, and the download it starts is not taken over either.
   await ask({ type: 'siteSetRule', tabId: 10, mode: 'direct' }, popup);
   await ask({ type: 'altClick' }, scriptA);
-  scriptReply = { url: 'https://cdn.test/07/disk2.iso', referrer: 'https://site-a.test/' };
-  const altResult = await ask({ type: 'directClick', ticket: 'b'.repeat(32) }, { ...scriptA, frameId: 0 });
-  assert.equal(altResult.ok, true);
-  assert.equal(sent.length, 0, 'alt bypass skips the direct path');
-  assert.deepEqual(downloadsStarted.slice(-1), ['https://cdn.test/07/disk2.iso']);
   listeners.download(downloadItem({ tabId: 10, url: 'https://cdn.test/07/disk2.iso' }));
   await settle();
-  assert.equal(sent.length, 0, 'alt bypass also skips onCreated inside its window');
-  await settle(1600);
-
-  // After the alt window closes, the direct path hands off exactly once.
-  scriptReply = { url: 'https://cdn.test/07/disk3.iso', referrer: 'https://site-a.test/' };
-  const third = await ask({ type: 'directClick', ticket: 'c'.repeat(32) }, { ...scriptA, frameId: 0 });
-  assert.equal(third.ok, true);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].capture.url ?? sent[0].capture.request.url, 'https://cdn.test/07/disk3.iso');
-  assert.equal(downloadsStarted.length, 2, 'the direct path succeeded, no browser fallback');
-
-  // Agreement across both paths for every global/site combination.
+  assert.equal(sent.length, 0, 'alt bypass');
   await settle(1600);
   for (const globalMode of ['ask', 'direct', 'off']) {
     await setGlobalMode(globalMode);
     for (const rule of ['follow', 'browser', 'direct', 'ask']) {
       await ask({ type: 'siteSetRule', tabId: 10, mode: rule }, popup);
       sent.length = 0;
-      scriptReply = { url: 'https://cdn.test/07/agree-click.iso', referrer: 'https://site-a.test/' };
-      await ask({ type: 'directClick', ticket: 'd'.repeat(32) }, { ...scriptA, frameId: 0 });
-      await settle(20);
-      const directSent = sent.length;
-      sent.length = 0;
       listeners.download(downloadItem({ tabId: 10, url: 'https://cdn.test/07/agree-created.zip' }));
       await settle(40);
-      const createdSent = sent.length;
-      assert.equal(directSent, createdSent, `${globalMode}/${rule}`);
       // The extension blocks locally for a site deny rule while the global mode
       // could take over; with global off it forwards and the manager declines.
       const expectSent = rule !== 'browser' || globalMode === 'off';
-      assert.equal(createdSent, expectSent ? 1 : 0, `${globalMode}/${rule}`);
+      assert.equal(sent.length, expectSent ? 1 : 0, `${globalMode}/${rule}`);
     }
   }
 });
 
-test('07 direct browser fallback uses one ticket, stays private and is never recaptured', async () => {
-  await resetAll();
-  await ask({ type: 'siteSetRule', tabId: 10, mode: 'browser' }, popup);
-  const secret = 'private-test-marker';
-  const url = 'https://cdn.test/only-once.iso?' + secret;
-  const resolve = chrome.scripting.executeScript;
-  const download = chrome.downloads.download;
-  let ticket = { url };
-  let calls = 0;
-  chrome.scripting.executeScript = async () => {
-    const result = ticket;
-    ticket = null;
-    return [{ result }];
-  };
-  chrome.downloads.download = async (options) => {
-    calls++;
-    assert.ok(options.url === url);
-    listeners.headers({ url, method: 'GET', tabId: -1, initiator: 'chrome-extension://self' });
-    // Use a different site so only the extension marker prevents recapture.
-    listeners.download(downloadItem({ url, tabId: 20, byExtensionId: 'self' }));
-    return 901;
-  };
-  try {
-    const click = { type: 'directClick', ticket: 'e'.repeat(32) };
-    assert.deepEqual(await ask(click, scriptA), { ok: true });
-    assert.deepEqual(await ask(click, scriptA), {});
-    await settle(350);
-    assert.deepEqual([calls, sent.length, cancelled.length, erased.length], [1, 0, 0, 0]);
-    const state = await ask({ type: 'popupState', tabId: 10 }, popup);
-    assert.ok(!JSON.stringify([localArea.raw(), sessionArea.raw(), state]).includes(secret));
-
-    chrome.downloads.download = async () => { throw Error(url); };
-    ticket = { url };
-    const error = await ask(click, scriptA);
-    assert.equal(error.ok, false);
-    assert.ok(!JSON.stringify(error).includes(secret));
-  } finally {
-    chrome.scripting.executeScript = resolve;
-    chrome.downloads.download = download;
-  }
-});
-
-test('07 direct browser fallback preserves POST and non-HTTP requests', async () => {
-  await resetAll();
-  await ask({ type: 'siteSetRule', tabId: 10, mode: 'browser' }, popup);
-  const url = 'https://cdn.test/export.iso';
-  listeners.before({ url, method: 'POST', tabId: 10, type: 'main_frame' });
-  await settle();
-  for (const candidate of [url, 'blob:https://cdn.test/export.iso', 'data:text/plain,example.iso']) {
-    scriptReply = { url: candidate };
-    assert.deepEqual(await ask({ type: 'directClick', ticket: 'f'.repeat(32) }, scriptA), {});
-  }
-  assert.deepEqual([downloadsStarted.length, sent.length], [0, 0]);
-});
-
-test('07 revoked consent hides saved rules and pause and stops both capture paths', async () => {
+test('07 revoked consent hides saved rules and pause and stops the capture path', async () => {
   await resetAll();
   await ask({ type: 'siteSetRule', tabId: 10, mode: 'browser' }, popup);
   await ask({ type: 'sitePause', tabId: 10 }, popup);
@@ -601,17 +490,13 @@ test('07 revoked consent hides saved rules and pause and stops both capture path
   const state = await ask({ type: 'popupState', tabId: 10 }, popup);
   assert.equal(state.needsConsent, true);
   assert.equal(state.site, undefined);
-  scriptReply = { url: 'https://cdn.test/revoked.iso' };
-  assert.ok(!(await ask({ type: 'directClick', ticket: 'd'.repeat(32) }, scriptA)).ok);
   listeners.download(downloadItem());
   await settle();
   assert.deepEqual([downloadsStarted.length, sent.length, cancelled.length], [0, 0, 0]);
 });
 
-test('07 revocation during the direct policy read leaves the click to the page', async () => {
+test('07 revocation during the policy read leaves the download to Chrome', async () => {
   await resetAll();
-  await ask({ type: 'siteSetRule', tabId: 10, mode: 'browser' }, popup);
-  scriptReply = { url: 'https://cdn.test/revoked.iso' };
   const get = localArea.get;
   localArea.get = async (key) => {
     const snapshot = await get(key);
@@ -619,8 +504,9 @@ test('07 revocation during the direct policy read leaves the click to the page',
     return snapshot;
   };
   try {
-    assert.deepEqual(await ask({ type: 'directClick', ticket: 'c'.repeat(32) }, scriptA), {});
-    assert.deepEqual([downloadsStarted.length, sent.length], [0, 0]);
+    listeners.download(downloadItem({ url: 'https://cdn.test/revoked.iso' }));
+    await settle();
+    assert.deepEqual([downloadsStarted.length, sent.length, cancelled.length], [0, 0, 0]);
   } finally {
     localArea.get = get;
   }
@@ -789,8 +675,8 @@ test('05B clears a bound relink when its owning tab closes', async (t) => {
   listeners.removed(10);
   await settle();
   assert.equal((await ask({ type: 'recoveryStatus' }, popup)).session.status, 'canceled');
-  scriptReply = { url: 'https://site-a.test/file.zip', referrer: 'https://site-a.test/' };
-  await ask({ type: 'directClick', ticket: 'b'.repeat(32) }, scriptA);
+  listeners.download(downloadItem({ url: 'https://site-a.test/file.zip', referrer: 'https://site-a.test/' }));
+  await settle();
   const captures = frames.filter((frame) => frame.cmd === 'capture');
   assert.equal(captures.length, 1);
   assert.equal(Object.hasOwn(captures[0].capture, 'relink'), false);

@@ -23,7 +23,7 @@ const NATIVE_CODES = new Set([
   'DAEMON_OK', 'DAEMON_NOT_RUNNING', 'DAEMON_TIMEOUT', 'DAEMON_PROTOCOL_MISMATCH',
   'DAEMON_MALFORMED', 'DAEMON_ERROR', 'DAEMON_DISCONNECTED', 'DAEMON_NOT_CHECKED',
   'PROTOCOL_OK', 'PROTOCOL_MISMATCH', 'PROTOCOL_MISSING',
-  'VERSION_MATCH', 'VERSION_DIFF_COMPAT', 'EXT_VERSION_UNKNOWN', 'APP_VERSION_UNKNOWN',
+  'VERSION_MATCH', 'VERSION_DIFF_COMPAT', 'EXT_OUTDATED', 'EXT_VERSION_UNKNOWN', 'APP_VERSION_UNKNOWN',
   'NDM_OFF', 'NDM_BUSY', 'NDM_IDLE', 'NDM_CONNECTED', 'NDM_UNKNOWN',
 ]);
 const MAX_VERSION_LEN = 32;
@@ -41,6 +41,8 @@ export const ALL_REPAIR_KEYS = Object.freeze([
   'diagRepairUpdateDesktop',
   'diagRepairReloadExtension',
   'diagRepairReloadUnpacked',
+  'diagRepairOutdatedUnpacked',
+  'diagRepairOutdatedStore',
   'diagRepairSingleCopy',
   'diagRepairCheckAgain',
 ]);
@@ -285,7 +287,13 @@ function buildFromNativeFailure(native, checks) {
   }
 }
 
+/** The host knows which extension belongs to it. Its word counts more than comparing with the app. */
+function isOutdated(report) {
+  return report.checks.some((c) => c.id === 'version_compare' && c.status === 'fail' && c.code === 'EXT_OUTDATED');
+}
+
 function normalizeVersionCheck(report) {
+  if (isOutdated(report)) return;
   const app = report.appVersion;
   const ext = report.extensionVersion;
   if (app && ext) {
@@ -301,7 +309,7 @@ function addRepair(report, key) {
   if (!report.repairs.some((r) => r.key === key)) report.repairs.push({ key });
 }
 
-function collectRepairs(report, nativeKind) {
+function collectRepairs(report, nativeKind, { outdated, fromStore, versionsDiffer }) {
   const { checks } = report;
   const hostCode = checkCode(checks, 'host_binary');
   const pipeCode = checkCode(checks, 'pipe_reachable');
@@ -315,10 +323,11 @@ function collectRepairs(report, nativeKind) {
   if (daemonCode === 'DAEMON_TIMEOUT' || nativeKind === 'timeout') addRepair(report, 'diagRepairTimeout');
   if (daemonCode === 'DAEMON_MALFORMED') addRepair(report, 'diagRepairMalformed');
   if (protocolFail || report.status === 'incompatible') addRepair(report, 'diagRepairProtocol');
+  if (outdated) addRepair(report, fromStore ? 'diagRepairOutdatedStore' : 'diagRepairOutdatedUnpacked');
   if (report.status === 'ready' || report.status === 'off') {
     if (!report.diagSupported) {
       addRepair(report, 'diagRepairUpdateDesktop');
-    } else if (report.appVersion && report.extensionVersion && report.appVersion !== report.extensionVersion) {
+    } else if (versionsDiffer) {
       addRepair(report, report.install === 'unpacked' ? 'diagRepairReloadUnpacked' : 'diagRepairReloadExtension');
     }
   }
@@ -456,16 +465,21 @@ export function buildDiagReport(input) {
   normalizeVersionCheck(report);
   if (report.ownBridge === 'connected' && report.status === 'incompatible') report.ownBridge = 'incompatible';
 
+  const outdated = isOutdated(report);
+  // An older host cannot say which extension it expects; then any difference gets a hint.
+  const judged = native.kind === 'diag' && sanitizeVersion(native.message.ext_expected) !== null;
+  const versionsDiffer = !outdated
+    && !!(report.appVersion && report.extensionVersion && report.appVersion !== report.extensionVersion);
+  const fromStore = install === 'store' || (install === 'unknown' && opts.runtimeId === STORE_ID);
   report.repairs = [];
-  collectRepairs(report, native.kind);
+  collectRepairs(report, native.kind, { outdated, fromStore, versionsDiffer: versionsDiffer && !judged });
   if (report.otherExtension === 'other-sluice') addRepair(report, 'diagRepairSingleCopy');
 
-  const versionsDiffer = !!(report.appVersion && report.extensionVersion && report.appVersion !== report.extensionVersion);
   const notes = [];
   if (native.kind === 'unsupported') notes.push('diagHostUnsupported');
   if (versionsDiffer) {
     if (report.status === 'ready' || report.status === 'off') notes.push('diagVersionCompatNote');
-    notes.push('diagNoteDesktopUpdate');
+    if (!judged) notes.push('diagNoteDesktopUpdate');
   }
   if (report.otherExtension === 'other-sluice') notes.push('diagDoubleSluice');
   if (report.otherExtension === 'ndm') notes.push('diagNdmDetected');

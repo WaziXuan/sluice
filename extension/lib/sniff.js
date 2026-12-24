@@ -151,9 +151,9 @@ function isSegment(contentType, ext) {
   return false;
 }
 
-function isHls(contentType, ext) {
+function isHls(contentType, ext, url) {
   if (HLS_TYPES.has(contentType)) return true;
-  return ext === 'm3u8';
+  return ext === 'm3u8' || (ext === 'txt' && /\.m3u8\.txt$/i.test(new URL(url).pathname));
 }
 
 function isNonMedia(contentType) {
@@ -186,7 +186,7 @@ export function sniffResponse({ url, responseHeaders, statusCode } = {}) {
   const whole = ext === 'm4s' && statusCode === 206 && !SEGMENT_TYPES.has(contentType);
   if (!whole && isSegment(contentType, ext)) return null;
 
-  if (isHls(contentType, ext)) {
+  if (isHls(contentType, ext, url)) {
     return { url, kind: 'hls', contentType: contentType || null, size: null, name };
   }
 

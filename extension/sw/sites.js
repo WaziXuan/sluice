@@ -1,6 +1,6 @@
 // Chrome-facing site-rule service for the background worker. Thin glue over
 // lib/sites.js: reads chrome.storage.local, the connection tracker's global
-// mode and consent, and builds the context both takeover paths share.
+// mode and consent, and builds the context for an automatic capture.
 
 import {
   RULE_MODES,

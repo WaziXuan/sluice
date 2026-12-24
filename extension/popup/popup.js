@@ -396,7 +396,8 @@ async function init() {
     onAction: sendTaskAction,
     onRefresh: triggerTaskRefresh,
     onOpenDesktop: () => {
-      chrome.runtime.sendMessage({ type: 'taskOpenDesktop' }).catch(() => {});
+      chrome.runtime.sendMessage({ type: 'taskOpenDesktop' }).catch(() => null)
+        .then((result) => { if (!result?.ok) showNotice(msg('hostMissing')); });
     },
   });
   recoveryBanner = createRecoveryBanner({

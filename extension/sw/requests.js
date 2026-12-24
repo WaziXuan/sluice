@@ -90,7 +90,7 @@ const KNOWN_REASONS = new Set([
 const CAPTURE_REASONS = new Set([
   'no-consent', 'pause', 'global-off', 'global-ask', 'global-direct', 'site-browser',
   'site-ask', 'site-direct', 'origin-unknown-restricted', 'invalid-site', 'size-filter',
-  'type-filter', 'explicit',
+  'type-filter', 'explicit', 'not-fetchable',
 ]);
 
 function safeOpaqueRef(raw) {

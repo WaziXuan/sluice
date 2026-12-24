@@ -270,7 +270,9 @@ export function buildGroups({ entries = [], players = [], activePlayerId = null,
     }
   }
 
-  const roots = nodes.filter((n) => !n.parentId);
+  // What an earlier address of the page showed comes last.
+  const roots = nodes.filter((n) => !n.parentId)
+    .sort((a, b) => Number(!!a.entry.old) - Number(!!b.entry.old));
   const activePlayer = activePlayerId ? players.find((p) => p && p.playerId === activePlayerId) || null : null;
   const otherPlayers = players.filter((p) => p && p.playerId !== activePlayerId);
   const current = [];

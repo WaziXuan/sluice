@@ -13,8 +13,8 @@ export function newEntryId(now = Date.now(), rand = Math.random) {
   return `${a}-${b}`;
 }
 
-function mergeEntry(existing, entry) {
-  if (!existing) {
+function mergeEntry(known, entry) {
+  if (!known) {
     return {
       ...entry,
       id: entry.id || newEntryId(),
@@ -22,6 +22,8 @@ function mergeEntry(existing, entry) {
       quality: entry.quality ?? null,
     };
   }
+  // Asked for again, so it belongs to what the page shows now.
+  const { old, ...existing } = known;
   const pick = (key) => (entry[key] !== undefined && entry[key] !== null && entry[key] !== ''
     ? entry[key]
     : existing[key]);
@@ -43,16 +45,53 @@ function mergeEntry(existing, entry) {
   };
 }
 
+// Pieces of a stream are small; the episodes of a series may be numbered as well.
+const MAX_PIECE_BYTES = 32 * 1024 * 1024;
+
+/** Names that differ only in a number share this; null when the entry cannot be a piece. */
+function pieceKey(entry) {
+  if (entry.kind === 'hls' || entry.size > MAX_PIECE_BYTES) return null;
+  try {
+    const { origin, pathname } = new URL(entry.url);
+    const cut = pathname.lastIndexOf('/') + 1;
+    const name = pathname.slice(cut);
+    if (!/\d/.test(name.replace(/\.[^.]*$/, ''))) return null;
+    return [entry.frameId, origin + pathname.slice(0, cut), name.replace(/\d+/g, '#')].join('|');
+  } catch {
+    return null;
+  }
+}
+
+/** Next to a playlist, the third file of a numbered series is a piece of the stream. */
+function isPiece(list, entry) {
+  if (!list.some((e) => e && e.kind === 'hls')) return false;
+  const key = pieceKey(entry);
+  return key !== null && list.filter((e) => e && pieceKey(e) === key).length >= 2;
+}
+
+/** What has to go when the list is full: old before new, and a playlist only as the last resort. */
+function leastWanted(list) {
+  const other = (e) => e.kind !== 'hls';
+  const old = list.findLastIndex((e) => e.old && other(e));
+  return old > 0 ? old : Math.max(list.findLastIndex(other), 0) || list.length - 1;
+}
+
 /** Insert or refresh an entry; newest first, deduplicated by URL, capped at `limit`. */
 export function addEntry(entries, entry, { limit = MAX_ENTRIES_PER_TAB } = {}) {
   const list = Array.isArray(entries) ? entries : [];
   if (!entry || typeof entry.url !== 'string' || entry.url === '') return list.slice();
   const existing = list.find((e) => e && e.url === entry.url) || null;
+  if (!existing && isPiece(list, entry)) return list.slice();
   const merged = mergeEntry(existing, entry);
   const rest = list.filter((e) => e && e.url !== entry.url);
   const out = [merged, ...rest];
-  if (Number.isFinite(limit) && limit > 0 && out.length > limit) out.length = limit;
+  while (Number.isFinite(limit) && limit > 0 && out.length > limit) out.splice(leastWanted(out), 1);
   return out;
+}
+
+/** How many belong to what the page shows now. */
+export function countNew(entries) {
+  return Array.isArray(entries) ? entries.filter((e) => e && !e.old).length : 0;
 }
 
 export function findEntry(entries, id) {

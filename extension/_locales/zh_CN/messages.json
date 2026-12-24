@@ -212,6 +212,12 @@
   "connHintMalformed": {
     "message": "收到的桌面端返回无法识别，重启或更新 Sluice 后再点“重新检查”。"
   },
+  "connOffline": {
+    "message": "连不上 Sluice，下载由 Chrome 完成"
+  },
+  "connOfflineStopped": {
+    "message": "Sluice 没有运行，下载由 Chrome 完成"
+  },
   "connHintError": {
     "message": "连接检查失败，Chrome 下载仍可正常进行。"
   },
@@ -602,7 +608,13 @@
     "message": "如果更新了 Chrome 扩展，请在 chrome://extensions 里重新加载扩展，然后再检查。"
   },
   "diagRepairReloadUnpacked": {
-    "message": "如果更新了扩展文件，请在 chrome://extensions 里重新加载文件夹，然后再检查。"
+    "message": "如果更新了扩展文件，请在 chrome://extensions 里重新加载（安装后的文件夹是 %LOCALAPPDATA%\\Programs\\Sluice\\extension），然后再检查。"
+  },
+  "diagRepairOutdatedUnpacked": {
+    "message": "扩展比桌面端需要的旧。请下载最新的发布包，运行里面的 Install.cmd，然后在 chrome://extensions 的 Sluice 卡片上点重新加载。如果当初是从别的文件夹加载的，请改为加载 %LOCALAPPDATA%\\Programs\\Sluice\\extension。"
+  },
+  "diagRepairOutdatedStore": {
+    "message": "扩展比桌面端需要的旧。商店版由 Chrome 自动更新，稍后再检查即可。"
   },
   "diagRepairSingleCopy": {
     "message": "请在 chrome://extensions 里只保留一份启用中的 Sluice 扩展，然后再检查。"

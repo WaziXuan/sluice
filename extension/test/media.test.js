@@ -98,6 +98,54 @@ test('button tracks the visible top-left of the player and menu stays inside the
   assert.ok(edge.y - edge.height >= 8);
 });
 
+test('the page tells which video plays without the button, keeps it while paused, and reports again when told it is stale', async () => {
+  const video = (width) => ({
+    ...element('video'), isConnected: true, paused: false, matches: () => true, checkVisibility: () => true,
+    currentSrc: `https://cdn.test/${width}.mp4`, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: width, bottom: 300 }),
+  });
+  const [small, large] = [video(200), video(600)];
+  const doc = { ...element('document'), documentElement: element('html'), readyState: 'complete', querySelectorAll: () => [small, large] };
+  let gen = '1';
+  const reports = [];
+  const env = {
+    window: { ...element('window'), innerHeight: 700 }, document: doc,
+    requestAnimationFrame: () => 1,
+    ResizeObserver: class { observe() {} unobserve() {} },
+    MutationObserver: class { observe() {} },
+    chrome: {
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+      runtime: { sendMessage: async (message) => {
+        if (message.type !== 'reportPlayers') return { entries: [], docGen: '1' };
+        reports.push(message);
+        return message.docGen === gen ? { ok: true, docGen: gen } : { ok: false, stale: true, docGen: gen };
+      } },
+    },
+  };
+  load('content/media.js', env);
+  load('content/content.js', env);
+  const settled = () => new Promise((resolve) => { setTimeout(resolve, 5); });
+  const active = () => {
+    const { players, activePlayerId } = reports.at(-1);
+    return players.find((p) => p.playerId === activePlayerId)?.srcHint;
+  };
+  await settled();
+  assert.equal(active(), large.currentSrc);
+  large.paused = true;
+  doc.listeners.pause({ target: large, type: 'pause' });
+  await settled();
+  assert.equal(active(), small.currentSrc);
+  small.paused = true;
+  gen = '2';
+  doc.listeners.pause({ target: small, type: 'pause' });
+  await settled();
+  assert.equal(reports.at(-1).docGen, '2');
+  assert.deepEqual([active(), reports.at(-1).players[0].playing], [small.currentSrc, false]);
+  doc.listeners.emptied({ target: small, type: 'emptied' });
+  await settled();
+  assert.equal(reports.at(-1).players.length, 0);
+});
+
 test('content script follows the largest visible playing video, pins an open menu and respects the switch', async () => {
   const root = element('html');
   root.clientWidth = 1100;
@@ -124,6 +172,7 @@ test('content script follows the largest visible playing video, pins an open men
   const env = {
     window: win, document: doc,
     requestAnimationFrame(fn) { frame = fn; return 1; },
+    setTimeout: () => 1,
     ResizeObserver: class { observe() {} unobserve() {} },
     MutationObserver: class { observe() {} },
     chrome: {

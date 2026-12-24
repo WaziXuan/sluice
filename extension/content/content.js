@@ -17,6 +17,7 @@
   let currentDocGen = '';
   let buttonHidden = false;
   let floating = false;
+  let refused = false;
   let panelOpen = false;
 
   function send(message) {
@@ -69,11 +70,12 @@
   }
 
   let observing = false;
+  let observer = null;
   function observeDom() {
     if (observing) return;
     observing = true;
     scanMedia(document);
-    const mo = new MutationObserver((mutations) => {
+    observer = new MutationObserver((mutations) => {
       let removed = false;
       for (const video of players) {
         if (!video.isConnected) {
@@ -82,6 +84,7 @@
         }
       }
       if (removed) reportPlayers();
+      if (lastPlayed && !lastPlayed.isConnected) lastPlayed = null;
       if (anchor && !anchor.isConnected) updateVisibility();
       else if (players.size) schedulePlacement();
       for (const mutation of mutations) {
@@ -92,7 +95,52 @@
         }
       }
     });
-    mo.observe(document.documentElement || document, { childList: true, subtree: true });
+    observer.observe(document.documentElement || document, { childList: true, subtree: true });
+  }
+
+  // --- players inside a shadow root -------------------------------------------
+
+  const MEDIA_EVENTS = ['play', 'playing', 'pause', 'ended', 'emptied'];
+  const SEARCH_PAUSE_MS = 2000;
+  const openedRoots = new WeakSet();
+  let searchTimer = 0;
+  let searchedAt = 0;
+
+  function shadowRootOf(node) {
+    if (node.shadowRoot) return node.shadowRoot;
+    // A closed root is found this way too. Only elements a page defines itself are worth asking about.
+    return node.localName.includes('-') ? chrome.dom?.openOrClosedShadowRoot?.(node) ?? null : null;
+  }
+
+  /** Media events stay inside a shadow root, so listen in each one that holds a video. */
+  function openRoots(from) {
+    for (const node of from.querySelectorAll('*')) {
+      const root = shadowRootOf(node);
+      if (!root) continue;
+      openRoots(root);
+      if (openedRoots.has(root) || !root.querySelector('video, audio')) continue;
+      openedRoots.add(root);
+      observeDom();
+      root.addEventListener('encrypted', onEncrypted, true);
+      for (const event of MEDIA_EVENTS) root.addEventListener(event, onMediaStateChange, true);
+      observer.observe(root, { childList: true, subtree: true });
+      scanMedia(root);
+    }
+  }
+
+  /** A file was found but no player is known: look for one where the page keeps it apart. */
+  function searchRoots() {
+    if (players.size || searchTimer) return;
+    searchTimer = setTimeout(() => {
+      searchTimer = 0;
+      searchedAt = Date.now();
+      if (players.size) return;
+      openRoots(document);
+      if (!players.size) return;
+      updateVisibility();
+      reportPlayers();
+      refreshState();
+    }, Math.max(0, searchedAt + SEARCH_PAUSE_MS - Date.now()));
   }
 
   // --- Alt+click --------------------------------------------------------------
@@ -108,70 +156,15 @@
   window.addEventListener('click', reportAlt, true);
   window.addEventListener('auxclick', reportAlt, true);
 
-  // Only trusted clicks can mint a ticket. The page cannot access this
-  // extension's isolated world or supply an address in a runtime message.
-  const clicks = new Map();
-  globalThis.__sluiceTakeClick = (ticket) => {
-    const entry = clicks.get(ticket);
-    clicks.delete(ticket);
-    return entry || null;
-  };
-  let directEnabled = false;
-  let revision = 0;
-  function refreshConsent() {
-    if (embedded) return;
-    const current = ++revision;
-    directEnabled = false;
-    clicks.clear();
-    send({ type: 'consent' }).then((r) => {
-      if (current === revision) directEnabled = !!r?.allowed;
-    });
-  }
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.floating) {
       floating = changes.floating.newValue === true;
-      if (floating && resizeObserver) scanMedia(document);
-      else for (const video of players) untrack(video);
       if (embedded) refreshState();
       updateVisibility();
     }
     if (area === 'local' && changes.hiddenSites) refreshState();
-    if (area === 'local' && changes.consent) {
-      refreshState();
-      refreshConsent();
-    }
+    if (area === 'local' && changes.consent) refreshState().then(() => reportPlayers());
   });
-  refreshConsent();
-
-  window.addEventListener('click', async (event) => {
-    if (!directEnabled || !event.isTrusted || !event.cancelable || event.defaultPrevented
-      || event.button !== 0 || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey
-      || chrome.extension?.inIncognitoContext || window !== window.top || !chrome.runtime.id) return;
-    const link = event.composedPath().find((node) => node instanceof HTMLAnchorElement);
-    if (!link || !link.isConnected || link.closest?.('form')
-      || ['onclick', 'ping', 'referrerpolicy', 'download', 'data-method', 'data-turbo-method']
-        .some((attribute) => link.hasAttribute(attribute))
-      || link.download || link.relList.contains('noreferrer')
-      || !['', '_self', '_blank'].includes(link.target.toLowerCase())) return;
-    let target;
-    try { target = new URL(link.href); } catch { return; }
-    if (!/^https?:$/.test(target.protocol) || target.username || target.password || target.hash
-      || (location.protocol === 'https:' && target.protocol !== 'https:')
-      || !/\.(?:iso|zip|7z|rar|tar|gz|bz2|xz|zst|dmg|deb|rpm|msi|exe|apk)$/i.test(target.pathname)) return;
-    const ticket = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-      (b) => b.toString(16).padStart(2, '0')).join('');
-    const original = link.cloneNode(false);
-    original.href = target.href;
-    const referrer = link.relList.contains('noreferrer') || document.referrerPolicy === 'no-referrer'
-      ? '' : location.origin + '/';
-    clicks.set(ticket, { url: target.href, referrer });
-    event.preventDefault();
-    const result = await send({ type: 'directClick', ticket });
-    clicks.delete(ticket);
-    // Worker unreachable, extension reloaded or Chrome refused downloads.download.
-    // A detached anchor uses the original navigation without repeating page handlers.
-    if (!result?.ok) original.click();
-  }, false);
 
   // --- playing state ----------------------------------------------------------
 
@@ -182,6 +175,8 @@
   let lastInteractedPlayerId = null;
   let lastInteractedVideo = null;
   let lockedPlayerId = null;
+  // Paused to open the popup, most likely; still the one that was being watched.
+  let lastPlayed = null;
   let anchor = null;
   let resizeObserver;
   let frame = 0;
@@ -198,7 +193,7 @@
 
   function snapshotPlayers() {
     const out = [];
-    for (const video of players) {
+    for (const video of players.size || !lastPlayed ? players : [lastPlayed]) {
       if (!video.isConnected) continue;
       const sources = [];
       if (typeof video.querySelectorAll === 'function') {
@@ -235,11 +230,20 @@
   function activePlayerIdForRequest() {
     if (panelOpen && lockedPlayerId) return lockedPlayerId;
     if (anchor) return playerIdFor(anchor);
-    return lastInteractedPlayerId || '';
+    if (lastInteractedPlayerId) return lastInteractedPlayerId;
+    let largest = lastPlayed?.isConnected ? lastPlayed : null;
+    let most = -1;
+    for (const video of players) {
+      const { left, right, top, bottom } = video.getBoundingClientRect();
+      const area = (right - left) * (bottom - top);
+      if (area > most) [largest, most] = [video, area];
+    }
+    return largest ? playerIdFor(largest) : '';
   }
 
-  function reportPlayers() {
-    if (!floating) return Promise.resolve(null);
+  // The popup names the video that plays, with or without the button on the page.
+  function reportPlayers(again = false) {
+    if (refused) return Promise.resolve(null);
     return send({
       type: 'reportPlayers',
       docGen: currentDocGen,
@@ -250,6 +254,7 @@
         currentDocGen = res.docGen;
         globalThis.sluiceMedia?.setDocGen?.(currentDocGen);
       }
+      if (res?.stale && !again) return reportPlayers(true);
       return res;
     });
   }
@@ -263,7 +268,7 @@
   }
 
   function trackPlayer(media) {
-    if (!floating || players.has(media)) return;
+    if (players.has(media)) return;
     players.add(media);
     playerIdFor(media);
     if (!playerPlayTs.has(media)) playerPlayTs.set(media, Date.now());
@@ -280,11 +285,16 @@
     resizeObserver.unobserve(media);
   }
 
-  function onMediaStateChange({ target }) {
+  function onMediaStateChange({ target, type }) {
     if (!target.matches?.('video')) return;
     observeDom();
     if (!target.paused && !target.ended) trackPlayer(target);
-    else if (!panelOpen || target !== anchor) untrack(target);
+    else if (!panelOpen || target !== anchor) {
+      untrack(target);
+      // Emptied means another video takes its place.
+      if (type === 'emptied') lastPlayed = null;
+      else if (!players.size) lastPlayed = target;
+    }
     updateVisibility();
     reportPlayers();
     if (embedded) refreshState();
@@ -294,8 +304,8 @@
     if (!video.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
     const { left, right, top, bottom } = video.getBoundingClientRect();
     const rect = { left, right, top, bottom };
-    for (let parent = video.parentElement; parent && parent !== document.documentElement;
-      parent = parent.parentElement) {
+    const around = (node) => node.assignedSlot || node.parentElement || node.getRootNode?.().host;
+    for (let parent = around(video); parent && parent !== document.documentElement; parent = around(parent)) {
       const style = getComputedStyle(parent);
       if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
       const clip = parent.getBoundingClientRect();
@@ -755,6 +765,8 @@
     currentGroups = state.groups && typeof state.groups === 'object' ? state.groups : null;
     entries = Array.isArray(state.entries) ? state.entries : [];
     buttonHidden = state.hidden === true;
+    refused = state.needsConsent === true;
+    if (entries.length) searchRoots();
     updateVisibility();
     render();
   }
@@ -762,6 +774,7 @@
   function onRuntimeMessage(message) {
     if (!message || typeof message !== 'object') return;
     if (message.type === 'entriesChanged' || message.type === 'refresh') {
+      if (embedded) searchRoots();
       refreshState();
     }
   }
@@ -776,6 +789,7 @@
     resizeObserver.observe(document.documentElement);
     if (!embedded || document.querySelector('video, audio')) observeDom();
     if (embedded) window.addEventListener('pagehide', () => { if (players.size) { players.clear(); reportPlayers(); } });
+    window.addEventListener('pageshow', (event) => { if (event.persisted) refreshState().then(() => reportPlayers()); });
     window.addEventListener('scroll', schedulePlacement, { capture: true, passive: true });
     window.addEventListener('resize', schedulePlacement, { passive: true });
     document.addEventListener('fullscreenchange', schedulePlacement);
@@ -785,7 +799,7 @@
         dismiss();
         return;
       }
-      if (event.isTrusted === false || !floating) return;
+      if (event.isTrusted === false) return;
       const video = path.find((node) => node && typeof node.matches === 'function' && node.matches('video'))
         || (event.target && typeof event.target.matches === 'function' && event.target.matches('video') ? event.target : null);
       if (video && video.isConnected && players.has(video)) {
@@ -799,7 +813,7 @@
     document.addEventListener('keydown', (event) => {
       if (panelOpen && event.key === 'Escape') dismiss(true);
     }, true);
-    for (const event of ['play', 'playing', 'pause', 'ended', 'emptied']) {
+    for (const event of MEDIA_EVENTS) {
       document.addEventListener(event, onMediaStateChange, true);
     }
     await refreshState();
