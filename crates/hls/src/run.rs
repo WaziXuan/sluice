@@ -27,8 +27,8 @@ use crate::{
     crypto::decrypt_aes128_cbc,
     fetch::{
         self, MAX_ATTEMPTS, backoff_delay, build_headers, cancelled_error, fetch_bytes,
-        fetch_playlist, map_reqwest_error, origin_of, retry_after_from_headers, safe_url_of,
-        sleep_or_cancel, status_error,
+        fetch_playlist, io_error, map_reqwest_error, origin_of, retry_after_from_headers,
+        safe_url_of, sleep_or_cancel, status_error,
     },
     inspect,
     join::{self, PieceFile, StreamFiles},
@@ -244,7 +244,7 @@ pub(crate) async fn claim_part_dir(part_dir: &Path, id: TaskId) -> Result<()> {
     if let Some(parent) = part_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|e| Error::new(ErrorKind::Io, format!("无法创建下载目录：{e}")))?;
+            .map_err(|e| io_error("无法创建下载目录", e))?;
     }
     // Atomically claim a fresh `.part` directory, or reuse it only when our own
     // owner marker proves that an earlier run of this task created it.
@@ -252,10 +252,7 @@ pub(crate) async fn claim_part_dir(part_dir: &Path, id: TaskId) -> Result<()> {
         Ok(()) => {
             if let Err(e) = tokio::fs::write(&owner_file, expected_owner.as_bytes()).await {
                 let _ = tokio::fs::remove_dir_all(part_dir).await;
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    format!("无法写入临时目录归属标记：{e}"),
-                ));
+                return Err(io_error("无法写入临时目录归属标记", e));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -268,10 +265,7 @@ pub(crate) async fn claim_part_dir(part_dir: &Path, id: TaskId) -> Result<()> {
             }
         }
         Err(e) => {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("无法创建临时文件夹：{e}"),
-            ));
+            return Err(io_error("无法创建临时文件夹", e));
         }
     }
     Ok(())
@@ -837,11 +831,11 @@ async fn resume(shared: &Arc<Shared>, checkpoint: Option<Checkpoint>) -> Result<
     let mut remove = Vec::new();
     let mut entries = tokio::fs::read_dir(&shared.part_dir)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法读取临时文件夹：{e}")))?;
+        .map_err(|e| io_error("无法读取临时文件夹", e))?;
     while let Some(entry) = entries
         .next_entry()
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法读取临时文件夹：{e}")))?
+        .map_err(|e| io_error("无法读取临时文件夹", e))?
     {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
@@ -872,10 +866,7 @@ async fn resume(shared: &Arc<Shared>, checkpoint: Option<Checkpoint>) -> Result<
         if let Err(e) = tokio::fs::remove_file(&path).await
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("无法清理旧的临时文件：{e}"),
-            ));
+            return Err(io_error("无法清理旧的临时文件", e));
         }
     }
 
@@ -1468,20 +1459,20 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut file = tokio::fs::File::create(&tmp)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入片段：{e}")))?;
+        .map_err(|e| io_error("无法写入片段", e))?;
     file.write_all(bytes)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入片段：{e}")))?;
+        .map_err(|e| io_error("无法写入片段", e))?;
     file.flush()
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入片段：{e}")))?;
+        .map_err(|e| io_error("无法写入片段", e))?;
     file.sync_all()
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入片段：{e}")))?;
+        .map_err(|e| io_error("无法写入片段", e))?;
     drop(file);
     tokio::fs::rename(&tmp, path)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法保存片段：{e}")))?;
+        .map_err(|e| io_error("无法保存片段", e))?;
     Ok(())
 }
 
@@ -1597,7 +1588,7 @@ pub(crate) async fn publish_unique(src: &Path, target: &Path, ext: &str) -> Resu
                 .await
                 .map_err(|_| Error::new(ErrorKind::Internal, "无法保存文件"))?;
                 if let Err(e) = copy_res {
-                    return Err(Error::new(ErrorKind::Io, format!("无法保存文件：{e}")));
+                    return Err(io_error("无法保存文件", e));
                 }
                 #[cfg(windows)]
                 let move_res = move_no_replace(&staging, &candidate);
@@ -1618,7 +1609,7 @@ pub(crate) async fn publish_unique(src: &Path, target: &Path, ext: &str) -> Resu
                     }
                     Err(e) => {
                         let _ = tokio::fs::remove_file(&staging).await;
-                        return Err(Error::new(ErrorKind::Io, format!("无法保存文件：{e}")));
+                        return Err(io_error("无法保存文件", e));
                     }
                 }
             }

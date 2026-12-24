@@ -2859,3 +2859,167 @@ async fn time_goes_on_where_a_playlist_has_a_discontinuity() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_full_disk_is_said_at_once_when_ffmpeg_meets_it() {
+    let media = media_dir();
+    let count = media.path().join("runs");
+    let fake = media.path().join("ffmpeg-full.cmd");
+    let script = format!(
+        "@echo off\r\necho x>>\"{}\"\r\necho Error writing trailer: No space left on device 1>&2\r\nexit /b 1\r\n",
+        count.display()
+    );
+    std::fs::write(&fake, script).expect("write fake");
+    let server = TestServer::start().await;
+    server.set("/s0.ts", route(pattern(1024, 1)));
+    server.set(
+        "/full.m3u8",
+        route("#EXTM3U\n#EXTINF:1,\ns0.ts\n#EXT-X-ENDLIST\n"),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let url = server.url("/full.m3u8");
+    let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, true, None, None);
+    let error = run_job(&engine(Some(fake)), job, job_context(None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::DiskFull);
+    assert_eq!(
+        std::fs::read_to_string(count)
+            .expect("runs")
+            .lines()
+            .count(),
+        1
+    );
+}
+
+fn run_program(program: &std::path::Path, dir: &std::path::Path, args: &str) -> String {
+    let mut command = std::process::Command::new(program);
+    let out = command
+        .current_dir(dir)
+        .args(args.split_whitespace())
+        .output();
+    let out = out.expect("run");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The ID3 tag that HLS puts in front of bare sound, with its time.
+fn time_tag(seconds: u64) -> Vec<u8> {
+    let owner = b"com.apple.streaming.transportStreamTimestamp\0";
+    let mut tag = b"ID3\x04\0\0\0\0\0\x3fPRIV\0\0\0\x35\0\0".to_vec();
+    tag.extend_from_slice(owner);
+    tag.extend_from_slice(&(seconds * 90_000).to_be_bytes());
+    tag
+}
+
+#[tokio::test]
+async fn sound_with_tags_and_ac3_are_joined_and_h265_is_marked() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        return;
+    };
+    let media = media_dir();
+    let here = media.path();
+    let make = "-nostdin -v error -f lavfi";
+    let cut = "-f segment -segment_time 1 -segment_format";
+    run_program(
+        &ffmpeg,
+        here,
+        &format!("{make} -i sine=r=48000 -t 2 -c:a aac {cut} adts a%d.aac"),
+    );
+    run_program(
+        &ffmpeg,
+        here,
+        &format!("{make} -i sine=r=48000 -t 2 -c:a ac3 {cut} ac3 a%d.ac3"),
+    );
+    run_program(
+        &ffmpeg,
+        here,
+        &format!("{make} -i sine=r=48000 -t 2 -c:a eac3 {cut} eac3 a%d.eac3"),
+    );
+    let video = "-i testsrc=size=64x64:rate=25 -t 2 -g 25 -c:v";
+    run_program(
+        &ffmpeg,
+        here,
+        &format!("{make} {video} libx264 {cut} mpegts v%d.ts"),
+    );
+    let quiet = "-x265-params log-level=none";
+    run_program(
+        &ffmpeg,
+        here,
+        &format!("{make} {video} libx265 {quiet} {cut} mpegts h%d.ts"),
+    );
+    let server = TestServer::start().await;
+    let read = |name: String| std::fs::read(here.join(name)).expect("piece");
+    let list = |name: &str| {
+        let ext = if name.contains('.') { "" } else { ".ts" };
+        let (stem, ext) = name
+            .split_once('.')
+            .map_or((name, ext.to_string()), |(stem, ext)| {
+                (stem, format!(".{ext}"))
+            });
+        format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{stem}0{ext}\n#EXTINF:1,\n{stem}1{ext}\n#EXT-X-ENDLIST\n"
+        )
+    };
+    let mut bare = Vec::new();
+    for index in 0..2u64 {
+        for name in ["v", "h"] {
+            server.set(
+                &format!("/{name}{index}.ts"),
+                route(read(format!("{name}{index}.ts"))),
+            );
+        }
+        for ext in ["aac", "ac3", "eac3"] {
+            let sound = read(format!("a{index}.{ext}"));
+            if ext == "aac" {
+                bare.extend_from_slice(&sound);
+            }
+            server.set(
+                &format!("/a{index}.{ext}"),
+                route([time_tag(index), sound].concat()),
+            );
+        }
+    }
+    for name in ["v", "h", "a.aac", "a.ac3", "a.eac3"] {
+        server.set(&format!("/{name}.m3u8"), route(list(name)));
+        server.set(
+            &format!("/m-{name}.m3u8"),
+            route(format!(
+                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"A\",URI=\"{name}.m3u8\"\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\nv.m3u8\n"
+            )),
+        );
+    }
+    let hls = engine(Some(ffmpeg));
+    let show = "-v error -show_entries stream=codec_name,codec_tag_string -of csv=p=0 v.mp4";
+    for (list, expected) in [
+        ("h", "hevc,hvc1"),
+        ("m-a.aac", "aac"),
+        ("m-a.ac3", "\nac3"),
+        ("m-a.eac3", "eac3"),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let url = server.url(&format!("/{list}.m3u8"));
+        let job = make_job(&url, vec![], dir.path(), "v.mp4", 2, true, None, None);
+        run_job(&hls, job, job_context(None)).await.expect(list);
+        let shown = run_program(&ffprobe, dir.path(), show);
+        assert!(shown.contains(expected), "{list} {shown}");
+    }
+    // The sound alone needs no ffmpeg and loses the tags in it.
+    let dir = tempfile::tempdir().expect("dir");
+    let url = server.url("/m-a.aac.m3u8");
+    let mut job = make_job(&url, vec![], dir.path(), "v.mp4", 2, true, None, None);
+    job.request.sound = Some(sluice_core::Sound::Only);
+    let outcome = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect("sound");
+    assert_eq!(
+        outcome.path.extension().and_then(|e| e.to_str()),
+        Some("aac")
+    );
+    assert_eq!(std::fs::read(outcome.path).expect("read"), bare);
+}

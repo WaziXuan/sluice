@@ -5,7 +5,7 @@ use std::path::Path;
 use sluice_core::Result;
 use tokio::io::AsyncReadExt;
 
-use crate::join::StreamFiles;
+use crate::join::{StreamFiles, skip_tags};
 
 const ENOUGH: u64 = 256 * 1024;
 const PACKET: usize = 188;
@@ -35,15 +35,37 @@ async fn head(stream: &StreamFiles) -> Result<Vec<u8>> {
     }
 }
 
-pub(crate) async fn beginning(file: &Path) -> Result<Vec<u8>> {
+/// The first bytes behind the ID3 tags.
+async fn beginning(file: &Path) -> Result<Vec<u8>> {
     let mut head = Vec::new();
-    let file = tokio::fs::File::open(file).await?;
+    let mut file = tokio::fs::File::open(file).await?;
+    skip_tags(&mut file).await?;
     file.take(ENOUGH).read_to_end(&mut head).await?;
     Ok(head)
 }
 
-pub(crate) fn is_ts(data: &[u8]) -> bool {
-    ts_start(data).is_some()
+/// Whether the first piece is MPEG-TS, perhaps with a picture in front of it.
+pub(crate) async fn starts_like_ts(stream: &StreamFiles) -> Result<bool> {
+    Ok(ts_start(&head(stream).await?).is_some())
+}
+
+pub(crate) async fn is_hevc(stream: &StreamFiles) -> Result<bool> {
+    let head = head(stream).await?;
+    if stream.is_fmp4 {
+        return Ok(holds(&head, b"hev1") || holds(&head, b"hvc1"));
+    }
+    Ok(stream_types(&head).contains(&0x24))
+}
+
+/// The file name ending for bare sound that ffmpeg would not accept under another one.
+pub(crate) async fn sound_name(stream: &StreamFiles) -> Result<Option<&'static str>> {
+    Ok(match head(stream).await?.as_slice() {
+        // The version of the format tells AC-3 from E-AC-3.
+        [0x0b, 0x77, _, _, _, version, ..] if version >> 3 > 10 => Some("eac3"),
+        [0x0b, 0x77, ..] => Some("ac3"),
+        [0xff, second, ..] if second & 0xe0 == 0xe0 && second & 0x06 != 0 => Some("mp3"),
+        _ => None,
+    })
 }
 
 /// There may be a picture in front of it, as a disguise.

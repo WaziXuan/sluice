@@ -12,7 +12,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::{audio_format::concatenation_extension, fetch::cancelled_error};
+use crate::{
+    audio_format::concatenation_extension,
+    fetch::{cancelled_error, disk_full, io_error},
+    inspect,
+};
 
 /// Windows: do not show a console window for child processes.
 #[cfg(windows)]
@@ -82,7 +86,7 @@ pub async fn join(
     if let Some(ffmpeg) = ffmpeg.filter(|_| must || remux_mp4) {
         let joined = join_runs(part_dir, &video, audio.as_ref(), ffmpeg, remux_mp4, cancel).await;
         match joined {
-            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            Err(e) if is_final(&e) => return Err(e),
             Err(_) => {}
             joined => return joined,
         }
@@ -103,7 +107,7 @@ pub async fn join(
     concat_files(&files, &joined, cancel).await?;
     if remux_mp4 && let Some(ffmpeg) = ffmpeg {
         let out = part_dir.join("remux.out");
-        let args = remux_args(&joined, &out, "mp4");
+        let args = remux_args(&joined, &out, "mp4", tag_args(&video).await?);
         match run_ffmpeg(ffmpeg, &args, part_dir, cancel).await {
             Ok(()) if output_ready(&out).await => {
                 let _ = tokio::fs::remove_file(&joined).await;
@@ -112,7 +116,7 @@ pub async fn join(
                     ext: "mp4",
                 });
             }
-            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            Err(e) if is_final(&e) => return Err(e),
             _ => {
                 let _ = tokio::fs::remove_file(&out).await;
             }
@@ -122,6 +126,11 @@ pub async fn join(
         file: joined,
         ext: if video.is_fmp4 { "mp4" } else { "ts" },
     })
+}
+
+/// Another way of joining would not help.
+fn is_final(e: &Error) -> bool {
+    matches!(e.kind, ErrorKind::Cancelled | ErrorKind::DiskFull)
 }
 
 fn missing_map() -> Error {
@@ -165,7 +174,7 @@ async fn join_runs(
             false => concatenation_extension(&files, cancel).await?,
         };
         // Bare sound has no times but those in its tags, which only a playlist uses.
-        let is_bare = !audio.is_fmp4 && !starts_like_ts(&files).await?;
+        let is_bare = !audio.is_fmp4 && !inspect::starts_like_ts(audio).await?;
         if sounds.len() == 1 && is_bare {
             let list = write_local_playlist(part_dir, "local_audio.m3u8", audio, packed).await?;
             input(&mut args, PIECE_FORMATS, &list);
@@ -186,16 +195,6 @@ fn run_lengths(runs: &[&[PieceFile]]) -> Option<Vec<f64>> {
         known.then(|| run.iter().map(|piece| piece.duration).sum())
     };
     runs.iter().map(length).collect()
-}
-
-/// Whether the first piece is MPEG-TS, perhaps with a picture in front of it.
-async fn starts_like_ts(files: &[PathBuf]) -> Result<bool> {
-    let Some(first) = files.first() else {
-        return Ok(false);
-    };
-    Ok(crate::inspect::is_ts(
-        &crate::inspect::beginning(first).await?,
-    ))
 }
 
 /// ffmpeg opens all files of a run at once, and Windows allows a program about 8000.
@@ -238,7 +237,7 @@ async fn write_runs(
     }
     let path = part_dir.join(name);
     let written = tokio::fs::write(&path, text).await;
-    written.map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并列表：{e}")))?;
+    written.map_err(|e| io_error("无法写入合并列表", e))?;
     Ok(path)
 }
 
@@ -267,7 +266,7 @@ pub(crate) async fn join_audio_only(
         && let Some(ext) = concatenation_extension(&files, cancel).await?
     {
         let file = part_dir.join("joined-audio.part");
-        concat_files(&files, &file, cancel).await?;
+        concat(&files, ext == "aac", &file, cancel).await?;
         return Ok(Produced { file, ext });
     }
 
@@ -294,13 +293,23 @@ pub(crate) async fn join_audio_only(
 }
 
 async fn concat_files(files: &[PathBuf], out: &Path, cancel: &CancellationToken) -> Result<()> {
+    concat(files, false, out, cancel).await
+}
+
+/// Joins files, on wish without the ID3 tags they begin with.
+async fn concat(
+    files: &[PathBuf],
+    drop_tags: bool,
+    out: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let tmp = out.with_extension("tmp");
-    let result = concat_inner(files, &tmp, cancel).await;
+    let result = concat_inner(files, drop_tags, &tmp, cancel).await;
     match result {
         Ok(()) => {
             tokio::fs::rename(&tmp, out)
                 .await
-                .map_err(|e| Error::new(ErrorKind::Io, format!("无法保存合并结果：{e}")))?;
+                .map_err(|e| io_error("无法保存合并结果", e))?;
             Ok(())
         }
         Err(e) => {
@@ -310,24 +319,30 @@ async fn concat_files(files: &[PathBuf], out: &Path, cancel: &CancellationToken)
     }
 }
 
-async fn concat_inner(files: &[PathBuf], tmp: &Path, cancel: &CancellationToken) -> Result<()> {
+async fn concat_inner(
+    files: &[PathBuf],
+    drop_tags: bool,
+    tmp: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let mut dst = tokio::fs::File::create(tmp)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法创建合并文件：{e}")))?;
+        .map_err(|e| io_error("无法创建合并文件", e))?;
     let mut buf = vec![0u8; 256 * 1024];
     for path in files {
-        let mut src = tokio::fs::File::open(path).await.map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!("无法读取片段（{}）：{e}", path.display()),
-            )
-        })?;
+        let mut src = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| io_error(&format!("无法读取片段（{}）", path.display()), e))?;
+        if drop_tags {
+            let skipped = skip_tags(&mut src).await;
+            skipped.map_err(|e| io_error("无法读取片段", e))?;
+        }
         loop {
             let read = tokio::select! {
                 _ = cancel.cancelled() => return Err(cancelled_error()),
                 r = src.read(&mut buf) => r,
             }
-            .map_err(|e| Error::new(ErrorKind::Io, format!("无法读取片段：{e}")))?;
+            .map_err(|e| io_error("无法读取片段", e))?;
             if read == 0 {
                 break;
             }
@@ -335,15 +350,15 @@ async fn concat_inner(files: &[PathBuf], tmp: &Path, cancel: &CancellationToken)
                 _ = cancel.cancelled() => return Err(cancelled_error()),
                 r = dst.write_all(&buf[..read]) => r,
             }
-            .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并文件：{e}")))?;
+            .map_err(|e| io_error("无法写入合并文件", e))?;
         }
     }
     dst.flush()
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并文件：{e}")))?;
+        .map_err(|e| io_error("无法写入合并文件", e))?;
     dst.sync_all()
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并文件：{e}")))?;
+        .map_err(|e| io_error("无法写入合并文件", e))?;
     Ok(())
 }
 
@@ -408,7 +423,7 @@ async fn copy_streams(
         match run_ffmpeg(ffmpeg, &args, part_dir, cancel).await {
             Ok(()) if output_ready(&file).await => return Ok(Produced { file, ext }),
             Ok(()) => problem = "没有生成文件".into(),
-            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            Err(e) if is_final(&e) => return Err(e),
             Err(e) => problem = e.message,
         }
     }
@@ -433,7 +448,7 @@ pub async fn merge_sound(
     let maps = ["0:v:0", "1:a:0"];
     let made = copy_streams(ffmpeg, &[video, audio], &maps, &outputs, part_dir, cancel).await;
     made.map_err(|e| match e.kind {
-        ErrorKind::Cancelled => e,
+        ErrorKind::Cancelled | ErrorKind::DiskFull => e,
         _ => Error::new(
             ErrorKind::Internal,
             format!("无法合并视频和音频：ffmpeg 处理失败（{}）", e.message),
@@ -456,7 +471,7 @@ pub async fn take_sound(
     ];
     let made = copy_streams(ffmpeg, &[file], &["0:a:0"], &outputs, part_dir, cancel).await;
     made.map_err(|e| match e.kind {
-        ErrorKind::Cancelled => e,
+        ErrorKind::Cancelled | ErrorKind::DiskFull => e,
         _ => Error::new(
             ErrorKind::Internal,
             format!("无法取出声音，这个文件里可能没有声音（{}）", e.message),
@@ -470,10 +485,19 @@ fn quiet_args() -> Vec<String> {
         .into()
 }
 
-fn remux_args(joined: &Path, output: &Path, format: &str) -> Vec<String> {
+/// H.265 in MP4 needs this mark for players of Apple, and for some others.
+async fn tag_args(video: &StreamFiles) -> Result<&'static [&'static str]> {
+    Ok(match inspect::is_hevc(video).await? {
+        true => &["-tag:v", "hvc1"],
+        false => &[],
+    })
+}
+
+fn remux_args(joined: &Path, output: &Path, format: &str, tag: &[&str]) -> Vec<String> {
     let mut args = quiet_args();
     file_input(&mut args, joined);
-    args.extend(["-c", "copy", "-movflags", "+faststart", "-f", format].map(String::from));
+    args.extend(["-c", "copy"].iter().chain(tag).map(|arg| arg.to_string()));
+    args.extend(["-movflags", "+faststart", "-f", format].map(String::from));
     args.push(output.to_string_lossy().into_owned());
     args
 }
@@ -527,6 +551,10 @@ async fn finish_join(
     } else {
         "mpegts"
     };
+    if container == "mp4" {
+        let tag = tag_args(video).await?;
+        args.extend(tag.iter().map(|arg| arg.to_string()));
+    }
     if container == "mp4" && remux_mp4 {
         args.push("-movflags".into());
         args.push("+faststart".into());
@@ -544,7 +572,7 @@ async fn finish_join(
             file: out,
             ext: if container == "mp4" { "mp4" } else { "ts" },
         }),
-        Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+        Err(e) if is_final(&e) => Err(e),
         Err(e) => Err(Error::new(
             ErrorKind::Internal,
             format!("无法合并：ffmpeg 处理失败（{}）", e.message),
@@ -562,7 +590,11 @@ async fn write_local_playlist(
     stream: &StreamFiles,
     extension: Option<&str>,
 ) -> Result<PathBuf> {
-    let ext = extension.unwrap_or(if stream.is_fmp4 { "m4s" } else { "ts" });
+    let ext = match extension {
+        Some(extension) => extension,
+        None if stream.is_fmp4 => "m4s",
+        None => inspect::sound_name(stream).await?.unwrap_or("ts"),
+    };
     let mut text = String::new();
     let max_dur = stream
         .pieces
@@ -615,7 +647,7 @@ async fn write_local_playlist(
     let path = part_dir.join(name);
     tokio::fs::write(&path, text)
         .await
-        .map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并列表：{e}")))?;
+        .map_err(|e| io_error("无法写入合并列表", e))?;
     Ok(path)
 }
 
@@ -623,25 +655,32 @@ async fn write_local_playlist(
 /// of formats has to allow our own playlist, and older versions of ffmpeg open one
 /// inside another, so these are found here.
 async fn is_playlist(piece: &Path) -> Result<bool> {
-    let read_error = |e| Error::new(ErrorKind::Io, format!("无法读取片段：{e}"));
+    let read_error = |e| io_error("无法读取片段", e);
     let mut file = tokio::fs::File::open(piece).await.map_err(read_error)?;
-    let mut head = [0; 10];
     // ffmpeg looks behind any number of ID3 tags.
+    skip_tags(&mut file).await.map_err(read_error)?;
+    let mut head = Vec::new();
+    file.take(7)
+        .read_to_end(&mut head)
+        .await
+        .map_err(read_error)?;
+    Ok(head == b"#EXTM3U")
+}
+
+/// Moves behind the ID3 tags that a file begins with.
+pub(crate) async fn skip_tags(file: &mut tokio::fs::File) -> std::io::Result<()> {
+    let mut start = 0;
     loop {
-        let mut got = 0;
-        while got < head.len() {
-            match file.read(&mut head[got..]).await.map_err(read_error)? {
-                0 => break,
-                n => got += n,
-            }
+        file.seek(SeekFrom::Start(start)).await?;
+        let mut head = Vec::new();
+        file.take(10).read_to_end(&mut head).await?;
+        match id3_length(&head) {
+            Some(length) => start += length as u64,
+            None => break,
         }
-        let Some(tag) = id3_length(&head[..got]) else {
-            return Ok(head[..got].starts_with(b"#EXTM3U"));
-        };
-        file.seek(SeekFrom::Current(tag as i64 - head.len() as i64))
-            .await
-            .map_err(read_error)?;
     }
+    file.seek(SeekFrom::Start(start)).await?;
+    Ok(())
 }
 
 /// The length of the ID3 tag that starts here.
@@ -673,7 +712,7 @@ async fn link_local(part_dir: &Path, src: &Path, link_name: &str) -> Result<Path
         Err(_) => {
             tokio::fs::copy(src, &link)
                 .await
-                .map_err(|e| Error::new(ErrorKind::Io, format!("无法准备合并文件：{e}")))?;
+                .map_err(|e| io_error("无法准备合并文件", e))?;
             Ok(link)
         }
     }
@@ -765,6 +804,13 @@ async fn run_ffmpeg(
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {
             let detail = String::from_utf8_lossy(&stderr_bytes);
+            if detail.contains("No space left on device") {
+                // What it could write is in the way of everything else on the disk.
+                if let Some(out) = args.last() {
+                    let _ = tokio::fs::remove_file(out).await;
+                }
+                return Err(disk_full("无法合并"));
+            }
             let detail = detail.trim().lines().last().unwrap_or("").to_string();
             Err(Error::new(
                 ErrorKind::Internal,

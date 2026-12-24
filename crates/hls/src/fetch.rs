@@ -209,6 +209,19 @@ pub fn header_map(headers: &[(String, String)]) -> HeaderMap {
     map
 }
 
+/// `what` failed. A full disk keeps its own kind, so that the window can say so.
+pub fn io_error(what: &str, e: std::io::Error) -> Error {
+    let cause = Error::from(e);
+    match cause.kind {
+        ErrorKind::DiskFull => disk_full(what),
+        kind => Error::new(kind, format!("{what}：{}", cause.message)),
+    }
+}
+
+pub fn disk_full(what: &str) -> Error {
+    Error::new(ErrorKind::DiskFull, format!("{what}：磁盘空间不足"))
+}
+
 pub fn cancelled_error() -> Error {
     Error::new(ErrorKind::Cancelled, "已取消")
 }
@@ -651,6 +664,18 @@ mod tests {
         let bomb = gzip(&vec![b'#'; MAX_PLAYLIST_BYTES + 1]);
         assert!(bomb.len() < 100_000);
         assert!(unpack(&bomb, "gzip").is_err());
+    }
+
+    #[test]
+    fn a_full_disk_is_told_apart() {
+        // ERROR_DISK_FULL
+        #[cfg(windows)]
+        let full = std::io::Error::from_raw_os_error(112);
+        #[cfg(not(windows))]
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert_eq!(io_error("无法写入片段", full).kind, ErrorKind::DiskFull);
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(io_error("无法写入片段", other).kind, ErrorKind::Io);
     }
 
     #[test]
