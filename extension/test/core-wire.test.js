@@ -102,10 +102,26 @@ test('a capture storm keeps at most four hello and replay ports in flight', asyn
     };
   } } };
   const results = await Promise.all(Array.from({ length: 20 }, () => sendCapture(capture, 40)));
-  assert.ok(results.some(({ outcome }) => outcome === 'unknown'));
+  assert.ok(results.every(({ outcome }) => outcome === 'unknown'));
   assert.ok(peak <= 4);
-  assert.ok(captures <= 8);
+  assert.equal(captures, 40);
   assert.equal(active, 0);
+});
+
+test('many captures at once wait for their turn, up to a limit, and are dropped when no longer wanted', async (t) => {
+  const captures = fakeHost(t, ({ cmd }) => ({ reply: cmd === 'hello' ? 'hello' : 'task' }));
+  const outcomes = async (count, options) => {
+    const all = await Promise.all(Array.from({ length: count }, (_, i) => sendCapture({ ...capture, n: i }, 200, options)));
+    return Object.groupBy(all, ({ outcome }) => outcome);
+  };
+  assert.equal((await outcomes(12)).accept.length, 12);
+  assert.deepEqual(captures.map(({ n }) => n), Array.from({ length: 12 }, (_, i) => i));
+  const { accept, busy } = await outcomes(70);
+  assert.deepEqual([accept.length, busy.length], [68, 2]);
+  captures.length = 0;
+  assert.equal((await outcomes(6, { wanted: async () => false })).gone.length, 6);
+  assert.equal(captures.length, 0);
+  assert.equal((await outcomes(1)).accept.length, 1, 'every place was given back');
 });
 
 test('a legacy task sent in place of hello cannot accept an unsent capture', async (t) => {

@@ -220,7 +220,12 @@ function pageUrlOf(tab) {
 
 async function sendBrowserCapture(capture, tabId, page, options = {}) {
   const quietDesktop = (await feedback.getMode()) !== 'standard';
-  const result = await handOver(capture, tabId, page, { ...options, quiet: quietDesktop });
+  const result = await handOver(capture, tabId, page, {
+    ...options,
+    quiet: quietDesktop,
+    // It may have waited for its turn, and the user may have changed their mind meanwhile.
+    wanted: async () => await isAllowed() && (!options.wanted || await options.wanted()),
+  });
   if (result.outcome === 'accept') await recordAcceptedCapture(result);
   // Best effort, and never in the way of the download itself.
   tellPage(result, tabId, page).catch(() => {});
@@ -258,7 +263,7 @@ async function handOver(capture, tabId, page, options) {
     if (attempt.reason === 'expired' || attempt.reason === 'no_waiting_session') boundRelink = null;
     return sendCapture(capture, undefined, { ...options, site });
   }
-  const result = await sendCapture(capture, undefined, { site, relink: binding.token });
+  const result = await sendCapture(capture, undefined, { site, relink: binding.token, wanted: options.wanted });
   await recoveryManager.finishAttempt({
     ...attempt, outcome: result.outcome === 'accept' ? 'continued' : 'kept_progress',
   });
@@ -436,6 +441,15 @@ function resolvedDownloadUrl(item) {
   return item.url;
 }
 
+/** The download as it is now: undefined when it is gone, null when Chrome does not say. */
+async function downloadNow(id) {
+  try {
+    return (await chrome.downloads.search({ id }))[0];
+  } catch {
+    return null;
+  }
+}
+
 async function handleDownload(item) {
   diagService.noteDownload(item);
   const resolvedUrl = resolvedDownloadUrl(item);
@@ -496,6 +510,11 @@ async function handleDownload(item) {
     send: async (capture) => {
       const result = await sendBrowserCapture(capture, sourceTabId, pageUrlOf(tab) || observedReferrer, {
         siteMode: initialCtx.siteMode,
+        // Chrome may have finished the file while this waited; then one copy is enough.
+        wanted: async () => {
+          const current = await downloadNow(item.id);
+          return current === null || current?.state === 'in_progress';
+        },
       });
       return result.outcome;
     },
