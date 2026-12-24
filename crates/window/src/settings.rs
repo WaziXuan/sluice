@@ -24,7 +24,7 @@ pub fn group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 pub const NETWORK: usize = 2;
 
 /// Widest the settings get: a control further away is hard to match with its name.
-const PAGE_W: f32 = 760.0;
+pub const PAGE_W: f32 = 760.0;
 /// How long "Saved" is shown.
 const SAID: f64 = 2.0;
 

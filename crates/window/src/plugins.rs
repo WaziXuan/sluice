@@ -326,6 +326,7 @@ impl Plugins {
                 .id_salt("plugin-add")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(crate::settings::PAGE_W));
                     self.scripts.add_ui(ui, lang);
                 });
             return;
@@ -377,6 +378,7 @@ impl Plugins {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(12., 12.);
+                ui.set_max_width(ui.available_width().min(crate::settings::PAGE_W));
                 if !self.editing && self.tab == Tab::Mcp {
                     mcp_ui(ui, lang);
                     return;

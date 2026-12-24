@@ -368,3 +368,66 @@ fn news_during_a_refused_save_are_not_undone_by_the_next_one() {
     let last = saved(&from).pop().unwrap().1;
     assert_eq!((last.connections, last.max_active), (5, 9));
 }
+
+/// Runs the window for `seconds` and returns how long it wants to sleep after that.
+fn sleeps(ctx: &egui::Context, app: &mut App, seconds: f64) -> f64 {
+    let mut wait = 0.0;
+    let (start, mut now) = (app.now, app.now);
+    while now < start + seconds {
+        now += 0.02;
+        app.now = now;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1120.0, 740.0),
+            )),
+            time: Some(now),
+            focused: false,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.main_ui(ui));
+        wait = out.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .as_secs_f64();
+    }
+    wait
+}
+
+#[test]
+fn the_pages_and_dialogs_come_to_rest() {
+    type Open = fn(&egui::Context, &mut App);
+    let pages: [(&str, Open); 9] = [
+        ("settings", |_, a| a.open_settings()),
+        ("the last section", |_, a| {
+            a.open_settings();
+            a.section = crate::update::SECTION;
+        }),
+        ("saved", |_, a| {
+            a.open_settings();
+            a.form.saved_at = Some(a.now);
+        }),
+        ("not saved", |_, a| {
+            a.open_settings();
+            a.form.unsaved = true;
+        }),
+        ("plugins", |_, a| a.open_plugins()),
+        ("new", |_, a| a.open_new("nonsense")),
+        ("batch", |_, a| {
+            a.open_new("");
+            a.new_panel.as_mut().unwrap().batch = Some(crate::batch::Dialog::open(""));
+        }),
+        ("delete", |_, a| a.confirm_delete = Some(vec![TaskId(1006)])),
+        ("replace", |c, a| a.act(c, Act::Relink(TaskId(1008)))),
+    ];
+    for (name, open) in pages {
+        let done = |t: &TaskView| !model::can_pause(&t.state);
+        let tasks = crate::demo::demo_tasks("temp");
+        let (ctx, mut app, _from) = main_window(tasks.into_iter().filter(done).collect());
+        app.connected = true;
+        open(&ctx, &mut app);
+        let wait = sleeps(&ctx, &mut app, 6.0);
+        // The cursor of a field blinks twice a second.
+        let least = if ctx.text_edit_focused() { 0.3 } else { 1.0 };
+        assert!(wait > least, "{name}: awake again after {wait} s");
+    }
+}

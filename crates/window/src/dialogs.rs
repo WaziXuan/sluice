@@ -359,6 +359,7 @@ impl App {
             ui.painter().rect_filled(at, 0, border());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 16.0;
                 if r.waiting {
                     busy_mark(ui);
                 }

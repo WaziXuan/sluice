@@ -345,7 +345,7 @@ impl Dialog {
                 let words = lang.sizes_left(left);
                 ui.label(tabular(ui.painter(), &words, plain(12.0), text3()));
             } else {
-                ui.label(tabular(ui.painter(), &sum, plain(12.0), text3()));
+                ui.label(txt(sum, 12.0, text3()));
             }
         });
         ui.add_space(10.0);
