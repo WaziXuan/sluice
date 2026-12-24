@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{ScrollArea, Ui};
+use eframe::egui::{Align, Layout, ScrollArea, Ui, vec2};
 use serde_json::Value;
 use sluice_core::protocol::{Command, PluginChange, Reply};
 use sluice_core::{NewTask, PluginSetting, PluginView, Resolved};
@@ -25,6 +25,33 @@ pub fn panel(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(4.0);
 }
 
+/// Who it is on the left, whether it is on at the right. True when the switch was clicked.
+pub fn head_row(ui: &mut Ui, on: bool, name: impl FnOnce(&mut Ui)) -> bool {
+    let mut clicked = false;
+    let room = vec2(ui.available_width(), 24.0);
+    ui.allocate_ui_with_layout(room, Layout::right_to_left(Align::Center), |ui| {
+        clicked = switch(ui, on).clicked();
+        ui.with_layout(Layout::left_to_right(Align::Center), name);
+    });
+    clicked
+}
+
+/// Removing takes two clicks on two places, so that a double click does not do it.
+pub fn remove_button(ui: &mut Ui, lang: Lang, id: &str, asked: &mut Option<String>) -> bool {
+    if asked.as_deref() != Some(id) {
+        if button(ui, lang.t("移除", "Remove")).clicked() {
+            *asked = Some(id.into());
+        }
+        return false;
+    }
+    let keep = button(ui, lang.t("保留", "Keep")).clicked();
+    let sure = danger_button(ui, lang.t("确定移除", "Remove for good")).clicked();
+    if keep || sure {
+        *asked = None;
+    }
+    sure
+}
+
 #[derive(Default)]
 struct Adding {
     source: String,
@@ -41,8 +68,11 @@ pub struct Scripts {
     /// For the service; sent after each frame.
     pub ask: Vec<Command>,
     adding: Option<Adding>,
-    /// The plugin whose settings are open, with what was typed.
+    /// The plugin whose settings are open, with what was typed. That stays until the service
+    /// has taken it.
     open: Option<(String, BTreeMap<String, Value>)>,
+    /// The setting on its way to the service: plugin, name and value.
+    sent: Option<(String, String, Value)>,
     /// Asked once before removing.
     removing: Option<String>,
 }
@@ -109,17 +139,39 @@ impl Scripts {
                 false
             }
             Reply::Plugin { plugin } => {
-                if let Some(a) = &mut self.adding
-                    && a.busy
-                {
-                    a.busy = false;
-                    if a.seen.is_none() {
-                        a.seen = Some(*plugin);
-                        return false;
+                // An answer may be about a plugin that was looked at before this one.
+                if let Some(a) = &mut self.adding {
+                    let source = a.source.trim();
+                    match &a.seen {
+                        None if plugin.source == source => {
+                            (a.busy, a.error) = (false, None);
+                            a.seen = Some(*plugin);
+                            return false;
+                        }
+                        Some(seen) if a.busy && seen.id == plugin.id => {
+                            let same = seen.digest == plugin.digest;
+                            if same {
+                                self.adding = None;
+                                self.ask.push(Command::Plugins);
+                            }
+                            return same;
+                        }
+                        _ => {}
                     }
-                    self.adding = None;
-                    self.ask.push(Command::Plugins);
-                    return true;
+                }
+                if let Some((id, name, value)) = &self.sent
+                    && plugin.id.eq_ignore_ascii_case(id)
+                {
+                    if let Some((open, typed)) = &mut self.open
+                        && open == id
+                        && typed.get(name) == Some(value)
+                    {
+                        typed.remove(name);
+                    }
+                    self.sent = None;
+                    if let Some(p) = self.list.iter_mut().find(|p| p.id == plugin.id) {
+                        *p = *plugin;
+                    }
                 }
                 self.ask.push(Command::Plugins);
                 false
@@ -159,9 +211,14 @@ impl Scripts {
                 read |= typed.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter));
                 ui.horizontal(|ui| {
                     let ready = !a.source.trim().is_empty() && a.seen.is_none();
-                    ui.add_enabled_ui(ready, |ui| {
-                        read |= primary_button(ui, lang.t("读取", "Read")).clicked();
-                    });
+                    // Once it is read, installing is the thing to do.
+                    if a.seen.is_some() {
+                        read |= button(ui, lang.t("重新读取", "Read again")).clicked();
+                    } else {
+                        ui.add_enabled_ui(ready, |ui| {
+                            read |= primary_button(ui, lang.t("读取", "Read")).clicked();
+                        });
+                    }
                     if button(ui, lang.t("选择文件夹", "Choose folder")).clicked() {
                         let title = lang.t("插件文件夹", "Plugin folder");
                         a.folder
@@ -169,11 +226,17 @@ impl Scripts {
                     }
                     if a.busy {
                         busy_mark(ui);
+                        let words = if a.seen.is_some() {
+                            lang.t("正在安装…", "Installing…")
+                        } else {
+                            lang.t("正在读取插件信息…", "Reading the plugin…")
+                        };
+                        ui.label(txt(words, 12.0, text3()));
                     }
                 });
             });
             if let Some(e) = &a.error {
-                wrap_label(ui, e, 13.0, danger());
+                say(ui, Tone::Red, e);
             }
         });
         if let Some(p) = &a.seen {
@@ -184,7 +247,6 @@ impl Scripts {
                 if !p.description.is_empty() {
                     wrap_label(ui, &p.description, 13.0, text2());
                 }
-                ui.separator();
                 fact(ui, lang.t("来源", "Source"), &p.source);
                 fact(
                     ui,
@@ -198,7 +260,7 @@ impl Scripts {
                         "这个插件能把它看到的链接和你填的登录信息发到任何网站。只装你信任的。",
                         "This plugin can send the links it sees, and sign-ins you enter, to any site. Install it only if you trust it.",
                     );
-                    wrap_label(ui, note, 13.0, warning());
+                    say(ui, Tone::Yellow, note);
                 }
                 let note = lang.t(
                     "脚本在单独的进程里运行，不能读写文件，也不能启动程序。要访问别的网站时会先问你。",
@@ -246,12 +308,9 @@ impl Scripts {
             }
             any = true;
             panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if switch(ui, p.enabled).clicked() {
-                        change = Some((p.id.clone(), PluginChange::Enabled { on: !p.enabled }));
-                    }
-                    name_line(ui, p);
-                });
+                if head_row(ui, p.enabled, |ui| name_line(ui, p)) {
+                    change = Some((p.id.clone(), PluginChange::Enabled { on: !p.enabled }));
+                }
                 if !p.description.is_empty() {
                     wrap_label(ui, &p.description, 13.0, text2());
                 }
@@ -276,22 +335,20 @@ impl Scripts {
                     if button(ui, lang.t("重新读取", "Read again")).clicked() {
                         update = Some(p.source.clone());
                     }
-                    if self.removing.as_ref() == Some(&p.id) {
-                        let sure = lang.t("确定移除", "Remove for good");
-                        if danger_button(ui, sure).clicked() {
-                            remove = Some(p.id.clone());
-                        }
-                    } else if button(ui, lang.t("移除", "Remove")).clicked() {
-                        self.removing = Some(p.id.clone());
+                    if remove_button(ui, lang, &p.id, &mut self.removing) {
+                        remove = Some(p.id.clone());
                     }
                 });
                 if let Some((id, typed)) = &mut self.open
                     && *id == p.id
                 {
-                    ui.separator();
+                    menu_line(ui);
                     for s in &p.settings {
                         if let Some(value) = setting_ui(ui, lang, s, typed) {
                             let name = s.name.clone();
+                            if let Some(typed) = typed.get(&name) {
+                                self.sent = Some((p.id.clone(), name.clone(), typed.clone()));
+                            }
                             change = Some((p.id.clone(), PluginChange::Setting { name, value }));
                         }
                     }
@@ -305,7 +362,6 @@ impl Scripts {
             self.start_adding(&source);
         }
         if let Some(id) = remove {
-            self.removing = None;
             self.ask.push(Command::RemovePlugin { id });
         }
         any
@@ -314,13 +370,13 @@ impl Scripts {
 
 fn name_line(ui: &mut Ui, p: &PluginView) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(sbt(&p.title, 15.0, text()));
+        ui.label(sbt(&p.title, 14.0, text()));
         let version = match &p.installed {
             Some(old) if *old != p.version => format!("{old} → {}", p.version),
             _ => p.version.clone(),
         };
-        ui.label(txt(version, 13.0, text3()));
-        ui.label(txt(&p.author, 13.0, text3()));
+        ui.label(txt(version, 12.0, text3()));
+        ui.label(txt(&p.author, 12.0, text3()));
     });
 }
 
@@ -343,7 +399,7 @@ fn missing_note(ui: &mut Ui, lang: Lang, p: &PluginView) {
             format!("It uses parts Sluice does not have yet ({parts}), so some of it may not work.")
         }
     };
-    wrap_label(ui, &note, 13.0, warning());
+    say(ui, Tone::Yellow, &note);
 }
 
 /// One setting of a plugin. Returns a value that is to be saved.
@@ -396,17 +452,24 @@ fn setting_ui(
             } else {
                 Some(Value::String(now.clone()))
             };
+            let wrong = value.is_none() && !now.trim().is_empty();
             let changed = typed.contains_key(&s.name);
             ui.add_enabled_ui(changed && value.is_some(), |ui| {
                 if button(ui, lang.t("保存", "Save")).clicked() {
                     out = value;
                 }
             });
+            if wrong {
+                ui.label(ico(I_FAILED, 16.0, danger()))
+                    .on_hover_text(lang.t("需要一个数字", "This has to be a number"));
+            }
         });
-        if out.is_some() {
-            typed.remove(&s.name);
-        } else if now != before {
-            typed.insert(s.name.clone(), Value::String(now));
+        if now != before {
+            if !s.secret && now == shown {
+                typed.remove(&s.name);
+            } else {
+                typed.insert(s.name.clone(), Value::String(now));
+            }
         }
     }
     if !s.description.is_empty() {
@@ -437,7 +500,7 @@ impl Found {
                 Lang::Zh => format!("插件没有解析成功：{e}。将直接下载这个链接。"),
                 _ => format!("The plugin did not succeed: {e}. The link itself will be used."),
             };
-            wrap_label(ui, &note, 12.0, warning());
+            say(ui, Tone::Yellow, &note);
             ui.add_space(6.0);
         }
         if let Some((_, plugin, sites)) = &self.needs {
@@ -457,35 +520,38 @@ impl Found {
             });
             ui.add_space(6.0);
         }
-        let Some(found) = &self.found else {
+        let Some(found) = self.found.as_ref().filter(|f| f.files.len() > 1) else {
             return;
         };
-        let total: u64 = found
-            .files
-            .iter()
-            .zip(&self.picked)
-            .filter(|(_, on)| **on)
-            .filter_map(|(f, _)| f.size)
-            .sum();
         let n = found.files.len();
-        let mut note = match lang {
-            Lang::Zh => format!("由“{}”解析 · {n} 个文件", found.plugin),
-            _ => format!("Found by “{}” · {n} file(s)", found.plugin),
-        };
-        if total > 0 {
-            note += &format!(" · {}", fmt::fmt_size(total));
-        }
-        wrap_label(ui, &note, 12.0, text3());
-        if n > 1 {
-            let all = self.picked.iter().all(|on| *on);
-            if check(ui, lang.t("全选", "All"), all).clicked() {
-                self.picked.fill(!all);
+        let on = self.picked.iter().filter(|on| **on).count();
+        let chosen = found.files.iter().zip(&self.picked).filter(|(_, on)| **on);
+        let total: u64 = chosen.filter_map(|(f, _)| f.size).sum();
+        ui.horizontal(|ui| {
+            if check(ui, lang.t("全选", "All"), on == n).clicked() {
+                self.picked.fill(on != n);
             }
-            let rows = ScrollArea::vertical().id_salt("found").max_height(164.0);
-            rows.show_rows(ui, 28.0, n, |ui, range| {
-                for i in range {
-                    let f = &found.files[i];
-                    ui.horizontal(|ui| {
+            let mut sum = format!("{on} / {n}");
+            if total > 0 {
+                sum += &format!(" · {}", fmt::fmt_size(total));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(12.0);
+                ui.label(txt(sum, 12.0, text3()));
+            });
+        });
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let rows = ScrollArea::vertical().id_salt("found").max_height(154.0);
+        rows.show_rows(ui, 28.0, n, |ui, range| {
+            for i in range {
+                let f = &found.files[i];
+                let row = vec2(ui.available_width(), 28.0);
+                let side = Layout::right_to_left(Align::Center);
+                ui.allocate_ui_with_layout(row, side, |ui| {
+                    ui.add_space(12.0);
+                    let size = f.size.map(fmt::fmt_size).unwrap_or_default();
+                    ui.label(txt(size, 12.0, text3()));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if check(ui, "", self.picked[i]).clicked() {
                             self.picked[i] = !self.picked[i];
                         }
@@ -494,13 +560,23 @@ impl Found {
                         } else {
                             format!("{}/{}", f.path, f.name)
                         };
-                        let size = f.size.map(fmt::fmt_size).unwrap_or_default();
-                        one_line(ui, &format!("{name}   {size}"), 13.0, text());
+                        one_line(ui, &name, 13.0, text());
                     });
-                }
-            });
-        }
-        ui.add_space(6.0);
+                });
+            }
+        });
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.add_space(8.0);
+    }
+
+    /// Who found it, for the line below the link.
+    pub fn note(&self, lang: Lang) -> Option<String> {
+        let found = self.found.as_ref()?;
+        Some(match (lang, found.files.len()) {
+            (Lang::Zh, n) => format!("由“{}”解析 · {n} 个文件", found.plugin),
+            (_, 1) => format!("Found by “{}” · 1 file", found.plugin),
+            (_, n) => format!("Found by “{}” · {n} files", found.plugin),
+        })
     }
 
     /// Tasks for the chosen files. Several go into a folder of their own.
@@ -564,6 +640,57 @@ mod tests {
         let f = found(&[("", "a")]);
         let one = f.tasks(f.found.as_ref().unwrap(), None, usual);
         assert_eq!(one[0].dir, None, "a single file goes where files always go");
+    }
+
+    #[test]
+    fn an_answer_about_another_plugin_is_not_taken_for_this_one() {
+        let mut s = Scripts::default();
+        s.start_adding("https://github.com/me/first");
+        s.stop_adding();
+        s.start_adding("https://github.com/me/demo");
+        let other = PluginView {
+            id: "me@first".into(),
+            source: "https://github.com/me/first".into(),
+            ..view("1")
+        };
+        let late = |p: PluginView| Reply::Plugin {
+            plugin: Box::new(p),
+        };
+        assert!(!s.on_reply(late(other.clone())));
+        assert!(s.adding.as_ref().unwrap().seen.is_none());
+        assert!(!s.on_reply(late(view("d"))));
+        assert_eq!(s.adding.as_ref().unwrap().seen, Some(view("d")));
+        s.adding.as_mut().unwrap().busy = true;
+        assert!(!s.on_reply(late(other)), "nothing was installed yet");
+        assert!(s.adding());
+        assert!(s.on_reply(late(view("d"))));
+    }
+
+    #[test]
+    fn a_setting_stays_typed_until_the_service_has_it() {
+        let typed = || BTreeMap::from([("cookie".to_string(), Value::from("abc"))]);
+        let mut s = Scripts {
+            list: vec![view("d")],
+            open: Some(("me@demo".into(), typed())),
+            sent: Some(("me@demo".into(), "cookie".into(), "abc".into())),
+            ..Default::default()
+        };
+        // The list comes from before; it says nothing about this change.
+        s.on_reply(Reply::Plugins {
+            plugins: vec![view("d")],
+        });
+        assert_eq!(s.open.as_ref().unwrap().1, typed());
+        s.on_reply(Reply::Plugin {
+            plugin: Box::new(view("d")),
+        });
+        assert!(s.open.as_ref().unwrap().1.is_empty());
+        // Typed further meanwhile: that is still to be saved.
+        s.open = Some(("me@demo".into(), typed()));
+        s.sent = Some(("me@demo".into(), "cookie".into(), "ab".into()));
+        s.on_reply(Reply::Plugin {
+            plugin: Box::new(view("d")),
+        });
+        assert_eq!(s.open.as_ref().unwrap().1, typed());
     }
 
     fn view(digest: &str) -> PluginView {

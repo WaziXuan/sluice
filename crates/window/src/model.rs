@@ -663,11 +663,12 @@ pub fn looks_like_url(input: &str) -> bool {
 /// The links in a pasted text, each once; `None` when something else is in it too.
 pub fn links_in(text: &str) -> Option<Vec<String>> {
     let mut links: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for word in text.split_whitespace() {
         if !looks_like_url(word) {
             return None;
         }
-        if !links.iter().any(|link| link == word) {
+        if seen.insert(word) {
             links.push(word.to_string());
         }
     }

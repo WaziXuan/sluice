@@ -59,8 +59,9 @@ pub enum View {
 pub enum Intent {
     Other,
     Add,
-    Relink,
-    AwaitLink,
+    /// Both name their task: another one's dialog may be open when the answer comes.
+    Relink(TaskId),
+    AwaitLink(TaskId),
     Remove(TaskId),
     /// A removed task pauses, or goes on after an undo.
     Hold,
@@ -325,11 +326,30 @@ pub struct SettingsForm {
     pub skip: String,
     pub due: Option<f64>,
     pub folder: FolderPick,
+    /// What the service has, as far as it is known. Where the page differs, the user did it.
+    base: Settings,
+    /// Saves that have no answer yet, the oldest first; also those cut off with the connection.
+    sent: Vec<Settings>,
+    /// What the service had when it last said so while a save was on its way.
+    heard: Option<Settings>,
+    /// The last save did not work: what is on the page is not what the service has.
+    pub unsaved: bool,
+    /// When the service said that it has what is on the page.
+    pub saved_at: Option<f64>,
+    /// The service has said what its settings are. Before that nothing is saved: it would
+    /// put everything else back to what this window started with.
+    known: bool,
 }
 
 impl SettingsForm {
     fn new(settings: &Settings) -> Self {
         SettingsForm {
+            base: settings.clone(),
+            sent: Vec::new(),
+            heard: None,
+            unsaved: false,
+            saved_at: None,
+            known: false,
             draft: settings.clone(),
             proxy: match &settings.proxy {
                 ProxySetting::Manual { url } => ProxyForm::parse(url),
@@ -338,6 +358,39 @@ impl SettingsForm {
             skip: settings.capture_skip_ext.join(", "),
             due: None,
             folder: FolderPick::default(),
+        }
+    }
+
+    /// The page as the service has it. A folder that is being picked still counts.
+    fn renew(&mut self, settings: &Settings) {
+        let new = SettingsForm::new(settings);
+        let old = std::mem::replace(self, new);
+        (self.folder, self.known, self.saved_at) = (old.folder, old.known, old.saved_at);
+    }
+
+    /// The service has other settings now. What the user changed here stays, field by field:
+    /// whatever is not as it was before, or not as it was sent since.
+    fn rebase(&mut self, new: &Settings) {
+        let mine = self.result(&self.base);
+        let old = std::mem::replace(&mut self.base, new.clone());
+        let sent = std::mem::take(&mut self.sent);
+        let olds: Vec<&Settings> = sent.iter().chain([&old]).collect();
+        if olds.iter().all(|s| s.proxy == mine.proxy) && new.proxy != old.proxy && !self.proxy_bad()
+        {
+            self.proxy = SettingsForm::new(new).proxy;
+        }
+        let skips = |s: &Settings| s.capture_skip_ext == mine.capture_skip_ext;
+        if olds.iter().all(|s| skips(s)) && !skips(new) {
+            self.skip = new.capture_skip_ext.join(", ");
+        }
+        let (proxy, agent) = (self.draft.proxy.clone(), self.draft.user_agent.clone());
+        let unfinished = self.proxy_bad();
+        self.draft = merged(&olds, &mine, new);
+        if unfinished {
+            self.draft.proxy = proxy;
+        }
+        if agent.trim() == self.draft.user_agent {
+            self.draft.user_agent = agent;
         }
     }
 
@@ -363,6 +416,23 @@ impl SettingsForm {
         settings.user_agent = settings.user_agent.trim().to_string();
         settings
     }
+}
+
+/// `new` with every field in which `mine` differs from one of the `old` ones.
+fn merged(old: &[&Settings], mine: &Settings, new: &Settings) -> Settings {
+    use serde_json::{Value, from_value, to_value};
+    let fields = |s: &Settings| to_value(s).ok();
+    let old: Option<Vec<Value>> = old.iter().map(|s| fields(s)).collect();
+    let (Some(old), Some(Value::Object(changed)), Some(mut out)) = (old, fields(mine), fields(new))
+    else {
+        return mine.clone();
+    };
+    for (name, value) in changed {
+        if old.iter().any(|s| s.get(&name) != Some(&value)) {
+            out[&name] = value;
+        }
+    }
+    from_value(out).unwrap_or_else(|_| mine.clone())
 }
 
 /// A change to one task that is sent once the value has settled.
@@ -562,6 +632,7 @@ impl App {
             logo: None,
             now: 0.0,
         };
+        app.form.known = demo;
         if demo {
             app.start_demo(opt.shot, dir);
         } else {
@@ -771,8 +842,13 @@ impl App {
                 self.connected = false;
                 self.priorities = None;
                 self.offline_reason = Some(reason.text(self.lang));
-                // Their answers will not come any more.
+                // Their answers will not come any more. Whether a save arrived is not known,
+                // so it is repeated.
+                if self.pending.values().any(|i| *i == Intent::Settings) {
+                    self.form.due = Some(self.now);
+                }
                 self.pending.clear();
+                (self.form.known, self.form.heard) = (false, None);
                 if let Some(p) = &mut self.new_panel {
                     p.probe_seq = None;
                     p.probed.clear();
@@ -821,7 +897,7 @@ impl App {
                 }
                 self.forget(id);
             }
-            Incoming::Settings { settings } => self.on_settings(settings),
+            Incoming::Settings { settings } => self.on_settings(settings, false),
             Incoming::Probe { seq, result } => {
                 self.on_probe(seq, result.map_err(|e| e.ui_text(self.lang)))
             }
@@ -857,15 +933,58 @@ impl App {
         self.upsert(task);
     }
 
-    fn on_settings(&mut self, settings: Settings) {
+    /// The answer to a save, or news of a change made elsewhere. Neither may take back what
+    /// the user has set here since.
+    fn on_settings(&mut self, settings: Settings, answer: bool) {
+        let on_the_way = self.pending.values().filter(|i| **i == Intent::Settings);
+        let on_the_way = on_the_way.count();
+        let form = &mut self.form;
+        form.known = true;
+        let done = form.sent.len().saturating_sub(on_the_way);
+        let done = answer.then(|| form.sent.drain(..done).next_back());
+        if on_the_way > 0 {
+            // The save on its way replaces this, unless it is refused.
+            if answer {
+                form.base = settings.clone();
+            }
+            form.heard = Some(settings);
+            return;
+        }
+        form.heard = None;
+        if let Some(sent) = done.flatten() {
+            form.base = sent;
+        }
+        if !form.sent.is_empty() || form.due.is_some() || form.unsaved || form.proxy_bad() {
+            form.rebase(&settings);
+        } else if form.result(&settings) == settings {
+            // As it was typed, which may be another way to write the same.
+            form.base = settings.clone();
+        } else {
+            form.renew(&settings);
+        }
         self.lang = Lang::pick(&settings.language, crate::win::system_lang_zh());
         self.settings = settings;
-        let writing = self.view == View::Settings
-            && (self.form.due.is_some()
-                || self.form.proxy_bad()
-                || self.form.result(&self.settings) == self.settings);
-        if !writing {
-            self.form = SettingsForm::new(&self.settings);
+        self.nothing_to_save();
+    }
+
+    /// The service did not take the settings: the window goes by the old ones, while the
+    /// page keeps the new ones for the next try.
+    fn settings_refused(&mut self) {
+        self.form.unsaved = true;
+        if !self.pending.values().any(|i| *i == Intent::Settings) {
+            let has = self.form.heard.take();
+            let has = has.unwrap_or_else(|| self.form.base.clone());
+            self.form.rebase(&has);
+            self.settings = has;
+            self.lang = Lang::pick(&self.settings.language, crate::win::system_lang_zh());
+        }
+    }
+
+    /// Set back to what the service has: then there is no save to try again either.
+    fn nothing_to_save(&mut self) {
+        let saving = self.pending.values().any(|i| *i == Intent::Settings);
+        if !saving && self.form.due.is_none() && self.form.result(&self.settings) == self.settings {
+            self.form.unsaved = false;
         }
     }
 
@@ -952,17 +1071,25 @@ impl App {
                 }
                 ctx.request_repaint();
             }
-            (Intent::Relink, _) => {
-                self.relink = None;
+            (Intent::Relink(id), _) => {
+                if self.relink.as_ref().is_some_and(|r| r.id == id) {
+                    self.relink = None;
+                }
                 self.toast(self.lang.link_replaced(), Tone::Green);
             }
             (
-                Intent::AwaitLink,
+                Intent::AwaitLink(id),
                 Reply::AwaitingLink {
                     page: Some(page), ..
                 },
             ) => {
-                crate::win::open_page(&page);
+                let asks = self
+                    .relink
+                    .as_ref()
+                    .is_some_and(|r| r.id == id && r.waiting);
+                if asks {
+                    crate::win::open_page(&page);
+                }
             }
             (Intent::Bridge, Reply::Bridge { status }) => self.bridge = Some(status),
             (Intent::Plugin, reply) => {
@@ -986,7 +1113,13 @@ impl App {
                     self.scroll_to = Some(id);
                 }
             }
-            (_, Reply::Settings { settings }) => self.on_settings(settings),
+            (intent, Reply::Settings { settings }) => {
+                if intent == Intent::Settings {
+                    self.form.unsaved = false;
+                    self.form.saved_at = Some(self.now);
+                }
+                self.on_settings(settings, intent == Intent::Settings);
+            }
             _ => {}
         }
     }
@@ -1011,7 +1144,9 @@ impl App {
             Intent::Plugin if self.plugins.scripts.adding() => {
                 return self.plugins.scripts.on_error(Some(reason));
             }
-            Intent::Relink | Intent::AwaitLink if self.relink.is_some() => {
+            Intent::Relink(id) | Intent::AwaitLink(id)
+                if self.relink.as_ref().is_some_and(|r| r.id == id) =>
+            {
                 let r = self.relink.as_mut().unwrap();
                 (r.busy, r.waiting) = (false, false);
                 r.error = Some(reason);
@@ -1025,9 +1160,12 @@ impl App {
                 }
                 self.lang.err_remove()
             }
-            Intent::Relink | Intent::AwaitLink => self.lang.err_relink(),
+            Intent::Relink(_) | Intent::AwaitLink(_) => self.lang.err_relink(),
             Intent::Add => self.lang.err_add(),
-            Intent::Settings => self.lang.err_save(),
+            Intent::Settings => {
+                self.settings_refused();
+                self.lang.err_save()
+            }
             Intent::Tune => self.lang.err_tune(),
             Intent::Bridge | Intent::Update | Intent::Resolve | Intent::Size => return,
             Intent::Plugin | Intent::Allow => "",
@@ -1525,7 +1663,7 @@ impl App {
         (r.busy, r.error) = (!self.demo, None);
         let id = r.id;
         let request = RequestSpec::new(link);
-        self.request(Command::Relink { id, request }, Intent::Relink);
+        self.request(Command::Relink { id, request }, Intent::Relink(id));
     }
 
     /// Starts or stops waiting for a link from the browser.
@@ -1533,7 +1671,7 @@ impl App {
         if let Some(r) = &mut self.relink {
             (r.waiting, r.error) = (on, None);
             let id = r.id;
-            self.request(Command::AwaitLink { id, on }, Intent::AwaitLink);
+            self.request(Command::AwaitLink { id, on }, Intent::AwaitLink(id));
         }
     }
 
@@ -1578,7 +1716,9 @@ impl App {
         if self.view != View::Settings {
             self.pull = None;
             self.view = View::Settings;
-            self.form = SettingsForm::new(&self.settings);
+            if self.form.due.is_none() && !self.form.unsaved {
+                self.form.renew(&self.settings.clone());
+            }
             self.bridge_at = 0.0;
         }
     }
@@ -1590,12 +1730,16 @@ impl App {
     }
 
     pub fn save_settings(&mut self) {
+        if !self.form.known {
+            return;
+        }
         self.form.due = None;
         let settings = self.form.result(&self.settings);
         if settings == self.settings {
-            return;
+            return self.nothing_to_save();
         }
         self.settings = settings.clone();
+        self.form.sent.push(settings.clone());
         self.lang = Lang::pick(&settings.language, crate::win::system_lang_zh());
         self.request(Command::SetSettings { settings }, Intent::Settings);
         // The port opens or closes a moment after the change.
@@ -1603,19 +1747,21 @@ impl App {
     }
 
     fn tick_settings(&mut self, ctx: &egui::Context) {
-        if self.view != View::Settings {
-            return;
-        }
+        // The folder may be picked while another page is open.
         if let Some(folder) = self.form.folder.poll() {
             self.form.draft.download_dir = folder;
             self.form.due = Some(self.now);
         }
-        if let Some(due) = self.form.due {
+        // Without the service it waits, and goes out as soon as there is one again.
+        if let Some(due) = self.form.due.filter(|_| self.form.known) {
             if due <= self.now {
                 self.save_settings();
             } else {
                 wake(ctx, due - self.now);
             }
+        }
+        if self.view != View::Settings {
+            return;
         }
         if self.connected && !self.demo && ctx.input(|i| i.focused) {
             if self.bridge_at <= self.now {
@@ -2207,3 +2353,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "feel_tests.rs"]
 mod feel_tests;
+
+#[cfg(test)]
+#[path = "page_tests.rs"]
+mod page_tests;

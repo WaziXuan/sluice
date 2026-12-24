@@ -1,15 +1,12 @@
 //! The settings page. Every change is saved a moment after it was made.
 
-use eframe::egui::{
-    self, Align2, CursorIcon, FontFamily, FontId, Id, Rect, ScrollArea, Sense, Stroke, Ui, vec2,
-};
+use eframe::egui::{self, Align, Id, Layout, ScrollArea, Ui, vec2};
 use sluice_core::protocol::BridgeStatus;
 use sluice_core::{CaptureMode, ProxySetting};
 
 use crate::app::App;
-use crate::motion::glide;
+use crate::motion;
 use crate::theme::*;
-use crate::views::nav_item;
 use crate::widgets::*;
 
 const MB: u64 = 1024 * 1024;
@@ -26,34 +23,66 @@ pub fn group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// Place of "Network" among the sections.
 pub const NETWORK: usize = 2;
 
-/// Width of the list of sections; a narrow page has them in a row above instead.
-const RAIL: f32 = 148.0;
+/// Widest the settings get: a control further away is hard to match with its name.
+pub const PAGE_W: f32 = 760.0;
+/// How long "Saved" is shown.
+const SAID: f64 = 2.0;
+
+/// Which section is marked above the page. Clicking one goes there and marks it, also when
+/// the page is too short to bring it to the top; scrolling marks the one that is read.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    at: usize,
+    /// Chosen, not read: stays until the page is moved.
+    held: bool,
+    /// On the way there, and for how many frames it has not moved any more.
+    moving: Option<u8>,
+    y: f32,
+}
+
+impl Mark {
+    fn go(&mut self, to: usize) {
+        (self.at, self.held, self.moving) = (to, true, Some(0));
+    }
+
+    /// `tops`: where each section begins; `y`: how far the page is scrolled, `end` at most;
+    /// `wheel`: the user scrolls.
+    fn follow(&mut self, tops: &[f32], y: f32, end: f32, wheel: bool) {
+        let moved = (y - self.y).abs() > 0.5;
+        self.y = y;
+        match &mut self.moving {
+            Some(_) if wheel => (self.moving, self.held) = (None, false),
+            Some(still) if !moved => {
+                *still += 1;
+                if *still > 4 {
+                    self.moving = None;
+                }
+            }
+            Some(still) => *still = 0,
+            None if moved => self.held = false,
+            None => {}
+        }
+        if self.held || end < 1.0 {
+            return;
+        }
+        let read = tops.iter().rposition(|top| *top <= y + 48.0).unwrap_or(0);
+        self.at = if y >= end - 1.0 {
+            tops.len().saturating_sub(1)
+        } else {
+            read
+        };
+    }
+}
 
 impl App {
     pub fn settings_ui(&mut self, ui: &mut Ui) {
-        page_header(ui, self.lang.settings(), "", |_| {});
+        page_header(ui, self.lang.settings(), "", |ui| self.save_state(ui));
         let before = (
             self.form.draft.clone(),
             self.form.proxy.clone(),
             self.form.skip.clone(),
         );
-        if ui.available_width() < 700.0 {
-            ScrollArea::horizontal()
-                .id_salt("sections")
-                .show(ui, |ui| self.section_tabs(ui));
-            self.section(ui);
-        } else {
-            let whole = ui.available_rect_before_wrap();
-            let (mut rail, mut page) = (whole, whole);
-            rail.set_width(RAIL);
-            page.min.x += RAIL + 24.0;
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rail), |ui| {
-                self.section_rail(ui);
-            });
-            ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
-                self.section(ui);
-            });
-        }
+        self.sections(ui);
         let form = &self.form;
         if before.0 != form.draft || before.1 != form.proxy || before.2 != form.skip {
             // A switch counts at once; typing and dragging are given time to finish.
@@ -64,109 +93,85 @@ impl App {
         }
     }
 
-    fn sections(&self) -> [(char, &'static str); 7] {
+    /// Whether the service has what is on the page.
+    fn save_state(&mut self, ui: &mut Ui) {
+        if self.form.unsaved {
+            if button(ui, self.lang.act_retry()).clicked() {
+                self.save_settings();
+            }
+            ui.label(txt(self.lang.not_saved(), 13.0, text2()));
+            ui.label(ico(I_WARN, 16.0, warning()));
+        } else if let Some(at) = self.form.saved_at.filter(|at| self.now - at < SAID) {
+            ui.label(txt(self.lang.saved_now(), 13.0, text3()));
+            ui.label(ico(I_CHECK, 16.0, text3()));
+            crate::app::wake(ui.ctx(), at + SAID - self.now);
+        }
+    }
+
+    /// All settings one below the other, with a way to each part above them.
+    fn sections(&mut self, ui: &mut Ui) {
         let lang = self.lang;
-        [
-            (I_SET_DOWNLOADS, lang.sec_downloads()),
-            (I_SET_BROWSER, lang.sec_browser()),
-            (I_SET_NETWORK, lang.sec_network()),
-            (I_SET_FINISH, lang.sec_done()),
-            (I_SET_LOOK, lang.sec_look()),
-            (I_REFRESH, lang.sec_update()),
-            (I_COPY, "MCP"),
-        ]
-    }
-
-    /// The sections one below the other; the bar travels as in the sidebar.
-    fn section_rail(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let mut bar = None;
-        for (i, (icon, label)) in self.sections().into_iter().enumerate() {
-            let on = i == self.section;
-            let (r, pushed) = nav_item(ui, icon, label, 0, Tone::Gray, on);
-            if on {
-                bar = Some((r.rect, pushed));
-            }
-            if r.clicked() {
-                self.section = i;
-            }
+        let names = [
+            lang.sec_downloads(),
+            lang.sec_browser(),
+            lang.sec_network(),
+            lang.sec_done(),
+            lang.sec_look(),
+            lang.sec_update(),
+        ];
+        let id = Id::new("settings-mark");
+        let mut mark: Mark = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        if let Some(i) = tabs(ui, "sections", &names, self.section) {
+            self.section = i;
+            mark.go(i);
+        } else if mark.at != self.section {
+            // Another page asked for it.
+            mark.go(self.section);
         }
-        if let Some((r, pushed)) = bar {
-            let y = r.center().y;
-            let place = [y - 8.0, y + 8.0];
-            let [a, b] = glide(ui.ctx(), Id::new("section-bar"), place, 0.5, true);
-            let bar = Rect::from_min_max(
-                egui::pos2(r.left(), a + 3.5 * pushed),
-                egui::pos2(r.left() + 3.0, b - 3.5 * pushed),
-            );
-            ui.painter().rect_filled(bar, 2, accent());
-        }
-    }
-
-    /// The sections side by side, the chosen one underlined.
-    fn section_tabs(&mut self, ui: &mut Ui) {
-        let mut under = None;
-        let row = ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (i, (icon, label)) in self.sections().into_iter().enumerate() {
-                let on = i == self.section;
-                let (family, color) = if on {
-                    (semibold(), text())
-                } else {
-                    (FontFamily::Proportional, text2())
-                };
-                let font = FontId::new(13.0, family);
-                let g = ui.painter().layout_no_wrap(label.into(), font, color);
-                let size = vec2(g.size().x + 34.0, 36.0);
-                let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-                let p = ui.painter();
-                if resp.has_focus() {
-                    focus_ring(p, r.shrink(1.0), 6);
-                } else if resp.hovered() {
-                    p.rect_filled(r.shrink2(vec2(0.0, 3.0)), 6, hover());
-                }
-                let tint = if on { accent() } else { text2() };
-                let at = r.left_center() + vec2(16.0, 0.0);
-                let font = FontId::new(17.0, icons());
-                p.text(at, Align2::CENTER_CENTER, icon, font, tint);
-                let at = egui::pos2(r.left() + 29.0, r.center().y - g.size().y / 2.0);
-                p.galley(at, g, color);
-                if on {
-                    under = Some(r);
-                }
-                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    self.section = i;
-                }
-            }
-        });
-        let y = row.response.rect.bottom();
-        let line = ui.max_rect().x_range();
-        ui.painter().hline(line, y, Stroke::new(1.0, border()));
-        if let Some(r) = under {
-            let place = [r.left() + 8.0, r.right() - 8.0];
-            let [a, b] = glide(ui.ctx(), Id::new("section-line"), place, 0.3, false);
-            let line = Rect::from_min_max(egui::pos2(a, y - 1.5), egui::pos2(b, y + 0.5));
-            ui.painter().rect_filled(line, 1, accent());
-        }
-        ui.add_space(12.0);
-    }
-
-    fn section(&mut self, ui: &mut Ui) {
-        ScrollArea::vertical()
-            .id_salt(("settings", self.section))
+        let jump = mark.moving == Some(0);
+        let mut tops = [0.0; 6];
+        let shown = ScrollArea::vertical()
+            .id_salt("settings")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(720.0));
-                match self.section {
-                    0 => self.set_downloads(ui),
-                    1 => self.set_browser(ui),
-                    2 => self.set_network(ui),
-                    3 => self.set_finish(ui),
-                    4 => self.set_look(ui),
-                    5 => self.set_update(ui),
-                    _ => crate::plugins::mcp_ui(ui, self.lang),
+                ui.set_max_width(ui.available_width().min(PAGE_W));
+                let start = ui.min_rect().top();
+                for (i, name) in names.into_iter().enumerate() {
+                    ui.add_space(8.0);
+                    let row = vec2(ui.available_width(), 32.0);
+                    let middle = Layout::left_to_right(Align::Center);
+                    let head = ui.allocate_ui_with_layout(row, middle, |ui| {
+                        ui.set_min_size(row);
+                        ui.label(sbt(name, 14.0, text()));
+                    });
+                    let head = head.response.rect;
+                    tops[i] = head.top() - start;
+                    if jump && i == self.section {
+                        let how = if motion::on() {
+                            ui.style().scroll_animation
+                        } else {
+                            egui::style::ScrollAnimation::none()
+                        };
+                        ui.scroll_to_rect_animation(head, Some(Align::TOP), how);
+                    }
+                    match i {
+                        0 => self.set_downloads(ui),
+                        1 => self.set_browser(ui),
+                        2 => self.set_network(ui),
+                        3 => self.set_finish(ui),
+                        4 => self.set_look(ui),
+                        _ => self.set_update(ui),
+                    }
                 }
             });
+        let end = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
+        let wheel = ui.input(|i| i.smooth_scroll_delta().y != 0.0);
+        mark.follow(&tops, shown.state.offset.y, end, wheel);
+        if mark.moving.is_some() || mark.at != self.section {
+            ui.ctx().request_repaint();
+        }
+        self.section = mark.at;
+        ui.data_mut(|d| d.insert_temp(id, mark));
     }
 
     fn set_downloads(&mut self, ui: &mut Ui) {
@@ -354,10 +359,12 @@ impl App {
             });
             if at == 2 {
                 divider(ui);
-                let (note, tone) = if bad && !form.proxy.address.trim().is_empty() {
-                    (lang.proxy_invalid(), Tone::Red)
-                } else {
+                let (note, tone) = if !bad {
                     (lang.proxy_hint(), quiet)
+                } else if form.proxy.address.trim().is_empty() {
+                    (lang.proxy_empty(), Tone::Yellow)
+                } else {
+                    (lang.proxy_invalid(), Tone::Red)
                 };
                 setting_row(ui, '\0', lang.proxy_address(), note, tone, |ui| {
                     let edit = line_edit(&mut form.proxy.address, "set-proxy", "127.0.0.1:2048");
@@ -365,10 +372,16 @@ impl App {
                 });
                 divider(ui);
                 setting_row(ui, '\0', lang.proxy_sign_in(), "", quiet, |ui| {
-                    let edit = line_edit(&mut form.proxy.password, "set-proxy-pw", lang.password());
-                    field(ui, edit.password(true).desired_width(110.0));
-                    let edit = line_edit(&mut form.proxy.user, "set-proxy-user", lang.user());
-                    field(ui, edit.desired_width(110.0));
+                    // In the order in which Tab goes through them.
+                    let room = vec2(220.0, CONTROL_H);
+                    let row = Layout::left_to_right(Align::Center);
+                    ui.allocate_ui_with_layout(room, row, |ui| {
+                        let edit = line_edit(&mut form.proxy.user, "set-proxy-user", lang.user());
+                        field(ui, edit.desired_width(106.0));
+                        let hint = lang.password();
+                        let edit = line_edit(&mut form.proxy.password, "set-proxy-pw", hint);
+                        field(ui, edit.password(true).desired_width(106.0));
+                    });
                 });
                 divider(ui);
                 let note = if d.proxy_fallback {
@@ -456,7 +469,7 @@ impl App {
             let mut open = ui.data(|d| d.get_temp(id).unwrap_or(false));
             setting_row(ui, I_INFO, lang.font_license(), "", Tone::Gray, |ui| {
                 let label = if open {
-                    lang.act_hide()
+                    lang.act_collapse()
                 } else {
                     lang.act_view()
                 };
@@ -479,5 +492,41 @@ impl App {
 fn toggle(ui: &mut Ui, on: &mut bool) {
     if switch(ui, *on).clicked() {
         *on = !*on;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOPS: [f32; 6] = [0.0, 400.0, 800.0, 1000.0, 1250.0, 1400.0];
+
+    #[test]
+    fn the_mark_goes_where_it_is_sent_and_then_follows_the_page() {
+        let mut m = Mark::default();
+        m.go(4);
+        // The page ends before that section reaches the top.
+        for y in [
+            200.0, 600.0, 900.0, 900.0, 900.0, 900.0, 900.0, 900.0, 900.0,
+        ] {
+            m.follow(&TOPS, y, 900.0, false);
+            assert_eq!(m.at, 4);
+        }
+        assert!(m.moving.is_none(), "it asks for no more frames");
+        m.follow(&TOPS, 860.0, 900.0, true);
+        assert_eq!(m.at, 2);
+        m.follow(&TOPS, 0.0, 900.0, false);
+        assert_eq!(m.at, 0);
+        m.follow(&TOPS, 900.0, 900.0, true);
+        assert_eq!(m.at, 5, "the end of the page is its last section");
+    }
+
+    #[test]
+    fn the_wheel_wins_over_a_jump() {
+        let mut m = Mark::default();
+        m.go(5);
+        m.follow(&TOPS, 300.0, 2000.0, false);
+        m.follow(&TOPS, 420.0, 2000.0, true);
+        assert_eq!((m.at, m.moving), (1, None));
     }
 }

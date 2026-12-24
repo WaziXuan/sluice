@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, Ui, vec2};
 use sluice_core::protocol::{Command, UpdatePhase, UpdateProblem, UpdateStatus};
 
 use crate::app::{App, Intent, View, wake};
@@ -99,6 +99,9 @@ impl App {
             || self.relink.is_some()
             || self.confirm_delete.is_some()
             || self.view == View::Plugins
+            || self.form.due.is_some()
+            || self.form.unsaved
+            || (self.view == View::Settings && self.form.proxy_bad())
             || self.toasts.iter().any(|t| t.undo.is_some())
     }
 
@@ -145,18 +148,34 @@ impl App {
         let (mut note, tone) = line(lang, &status);
         let free = matches!(status.phase, UpdatePhase::Idle | UpdatePhase::Waiting);
         let offer = status.offer.as_ref().filter(|_| free);
+        let mut name = format!("Sluice {}", status.version);
+        // The news is what matters; the version in use is a detail of it.
+        if let Some(offer) = offer.filter(|_| status.phase == UpdatePhase::Idle) {
+            name = lang.update_offer(&offer.version);
+            if status.problem.is_none() {
+                note = lang.update_from(&status.version);
+            }
+        }
         let loading = self.tasks.iter().any(|t| crate::model::can_pause(&t.state));
         if offer.is_some() && status.can_install && status.problem.is_none() && loading {
             note = format!("{note}{}{}", lang.t("。", ". "), lang.update_pauses());
         }
+        let news = status.offer.as_ref().map(|o| match lang {
+            Lang::Zh => (o.version.as_str(), o.notes_zh.trim()),
+            Lang::En => (o.version.as_str(), o.notes_en.trim()),
+        });
         let mut ask = None;
         group(ui, |ui| {
-            let title = format!("Sluice {}", status.version);
-            setting_row(ui, I_INFO, &title, &note, tone, |ui| {
+            setting_row(ui, I_INFO, &name, &note, tone, |ui| {
                 if !free {
                     busy_mark(ui);
                 } else if offer.is_none() {
-                    if button(ui, lang.act_check_update()).clicked() {
+                    let label = if status.problem.is_some() {
+                        lang.act_retry()
+                    } else {
+                        lang.act_check_update()
+                    };
+                    if button(ui, label).clicked() {
                         ask = Some(Command::CheckUpdate { force: true });
                     }
                 } else if !status.can_install {
@@ -167,6 +186,33 @@ impl App {
                     ask = Some(Command::InstallUpdate);
                 }
             });
+            if let UpdatePhase::Downloading { done, total } = status.phase {
+                let room = vec2(ui.available_width(), 16.0);
+                let (r, _) = ui.allocate_exact_size(room, egui::Sense::hover());
+                let bar =
+                    egui::Rect::from_min_size(r.min + vec2(48.0, 0.0), vec2(r.width() - 64.0, 4.0));
+                let part = done as f32 / total.max(1) as f32;
+                progress_bar(ui.painter(), bar, part, accent_fill());
+            }
+            if let Some((version, notes)) = news.filter(|(_, notes)| !notes.is_empty()) {
+                let margin = egui::Margin {
+                    left: 48,
+                    right: 16,
+                    top: 0,
+                    bottom: 16,
+                };
+                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(txt(lang.update_news(version), 12.0, text3()));
+                    for line in notes.lines() {
+                        let line = line
+                            .strip_prefix("- ")
+                            .map_or_else(|| line.to_string(), |rest| format!("·  {rest}"));
+                        wrap_label(ui, &line, 13.0, text2());
+                    }
+                });
+            }
             divider(ui);
             let d = &mut self.form.draft;
             let note = if d.auto_update {
@@ -182,37 +228,14 @@ impl App {
                 }
             });
         });
-        let news = status.offer.as_ref().map(|o| {
-            let notes = match lang {
-                Lang::Zh => &o.notes_zh,
-                Lang::En => &o.notes_en,
-            };
-            (o.version.as_str(), notes.trim())
-        });
-        if let Some((version, notes)) = news.filter(|(_, notes)| !notes.is_empty()) {
-            group(ui, |ui| {
-                egui::Frame::new().inner_margin(16).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(sbt(lang.update_news(version), 13.0, text()));
-                    ui.add_space(8.0);
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for line in notes.lines() {
-                        let line = line
-                            .strip_prefix("- ")
-                            .map_or_else(|| line.to_string(), |rest| format!("·  {rest}"));
-                        wrap_label(ui, &line, 13.0, text2());
-                    }
-                });
-            });
-        }
         if let Some(command) = ask {
-            if let Some(status) = &mut self.update {
-                status.problem = None;
-                status.phase = match command {
-                    Command::InstallUpdate => UpdatePhase::Downloading { done: 0, total: 0 },
-                    _ => UpdatePhase::Checking,
-                };
-            }
+            // The click is seen at once, also before the first answer of the service.
+            let status = self.update.insert(status);
+            status.problem = None;
+            status.phase = match command {
+                Command::InstallUpdate => UpdatePhase::Downloading { done: 0, total: 0 },
+                _ => UpdatePhase::Checking,
+            };
             // A refusal is worth saying.
             self.request(command, Intent::Other);
             self.update_at = self.now + 0.3;
@@ -242,6 +265,9 @@ mod tests {
         app.open_new("https://a.test/x");
         assert!(!closes(&mut app, "9.0.0"), "a dialog is open");
         app.new_panel = None;
+        app.form.due = Some(9.0);
+        assert!(!closes(&mut app, "9.0.0"), "a setting is not saved yet");
+        app.form.due = None;
         assert!(closes(&mut app, "9.0.0"));
         app.updated = Some("9.0.0".into());
         assert!(!closes(&mut app, "9.0.0"), "not again and again");

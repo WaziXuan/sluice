@@ -37,15 +37,14 @@ texts! {
     batch_split_input: "请把输入拆成较小的批次", "Split the input into smaller batches";
     batch_preview: "预览", "Preview";
     batch_edit_links: "修改链接", "Edit links";
-    batch_name_template: "名称模板 {name} {index} {ext}", "Name template {name} {index} {ext}";
+    batch_name_template: "{name} 原文件名，{index} 序号，{ext} 扩展名", "{name} file name, {index} number, {ext} extension";
     batch_template_invalid: "无法应用此模板", "Couldn't apply this template";
     batch_scan: "正在检查已有名称", "Checking existing names";
     batch_scan_invalid: "无法读取目录中的已有名称", "Couldn't read existing names in this folder";
-    batch_problems: "仅问题项", "Problems only";
+    batch_problems: "只看有问题的", "Problems only";
     batch_select_downloadable: "全选可下载", "Select downloadable";
     batch_clear_selection: "取消选择", "Clear selection";
     batch_summary: "已知至少 {size}，另有 {unknown} 项未知", "Known at least {size}, {unknown} unknown";
-    batch_download: "下载 {n} 项", "Download {n}";
     batch_reset: "恢复", "Reset";
     batch_invalid_link: "无效链接", "Invalid link";
     batch_duplicate: "重复", "Duplicate";
@@ -54,7 +53,7 @@ texts! {
     batch_probe_failed: "无法探测", "Probe failed";
     batch_ready: "可下载", "Ready";
     batch_path_too_long: "目标路径过长", "Target path too long";
-    sizes_probing: "正在获取大小…", "Getting sizes…";
+    no_problems: "没有问题", "No problems";
     ask_title: "确认下载", "New download";
     progress_title: "下载中", "Downloading";
     err_service_lost: "无法继续：和后台的连接断开了", "Couldn't go on: the connection to the service was lost";
@@ -145,6 +144,10 @@ texts! {
     // New download
     link_hint: "粘贴一个或多个链接", "Paste one or more links";
     link_kinds: "支持 http、https、ftp 和 m3u8 视频。", "Works with http, https, ftp and m3u8 video.";
+    act_add_scheme: "加上 https", "Add https";
+    err_offline: "无法添加：后台没有运行", "Couldn't add: the background service isn't running";
+    act_review_links: "逐个查看…", "Review each…";
+    act_open_batch: "批量添加…", "Batch add…";
     link_invalid: "无法添加：链接需要以 http、https 或 ftp 开头", "Couldn't add: links must start with http, https or ftp";
     file_name: "文件名", "File name";
     auto_name: "自动", "Automatic";
@@ -185,6 +188,10 @@ texts! {
     link_replaced: "已更换链接，继续下载", "Link replaced. Download continues";
     nothing_to_clear: "没有已完成的任务", "No completed downloads";
     // Errors of the window itself
+    act_collapse: "收起", "Hide";
+    saved_now: "已保存", "Saved";
+    not_saved: "还没有保存", "Not saved";
+    proxy_empty: "还没有生效：填写地址和端口后才使用，例如 127.0.0.1:2048", "Not in use yet. Enter an address and port, for example 127.0.0.1:2048";
     err_save: "无法保存设置", "Couldn't save the settings";
     err_open: "无法打开文件：文件已被移动或删除", "Couldn't open the file: it was moved or deleted";
     err_remove: "无法移除任务", "Couldn't remove the download";
@@ -320,7 +327,31 @@ impl Lang {
     pub fn download_many(self, n: usize) -> String {
         match self {
             Lang::Zh => format!("下载 {n} 个文件"),
+            Lang::En if n == 1 => "Download 1 file".into(),
             Lang::En => format!("Download {n} files"),
+        }
+    }
+
+    pub fn lines(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("{n} 行"),
+            Lang::En if n == 1 => "1 line".into(),
+            Lang::En => format!("{n} lines"),
+        }
+    }
+
+    pub fn sizes_left(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("正在获取大小，还有 {n} 个"),
+            Lang::En => format!("Getting sizes, {n} left"),
+        }
+    }
+
+    /// Stands for a line that is no link, so it can be found in what was pasted.
+    pub fn nth_link(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("第 {n} 个"),
+            Lang::En => format!("No. {n}"),
         }
     }
 
@@ -356,6 +387,20 @@ impl Lang {
         }
     }
 
+    /// What in the link field is not a link.
+    pub fn bad_link(self, word: &str) -> String {
+        let mut short: String = word.chars().take(48).collect();
+        if short.len() < word.len() {
+            short.push('…');
+        }
+        match self {
+            Lang::Zh => format!("无法识别“{short}”：链接以 http://、https:// 或 ftp:// 开头"),
+            Lang::En => {
+                format!("Couldn't read “{short}”: links start with http://, https:// or ftp://")
+            }
+        }
+    }
+
     pub fn many_links(self, n: usize) -> String {
         match self {
             Lang::Zh => format!("{n} 个链接，文件名自动获取。"),
@@ -367,6 +412,13 @@ impl Lang {
         match self {
             Lang::Zh => format!("有新版本 {version}"),
             Lang::En => format!("Version {version} is available"),
+        }
+    }
+
+    pub fn update_from(self, version: &str) -> String {
+        match self {
+            Lang::Zh => format!("现在是 {version}"),
+            Lang::En => format!("You have {version}"),
         }
     }
 
@@ -439,6 +491,13 @@ impl Lang {
         }
     }
 
+    pub fn and_more(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("以及另外 {n} 个文件"),
+            Lang::En => format!("and {n} more"),
+        }
+    }
+
     pub fn delete_body(self, n: usize) -> String {
         match (self, n) {
             (Lang::Zh, 1) => "会移除这个任务，并删除已下载的文件。删除后无法恢复。".into(),
@@ -488,7 +547,6 @@ mod tests {
             "select_downloadable",
             "clear_selection",
             "summary",
-            "download",
             "reset",
             "invalid_link",
             "duplicate",

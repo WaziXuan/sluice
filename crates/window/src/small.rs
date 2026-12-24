@@ -702,13 +702,7 @@ fn about_progress(ui: &mut Ui, lang: Lang, task: &TaskView) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let room = ui.available_width();
-        ui.label(cut_tabular(
-            ui.painter(),
-            &count,
-            plain(12.0),
-            text3(),
-            room,
-        ));
+        ui.label(cut(ui.painter(), &count, plain(12.0), text3(), room));
         one_line(ui, &rest.concat(), 12.0, text3());
     });
 }

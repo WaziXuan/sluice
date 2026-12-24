@@ -1350,10 +1350,8 @@ fn details_facts(ui: &mut Ui, lang: Lang, t: &TaskView) {
     let tone = tone_of(&t.state);
     ui.label(ico(row_icon(t), 15.0, tone.solid()));
     let line = facts.join(" · ");
-    let live = !done && !matches!(t.state, TaskState::Failed { .. });
-    let fit = if live { cut_tabular } else { cut };
     let room = ui.available_width();
-    let g = fit(ui.painter(), &line, plain(12.0), text2(), room);
+    let g = cut(ui.painter(), &line, plain(12.0), text2(), room);
     let elided = g.elided;
     let (r, resp) = ui.allocate_exact_size(g.size(), Sense::hover());
     ui.painter().galley(r.min, g, text2());
@@ -1651,8 +1649,7 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     } else {
         columns.0[2].max
     };
-    let fit = if t.retry.is_some() { cut_tabular } else { cut };
-    let g = fit(p, &state, plain(12.0), color, end - left - 20.0);
+    let g = cut(p, &state, plain(12.0), color, end - left - 20.0);
     let resp = if g.elided {
         resp.on_hover_text(&state)
     } else {

@@ -6,10 +6,10 @@ use std::time::Duration;
 use eframe::egui;
 use sluice_core::TaskId;
 
-use crate::app::{App, Mode, NewPanel, View};
+use crate::app::{Act, App, Mode, NewPanel, View};
 use crate::model::Filter;
 
-const MAIN: [&str; 12] = [
+const MAIN: [&str; 28] = [
     "1-main-empty",
     "2-main-tasks",
     "3-main-failed",
@@ -22,6 +22,22 @@ const MAIN: [&str; 12] = [
     "5-settings-6",
     "5-settings-7",
     "6-many-tasks",
+    "7-new-empty",
+    "7-new-several",
+    "7-new-wrong",
+    "7-new-options",
+    "7-new-found",
+    "7-batch-links",
+    "7-batch-preview",
+    "8-replace-link",
+    "8-delete",
+    "9-plugins-discover",
+    "9-plugins-installed",
+    "9-plugins-mcp",
+    "9-plugins-rule",
+    "9-plugins-add",
+    "9-plugins-review",
+    "9-settings-wrong-proxy",
 ];
 
 pub struct Tour {
@@ -75,13 +91,13 @@ impl App {
         }
         let Some(name) = t.names.get(t.step) else {
             if let Some(s) = &self.shots {
-                s.wait_idle(Duration::from_secs(10));
+                s.wait_idle(Duration::from_secs(60));
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         };
         if t.frames == 0 && self.mode == Mode::Main {
-            self.set_up_screen(t.step);
+            self.set_up_screen(t.step, ctx);
         }
         t.frames += 1;
         if t.frames >= 45 {
@@ -94,9 +110,10 @@ impl App {
         self.tour = Some(t);
     }
 
-    fn set_up_screen(&mut self, step: usize) {
+    fn set_up_screen(&mut self, step: usize, ctx: &egui::Context) {
         let dir = r"C:\Downloads";
         self.new_panel = None;
+        (self.relink, self.confirm_delete) = (None, None);
         match step {
             0 => self.replace_tasks(Vec::new()),
             1 => {
@@ -124,11 +141,51 @@ impl App {
                 self.section = crate::update::SECTION;
                 self.update = Some(crate::demo::demo_update(step == 10));
             }
-            _ => {
+            11 => {
                 self.update = None;
                 self.view = View::List;
                 self.replace_tasks(crate::demo::demo_many(dir));
             }
+            12..=18 => self.set_up_new(step - 12),
+            19 => self.act(ctx, Act::Relink(TaskId(1008))),
+            20 => self.confirm_delete = Some(vec![TaskId(1006)]),
+            21..=26 => {
+                self.open_plugins();
+                self.plugins.set_up_screen(step - 21);
+            }
+            _ => {
+                self.open_settings();
+                self.section = crate::settings::NETWORK;
+                let url = String::new();
+                self.form.draft.proxy = sluice_core::ProxySetting::Manual { url };
+                self.form.proxy.address = "127.0.0.1".into();
+            }
         }
+    }
+
+    fn set_up_new(&mut self, step: usize) {
+        self.replace_tasks(crate::demo::demo_tasks(r"C:\Downloads"));
+        let long = "https://cdn.example.test/releases/2026/a-rather-long-name-of-a-file-that-does-not-fit-on-one-line-of-the-field-1080p.tar.zst";
+        let several = format!(
+            "https://files.example.test/slides/week-01.pdf\n{long}\nhttps://files.example.test/slides/week-02.pdf\nhttps://files.example.test/slides/week-02.pdf\nwww.example.test/no-scheme\nhttps://me@private.example.test/report.docx"
+        );
+        self.open_new(match step {
+            1 => "https://files.example.test/a.zip https://files.example.test/b.zip",
+            2 => "files.example.test/a.zip",
+            3 => long,
+            4 => "https://share.example.test/s/lectures",
+            _ => "",
+        });
+        if step == 4 {
+            let list = crate::demo::demo_answer(&sluice_core::protocol::Command::Plugins);
+            self.plugins.on_reply(list);
+        }
+        let Some(p) = &mut self.new_panel else { return };
+        p.more = step == 3;
+        p.batch = match step {
+            5 => Some(crate::batch::Dialog::open("")),
+            6 => Some(crate::batch::Dialog::preview_of(&several)),
+            _ => None,
+        };
     }
 }
