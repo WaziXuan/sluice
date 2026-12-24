@@ -20,8 +20,8 @@ lib/                     没有 chrome.* 的纯逻辑，node --test 直接测
   format.js              大小、主机名、类型文案
 sw/tabstate.js           chrome.storage.session 里的每页状态与角标
 sw/requests.js           webRequest 观察到的请求方法 / Referer / UA / 大小（短时缓存）
-content/content.js       页面脚本：EME 监听、Alt 点击、播放时播放器左上角按钮（closed shadow DOM）
-popup/                   工具栏弹出页（列表、下载、页面按钮开关）
+content/content.js       页面脚本：EME 监听、Alt 点击、播放时播放器上的按钮（closed shadow DOM）
+popup/                   工具栏弹出页：当前网页、下载任务、选项
 _locales/zh_CN, en        中英文文案
 icons/                   16/32/48/128 PNG
 test/*.test.js           node --test：识别、去重、上限、接管决定的每个分支
@@ -99,7 +99,7 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 - 网页只改自己的地址（`history.pushState`、`#`）时列表保留；路径变了，之前发现的排到后面，不计入角标。
   Chrome 对两种情况发同样的 `loading`，所以用“有没有 main_frame 请求”和页面脚本的 `documentId` 区分。
 - 列表满时先去掉旧文件，播放列表最后才去掉。页面有播放列表时，同一目录下只有编号不同的小文件（32 MB 以下）从第三个起不再列出。
-- 工具栏角标显示当前标签页的条目数。弹窗标题旁显示已加载的扩展版本。
+- 工具栏角标显示当前标签页的条目数。弹窗“选项”里的连接状态显示扩展和桌面版本。
 - 按完整 URL 去重，保留同页不同清晰度或不同资源参数。页面切换会隔离播放列表缓存，并忽略已跟踪的旧页面子请求。请求归属只在当前工作线程内有效。
 - 运行 `z3 extension/test/reload.smt2` 检查事件模型，预期两个 sat（旧行为反例）和七个 unsat。模型假定收到导航事件、能关联请求并且存储操作成功。实际 JS 的异步交错由 `test/consent.test.js` 测试。
 - m3u8 额外抓取一次（`credentials: 'include'`，内存中只去重不落盘）解析可选清晰度。默认“自动”发送主列表，手选时按条目 ID 和选项 ID 查找同源子列表。独立音轨保留主列表以免丢失声音；发现 DRM / 非 identity KEYFORMAT / 非 AES-128 加密时标记受保护。
@@ -113,15 +113,18 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 
 ### 页面内按钮
 
-- 首次设置可选择是否显示悬浮下载按钮，默认关闭。在扩展弹窗底部可随时更改，不影响下载接管或媒体列表。
-- 开启后，有 `<video>` 正在播放且列表含可下载视频或 HLS 时，播放器左上角显示小按钮；closed shadow DOM，样式与页面隔离，
+- 首次设置可选择是否显示悬浮下载按钮，默认关闭。在扩展弹窗的“选项”里可随时更改，不影响下载接管或媒体列表。
+- 开启后，有 `<video>` 正在播放且列表含可下载视频或 HLS 时，播放器上显示小按钮；closed shadow DOM，样式与页面隔离，
   深浅色跟随 `prefers-color-scheme`。
+- 按钮默认在左上角，避开播放器自己的控件（间隔 6 px）和底部 72 px：依次试右上角和其他空位，窄播放器只显示图标，
+  没有空位就不显示。控件按标签、`role` 和鼠标指针样式识别，后来出现的也算；没有轮询。
+  `proofs/page_button.py`（Z3）证明位置规则，`test/place.test.js` 用实际代码逐一验证。
 - 按钮跟随可见面积最大的播放中视频，滚动离开视口时隐藏。面板展开时固定到所选播放器，按 Esc 或点击外部收起。列表仍按标签页组织。
 - 播放器在 shadow DOM 里时，发现媒体而找不到播放器才去查找，至少间隔 2 秒。
 - 不论按钮是否开启，页面脚本都把正在播放（或刚暂停）的视频告诉 service worker，弹出页据此标出“当前播放器”。
 - 点开显示与弹出页相同的列表（来自 service worker 的同一份每页数据）。
 - “在本站隐藏”只影响当前站点，存入 `chrome.storage.local`（键 `hiddenSites`），
-  该站点后续不再显示；弹出页底部的“在本站显示”可以恢复。
+  该站点后续不再显示；弹出页“选项”里的“在本站显示按钮”可以恢复。
 - 媒体面板只能发送条目和选项的 ID（`downloadEntry`），URL 永远由 service worker 从自己记录
   的列表里取；返回给页面的数据不含 URL 和查询串。
 - 标题、名称、清晰度等动态文本一律 `textContent`，不用 `innerHTML`。

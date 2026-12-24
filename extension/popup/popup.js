@@ -3,7 +3,7 @@
 // Every dynamic string goes in through textContent; the page URL is never shown
 // or sent from here — only entry ids and opaque task refs.
 
-import { createTasksView } from './tasks.js';
+import { createStatusGate, createTasksView } from './tasks.js';
 import { createRecoveryBanner } from './recovery.js';
 import { TASK_PORT_NAME } from '../sw/tasks.js';
 
@@ -57,37 +57,42 @@ const siteSection = initSiteSection({
   },
 });
 
-function typeLabel(entry) {
-  if (entry.typeKey) return msg(entry.typeKey, entry.kind || '');
-  return entry.kind || '';
+/** A message over the status line. `tone` is ok, warn or danger; an action keeps it open. */
+function showNotice(text, tone = 'danger', action = null) {
+  const el = $('notice');
+  if (noticeTimer !== null) clearTimeout(noticeTimer);
+  noticeTimer = null;
+  el.textContent = '';
+  el.hidden = !text;
+  if (!text) return;
+  el.dataset.tone = tone;
+  const add = (tag, className, words) => {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.textContent = words;
+    el.appendChild(node);
+    return node;
+  };
+  add('span', 'notice-text', text);
+  if (action) {
+    const button = add('button', 'task-btn', msg('dupSaveAnyway'));
+    button.type = 'button';
+    button.addEventListener('click', () => { showNotice(''); action(); }, { once: true });
+  }
+  const close = add('button', 'notice-close', '');
+  close.type = 'button';
+  close.title = msg('close');
+  close.setAttribute('aria-label', close.title);
+  close.addEventListener('click', () => showNotice(''));
+  if (!action) hideNoticeLater(tone === 'ok' ? 3500 : 7000);
 }
 
-function showNotice(text, action) {
-  const el = $('notice');
-  if (!text) {
-    el.hidden = true;
-    el.textContent = '';
-    return;
-  }
-  el.textContent = text;
-  el.hidden = false;
-  if (noticeTimer !== null) clearTimeout(noticeTimer);
-  if (action) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'action';
-    button.textContent = msg('dupSaveAnyway');
-    button.addEventListener('click', () => {
-      button.disabled = true;
-      action();
-    }, { once: true });
-    el.appendChild(button);
-    return;
-  }
+function hideNoticeLater(ms) {
   noticeTimer = setTimeout(() => {
-    noticeTimer = null;
-    el.hidden = true;
-  }, 4000);
+    // Not while it is being read or its button has the focus.
+    if ($('notice').matches(':hover, :focus-within')) hideNoticeLater(1000);
+    else showNotice('');
+  }, ms);
 }
 
 /** How a new download is announced; the worker keeps the choice. */
@@ -97,10 +102,13 @@ async function initFeedbackMode() {
   const names = { standard: 'feedbackModeStandard', quiet: 'feedbackModeQuiet', silent: 'feedbackModeSilent' };
   for (const option of select.options) option.textContent = msg(names[option.value]);
   const show = (state) => { select.value = state?.mode in names ? state.mode : 'standard'; };
+  let kept = null;
+  const keep = (state) => { kept = state; show(state); };
   select.addEventListener('change', () => {
-    chrome.runtime.sendMessage({ type: 'setFeedbackMode', mode: select.value }).then(show, () => {});
+    chrome.runtime.sendMessage({ type: 'setFeedbackMode', mode: select.value })
+      .then(keep, () => { show(kept); showNotice(msg('settingFail')); });
   });
-  show(await chrome.runtime.sendMessage({ type: 'getFeedbackMode' }).catch(() => null));
+  keep(await chrome.runtime.sendMessage({ type: 'getFeedbackMode' }).catch(() => null));
 }
 
 function renderFooter() {
@@ -114,90 +122,28 @@ function renderFooter() {
   foot.hidden = false;
 }
 
+let shown = '';
 function render() {
-  const list = $('list');
-  const empty = $('empty');
-  const count = $('count');
-  list.textContent = '';
   const total = currentEntries.length;
-  count.textContent = String(total);
-  count.hidden = total === 0;
-  if (total === 0) {
-    empty.textContent = msg('empty');
-    empty.hidden = false;
-    return;
-  }
-  empty.hidden = true;
-
-  if (globalThis.sluiceMedia?.renderGroupedList && currentState && (Array.isArray(currentState.current) || Array.isArray(currentState.others))) {
-    globalThis.sluiceMedia.renderGroupedList(list, currentState, {
-      msg,
-      onDownload: (group, choice, action, sound) => {
-        action.disabled = true;
-        sendDownload(group.entryId || group.groupId || group.id, choice, group.docGen || currentState.docGen || '', false, sound);
-      },
-    });
-    return;
-  }
-
-  for (const entry of currentEntries) {
-    const row = document.createElement('div');
-    row.className = entry.protected ? 'item item-protected' : 'item';
-
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-
-    const name = document.createElement('div');
-    name.className = 'name';
-    name.textContent = entry.name || entry.host || '';
-    name.title = name.textContent;
-    meta.appendChild(name);
-
-    const tags = document.createElement('div');
-    tags.className = 'tags';
-
-    const type = document.createElement('span');
-    type.className = 'badge';
-    type.textContent = typeLabel(entry);
-    tags.appendChild(type);
-
-    if (entry.sizeLabel) {
-      const size = document.createElement('span');
-      size.textContent = entry.sizeLabel;
-      tags.appendChild(size);
-    }
-
-    const quality = globalThis.sluiceMedia.picker(entry, msg);
-    if (quality) tags.appendChild(quality);
-
-    if (entry.protected) {
-      const prot = document.createElement('span');
-      prot.className = 'badge badge-protected';
-      prot.textContent = msg('protected');
-      prot.title = msg('protectedHint');
-      tags.appendChild(prot);
-    }
-
-    meta.appendChild(tags);
-    row.appendChild(meta);
-
-    const action = document.createElement('button');
-    action.type = 'button';
-    action.className = 'action';
-    action.textContent = msg('download');
-    if (entry.protected) {
-      action.disabled = true;
-      action.title = msg('protectedHint');
-    } else {
-      action.addEventListener('click', () => {
-        action.disabled = true;
-        action.textContent = msg('download');
-        sendDownload(entry.id, quality?.value);
+  $('count').textContent = String(total);
+  $('count').hidden = total === 0;
+  $('empty').textContent = msg('empty');
+  $('empty').hidden = total > 0;
+  const media = globalThis.sluiceMedia;
+  const state = Array.isArray(currentState?.current) ? currentState : { current: [], others: currentEntries };
+  const view = { docGen: state.docGen, current: state.current, others: state.others };
+  const now = JSON.stringify([view, media.sendsChanged()]);
+  if (now === shown) return;
+  media.redraw($('list'), document, () => {
+    shown = now;
+    if (total === 0) $('list').textContent = '';
+    else {
+      media.renderGroupedList($('list'), view, {
+        msg,
+        onDownload: (group, choice, _button, sound, finish) => sendDownload(group, choice, sound, finish),
       });
     }
-    row.appendChild(action);
-    list.appendChild(row);
-  }
+  });
 }
 
 let refreshRevision = 0;
@@ -208,8 +154,6 @@ async function refresh() {
     buttonHidden = false;
     render();
     $('foot').hidden = true;
-    $('empty').textContent = msg('empty');
-    $('empty').hidden = false;
     return;
   }
   let state = { entries: [], hidden: false, error: '' };
@@ -221,11 +165,11 @@ async function refresh() {
   if (revision !== refreshRevision) return;
   if (state && state.needsConsent) {
     disconnectTaskPort();
+    setActivePanel('page');
+    document.body.dataset.panel = 'consent';
     $('tabs').hidden = true;
-    $('panelPage').hidden = false;
-    $('panelTasks').hidden = true;
-    $('count').hidden = true;
     $('list').textContent = '';
+    shown = '';
     $('empty').textContent = msg('needsConsent');
     $('empty').hidden = false;
     $('askButton').textContent = msg('needsConsentOpen');
@@ -236,6 +180,7 @@ async function refresh() {
   }
   $('ask').hidden = true;
   $('tabs').hidden = false;
+  document.body.dataset.panel = activePanel;
   currentState = state;
   currentEntries = Array.isArray(state.entries) ? state.entries : [];
   buttonHidden = state.hidden === true;
@@ -245,49 +190,61 @@ async function refresh() {
   if (state.site) siteSection.paint(state.site);
   else siteSection.paint(null);
   connectTaskPort();
-  refreshTasksState();
+  await refreshTasksState();
 }
 
-async function sendDownload(id, choice, docGen = '', saveAnyway = false, sound = '') {
+async function sendDownload(group, choice, sound, finish, saveAnyway = false) {
   const tabId = activeTabId;
-  let result = { ok: false, message: msg('sendFail') };
+  const docGen = group.docGen || currentState?.docGen || '';
+  let result = null;
   try {
-    const payload = { type: 'popupDownload', tabId, id, choice };
+    const payload = { type: 'popupDownload', tabId, id: group.entryId || group.groupId || group.id, choice };
     if (saveAnyway) payload.saveAnyway = true;
     if (docGen) payload.docGen = docGen;
     if (sound) payload.sound = sound;
     result = await chrome.runtime.sendMessage(payload);
   } catch {
-    result = { ok: false, message: msg('sendFail') };
+    // Said below: it may not have started.
   }
-  if (activeTabId !== tabId) return;
-  showNotice(result?.message || msg(result?.ok ? 'sendOk' : 'sendFail'),
-    result?.canSaveAnyway && (() => {
-      if (activeTabId === tabId) sendDownload(id, choice, docGen, true, sound);
-    }));
+  const ok = result?.ok === true;
+  finish(ok);
+  render();
+  const again = result?.canSaveAnyway && (() => {
+    const next = globalThis.sluiceMedia.begin(group, sound);
+    if (!next) return;
+    render();
+    sendDownload(group, choice, sound, next, true);
+  });
+  showNotice(result?.message || msg(ok ? 'sendOk' : 'sendFail'), ok ? 'ok' : again || result?.outcome === 'unknown' ? 'warn' : 'danger', again || null);
   refresh();
 }
 
 async function togglePageButton() {
-  buttonHidden = !buttonHidden;
+  const wanted = !buttonHidden;
+  const toggle = $('toggleButton');
+  toggle.disabled = true;
   try {
-    await chrome.runtime.sendMessage({ type: 'popupSetHidden', tabId: activeTabId, hidden: buttonHidden });
+    await chrome.runtime.sendMessage({ type: 'popupSetHidden', tabId: activeTabId, hidden: wanted });
+    buttonHidden = wanted;
   } catch {
-    // preference is best effort
+    showNotice(msg('settingFail'));
   }
+  toggle.disabled = false;
   renderFooter();
 }
 
+const PANELS = { page: ['tabPage', 'panelPage'], tasks: ['tabTasks', 'panelTasks'], options: ['tabOptions', 'panelOptions'] };
+
 function setActivePanel(name) {
-  activePanel = name === 'tasks' ? 'tasks' : 'page';
-  const onPage = activePanel === 'page';
-  $('tabPage').setAttribute('aria-selected', onPage ? 'true' : 'false');
-  $('tabPage').tabIndex = onPage ? 0 : -1;
-  $('tabTasks').setAttribute('aria-selected', onPage ? 'false' : 'true');
-  $('tabTasks').tabIndex = onPage ? -1 : 0;
-  $('panelPage').hidden = !onPage;
-  $('panelTasks').hidden = onPage;
-  if (!onPage) refreshTasksState();
+  activePanel = name in PANELS ? name : 'page';
+  document.body.dataset.panel = activePanel;
+  for (const [key, [tab, panel]] of Object.entries(PANELS)) {
+    const on = key === activePanel;
+    $(tab).setAttribute('aria-selected', String(on));
+    $(tab).tabIndex = on ? 0 : -1;
+    $(panel).hidden = !on;
+  }
+  if (activePanel === 'tasks') refreshTasksState();
 }
 
 function updateTaskTabBadge(status) {
@@ -297,15 +254,18 @@ function updateTaskTabBadge(status) {
   const hasRecentReceipt = !!(status && status.recentReceipt && status.recentReceipt.ref);
   const badge = $('tabTasksBadge');
   const tab = $('tabTasks');
-  const highlight = awaitingCount > 0 || attentionCount > 0 || (hasRecentReceipt && activePanel === 'page');
+  const highlight = awaitingCount > 0 || attentionCount > 0 || (hasRecentReceipt && activePanel !== 'tasks');
   tab.className = highlight ? 'tab tab-highlight' : 'tab';
   const n = awaitingCount || attentionCount || tasks.length;
   badge.textContent = n > 99 ? '99+' : (n > 0 ? String(n) : '');
   badge.hidden = n === 0;
 }
 
+const isNewer = createStatusGate();
+let taskCount = 0;
 function applyTaskStatus(status) {
-  if (!status || typeof status !== 'object') return;
+  if (!isNewer(status)) return;
+  taskCount = Array.isArray(status.tasks) ? status.tasks.length : 0;
   if (tasksView) tasksView.render({ ...status, relinkSupported });
   updateTaskTabBadge(status);
 }
@@ -347,7 +307,7 @@ async function sendTaskAction(ref, action) {
       : await chrome.runtime.sendMessage({ type: 'taskAction', ref, action });
     if (action === 'await_link' && result?.ok) recoveryBanner?.render(result.session);
     const text = outcomeNotice(result);
-    if (text) showNotice(text);
+    if (text) showNotice(text, result?.ok || result?.outcome === 'already_done' ? 'ok' : result?.outcome === 'duplicate' ? 'warn' : 'danger');
   } catch {
     showNotice(msg('taskActionFail'));
   }
@@ -381,12 +341,12 @@ function disconnectTaskPort() {
 }
 
 async function init() {
-  $('title').textContent = msg('actionTitle', 'Sluice');
-  $('version').textContent = 'v' + chrome.runtime.getManifest().version;
+  try { document.documentElement.lang = chrome.i18n.getUILanguage(); } catch { /* keep the default */ }
   document.title = msg('actionTitle', 'Sluice');
   fillSiteLabels({ getEl: $, msg });
-  $('tabPage').textContent = msg('taskTabPage', 'This page');
+  $('tabPageLabel').textContent = msg('taskTabPage', 'This page');
   $('tabTasksLabel').textContent = msg('taskTabTasks', 'Tasks');
+  $('tabOptions').textContent = msg('tabOptions', 'Options');
   tasksView = createTasksView({
     container: $('taskList'),
     emptyEl: $('taskEmpty'),
@@ -396,8 +356,12 @@ async function init() {
     onAction: sendTaskAction,
     onRefresh: triggerTaskRefresh,
     onOpenDesktop: () => {
-      chrome.runtime.sendMessage({ type: 'taskOpenDesktop' }).catch(() => null)
-        .then((result) => { if (!result?.ok) showNotice(msg('hostMissing')); });
+      const button = $('taskOpenDesktop');
+      button.disabled = true;
+      chrome.runtime.sendMessage({ type: 'taskOpenDesktop' }).catch(() => null).then((result) => {
+        button.disabled = false;
+        if (!result?.ok) showNotice(msg('hostMissing'));
+      });
     },
   });
   recoveryBanner = createRecoveryBanner({
@@ -416,29 +380,32 @@ async function init() {
       refreshTasksState();
     })
     .catch(() => {});
-  $('tabPage').addEventListener('click', () => setActivePanel('page'));
-  $('tabTasks').addEventListener('click', () => setActivePanel('tasks'));
+  let chosen = false;
+  const go = (name, focus = false) => {
+    chosen = true;
+    setActivePanel(name);
+    if (focus) $(PANELS[activePanel][0]).focus();
+  };
+  const names = Object.keys(PANELS);
+  for (const name of names) $(PANELS[name][0]).addEventListener('click', () => go(name));
+  $('connLine').addEventListener('click', () => go('options', true));
   $('tabs').addEventListener('keydown', (ev) => {
-    if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
-      ev.preventDefault();
-      const next = activePanel === 'page' ? 'tasks' : 'page';
-      setActivePanel(next);
-      $(next === 'page' ? 'tabPage' : 'tabTasks').focus();
-    } else if (ev.key === 'Home') {
-      ev.preventDefault();
-      setActivePanel('page');
-      $('tabPage').focus();
-    } else if (ev.key === 'End') {
-      ev.preventDefault();
-      setActivePanel('tasks');
-      $('tabTasks').focus();
-    }
+    const at = names.indexOf(activePanel);
+    const next = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: names.length - 1 }[ev.key];
+    if (next === undefined) return;
+    ev.preventDefault();
+    go(names[(next + names.length) % names.length], true);
   });
   window.addEventListener('pagehide', () => { disconnectTaskPort(); siteSection.stop(); });
   floating = (await chrome.storage.local.get('floating')).floating === true;
   $('floating').addEventListener('change', async () => {
-    floating = $('floating').checked;
-    await chrome.storage.local.set({ floating });
+    const wanted = $('floating').checked;
+    try {
+      await chrome.storage.local.set({ floating: wanted });
+      floating = wanted;
+    } catch {
+      showNotice(msg('settingFail'));
+    }
     renderFooter();
   });
   chrome.runtime.onMessage.addListener((message) => {
@@ -459,6 +426,8 @@ async function init() {
     activeTabId = -1;
   }
   await refresh();
+  // Nothing to download here, but something is on its way: that is what the click was for.
+  if (!chosen && !currentEntries.length && taskCount > 0 && document.body.dataset.panel === 'page') setActivePanel('tasks');
   const conn = await connBar.sync();
   if (conn && conn.status === 'unchecked') {
     await connBar.check();

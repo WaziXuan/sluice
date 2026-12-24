@@ -1,5 +1,5 @@
 // Round 3 tests for task 01: plain wording (no jargon), locale parity,
-// 320px popup & narrow layout CSS, keyboard Escape focus return, ARIA roles,
+// 360px popup & narrow layout CSS, keyboard Escape focus return, ARIA roles,
 // collapsible other-videos section, and prefers-reduced-motion.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -163,8 +163,8 @@ test('R3-keyboard: Escape closes in-page chooser, restores focus to player butto
   assert.equal(pill.focusCount, 1);
 });
 
-test('R3-css: 320px popup, title wrap/clamp, focus rings, reduced motion, no gradients/glass', () => {
-  assert.match(popupCss, /width:\s*320px/);
+test('R3-css: 360px popup, title wrap/clamp, focus rings, reduced motion, no gradients/glass', () => {
+  assert.match(popupCss, /width:\s*360px/);
   assert.match(popupCss, /max-width:\s*100vw/);
   for (const [label, css] of [['popup.css', popupCss], ['content.js', contentJs]]) {
     assert.match(css, /overflow-wrap:\s*anywhere/, `${label}: missing wrap`);

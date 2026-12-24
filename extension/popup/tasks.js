@@ -24,20 +24,26 @@ const ACTION_KEYS = {
   cancel: 'taskActionCancel',
 };
 
-export function formatEta(seconds) {
+/** As in the desktop window: "4 min 5 s". */
+export function formatEta(seconds, msg = (key, fallback) => fallback) {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
   const s = Math.floor(seconds);
-  if (s < 60) return s + 's';
+  const [hour, minute, second] = [msg('unitHour', 'h'), msg('unitMinute', 'min'), msg('unitSecond', 's')];
+  if (s < 60) return `${s} ${second}`;
   const m = Math.floor(s / 60);
   const remS = s % 60;
-  if (m < 60) return remS > 0 ? m + 'm ' + remS + 's' : m + 'm';
+  if (m < 60) return remS > 0 ? `${m} ${minute} ${remS} ${second}` : `${m} ${minute}`;
   const h = Math.floor(m / 60);
   const remM = m % 60;
-  return remM > 0 ? h + 'h ' + remM + 'm' : h + 'h';
+  return remM > 0 ? `${h} ${hour} ${remM} ${minute}` : `${h} ${hour}`;
 }
 
-export function formatMetaText(task) {
+export function formatMetaText(task, msg) {
   const parts = [];
+  // Nothing has arrived, or everything has: the size alone says it.
+  if (task.state === 'done' || !(task.received > 0)) {
+    return formatBytes(task.total || task.received || 0).replace(/^0 B$/, '');
+  }
   const received = formatBytes(task.received || 0) || '0 B';
   if (typeof task.total === 'number' && task.total > 0) {
     const pct = Math.min(100, Math.floor((Math.min(task.received || 0, task.total) * 100) / task.total));
@@ -49,7 +55,7 @@ export function formatMetaText(task) {
     parts.push(formatBytes(task.speed) + '/s');
   }
   if (typeof task.eta === 'number' && task.eta >= 0 && typeof task.total === 'number' && task.total > 0) {
-    const eta = formatEta(task.eta);
+    const eta = formatEta(task.eta, msg);
     if (eta) parts.push(eta);
   }
   return parts.join(' · ');
@@ -59,6 +65,17 @@ export function percentOf(task) {
   if (typeof task.total !== 'number' || !Number.isFinite(task.total) || task.total <= 0) return null;
   const done = Math.max(0, Math.min(task.received || 0, task.total));
   return Math.floor((done * 100) / task.total);
+}
+
+/** Lets a list through unless a newer one is already shown: answers can overtake each other. */
+export function createStatusGate() {
+  let last = 0;
+  return (status) => {
+    if (!status || typeof status !== 'object' || status.ok === false) return false;
+    if (status.stamp < last) return false;
+    last = status.stamp || last;
+    return true;
+  };
 }
 
 export function createTasksView({
@@ -116,7 +133,7 @@ export function createTasksView({
 
     const row = {
       el, top, name, state, meta, barWrap, barFill, actions,
-      buttons: new Map(), collapsed: false, hasPct: false,
+      buttons: new Map(), collapsed: false, hasBar: false,
     };
     top.addEventListener('click', () => {
       row.collapsed = !row.collapsed;
@@ -127,7 +144,7 @@ export function createTasksView({
 
   function applyCollapsed(row) {
     row.meta.hidden = row.collapsed;
-    row.barWrap.hidden = row.collapsed || !row.hasPct;
+    row.barWrap.hidden = row.collapsed || !row.hasBar;
     row.top.setAttribute('aria-expanded', row.collapsed ? 'false' : 'true');
   }
 
@@ -156,16 +173,17 @@ export function createTasksView({
           label,
           ariaLabel: label + ' · ' + task.name,
           title: action === 'cancel' ? msg('taskActionCancelHint', '') : '',
-          primary: action === 'confirm' || action === 'resume',
+          // One loudest thing: what waits for an answer.
+          primary: action === 'confirm',
         });
-      }
-      if (needsOpenDesktop(task)) {
-        const label = msg('taskActionOpenDesktop', 'Open Sluice to remove');
-        wanted.push({ key: 'open_desktop', label, ariaLabel: label + ' · ' + task.name, primary: false });
       }
       if (relinkSupported && (task.state === 'paused' || task.state === 'failed')) {
         const label = msg('recoverGetLink', 'Get a new link');
         wanted.push({ key: 'await_link', label, ariaLabel: label + ' · ' + task.name, primary: false });
+      }
+      if (needsOpenDesktop(task)) {
+        const label = msg('taskActionOpenDesktop', 'Open Sluice to remove');
+        wanted.push({ key: 'open_desktop', label, ariaLabel: label + ' · ' + task.name, primary: false, quiet: true });
       }
     }
 
@@ -206,14 +224,18 @@ export function createTasksView({
           }
         });
         row.buttons.set(spec.key, btn);
-        row.actions.appendChild(btn);
+        // The way out stays last.
+        const last = spec.key === 'await_link' && row.buttons.get('open_desktop');
+        if (last) row.actions.insertBefore(btn, last);
+        else row.actions.appendChild(btn);
       }
-      btn.className = spec.primary ? 'task-btn task-btn-primary' : 'task-btn';
+      btn.className = 'task-btn' + (spec.primary ? ' task-btn-primary' : spec.quiet ? ' task-btn-quiet' : '');
       btn.setAttribute('aria-label', spec.ariaLabel);
       if (btn.textContent !== spec.label) btn.textContent = spec.label;
       if (spec.title) btn.title = spec.title;
       else if (btn.title) btn.title = '';
       btn.disabled = inFlight.has(task.ref + ':' + spec.key);
+      btn.setAttribute('aria-busy', String(btn.disabled));
     }
     row.actions.hidden = wanted.length === 0;
   }
@@ -231,17 +253,18 @@ export function createTasksView({
     if (row.state.className !== stateBadgeClass) row.state.className = stateBadgeClass;
     row.top.setAttribute('aria-label', task.name + ' · ' + label);
 
-    const metaText = formatMetaText(task);
+    const metaText = formatMetaText(task, msg);
     if (row.meta.textContent !== metaText) row.meta.textContent = metaText;
 
     const pct = percentOf(task);
-    row.hasPct = pct !== null;
+    // An empty bar says nothing, and a full one of a finished file no more than its state.
+    row.hasBar = pct !== null && task.state !== 'done' && task.received > 0;
     if (pct !== null) {
       row.barWrap.setAttribute('aria-valuenow', String(pct));
       row.barFill.style.width = pct + '%';
     }
     row.meta.hidden = row.collapsed;
-    row.barWrap.hidden = row.collapsed || pct === null;
+    row.barWrap.hidden = row.collapsed || !row.hasBar;
     syncButtons(row, task, actionsSupported, relinkSupported);
   }
 
