@@ -1164,7 +1164,7 @@ mod tests {
         assert_eq!(status_of(&expired), Status::Failed);
         assert_eq!(Status::Failed.label(Lang::Zh), "失败");
         assert_eq!(Status::Awaiting.label(Lang::En), "Waiting for you");
-        assert_eq!(Filter::Active.label(Lang::Zh), "下载中");
+        assert_eq!(Filter::Active.label(Lang::Zh), "未完成");
     }
 
     #[test]

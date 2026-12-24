@@ -17,7 +17,7 @@ texts! {
     tagline: "下载管理器", "Download manager";
     // Pages and filters
     all: "全部", "All";
-    active: "下载中", "Downloading";
+    active: "未完成", "Unfinished";
     done: "已完成", "Completed";
     failed: "失败", "Failed";
     kinds: "类型", "Types";
@@ -103,7 +103,7 @@ texts! {
     col_size: "大小", "Size";
     empty_all: "没有下载任务", "No downloads yet";
     empty_all_body: "复制链接后按 Ctrl+V，或者新建下载。", "Copy a link and press Ctrl+V, or add one with New download.";
-    empty_active: "没有正在进行的任务", "Nothing is downloading";
+    empty_active: "没有未完成的任务", "Nothing unfinished";
     empty_active_body: "新的下载会出现在这里。", "New downloads appear here.";
     empty_done: "还没有完成的下载", "No completed downloads yet";
     empty_done_body: "下载完成的文件会出现在这里。", "Finished files appear here.";

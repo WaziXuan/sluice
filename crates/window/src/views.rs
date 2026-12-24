@@ -107,6 +107,7 @@ impl App {
         };
         let count = |f: Filter| self.shown().filter(|t| f.matches(t)).count();
         let states = Filter::STATES.map(|f| (f, count(f)));
+        let active = active_tone(self.shown().map(|t| &t.state));
         let kinds = Category::ALL.map(|c| (Filter::Kind(c), count(Filter::Kind(c))));
         let (mut go, mut settings, mut update) = (None, false, false);
         let mut plugins = false;
@@ -144,7 +145,7 @@ impl App {
                 let on = |f| self.view == View::List && self.filter == f;
                 for (i, (f, n)) in states.into_iter().enumerate() {
                     let (icon, tone) = match f {
-                        Filter::Active => (I_ACTIVE, Tone::Accent),
+                        Filter::Active => (I_ACTIVE, active),
                         Filter::Done => (I_DONE, Tone::Gray),
                         Filter::Failed => (I_FAILED, Tone::Red),
                         _ => (I_ALL, Tone::Gray),
@@ -1143,6 +1144,19 @@ pub fn nav_item(
     (resp.on_hover_cursor(CursorIcon::PointingHand), down)
 }
 
+/// The count of unfinished tasks stands out when one waits for the user or is running.
+fn active_tone<'a>(states: impl Iterator<Item = &'a TaskState>) -> Tone {
+    let mut tone = Tone::Gray;
+    for state in states {
+        match tone_of(state) {
+            Tone::Yellow => return Tone::Yellow,
+            Tone::Accent => tone = Tone::Accent,
+            _ => {}
+        }
+    }
+    tone
+}
+
 pub fn tone_of(s: &TaskState) -> Tone {
     tone_of_status(model::status_of(s))
 }
@@ -1513,6 +1527,15 @@ mod tests {
         assert_eq!(tone_of(&TaskState::Done), Tone::Green);
         assert_eq!(tone_of(&TaskState::Paused), Tone::Gray);
         assert_eq!(tone_of(&TaskState::AwaitingConfirm), Tone::Yellow);
+    }
+
+    #[test]
+    fn the_unfinished_count_shows_what_needs_the_user_first() {
+        use TaskState::*;
+        let tone = |states: &[TaskState]| active_tone(states.iter());
+        assert_eq!(tone(&[Paused, Queued, Done]), Tone::Gray);
+        assert_eq!(tone(&[Paused, Running, Queued]), Tone::Accent);
+        assert_eq!(tone(&[Running, AwaitingConfirm, Running]), Tone::Yellow);
     }
 
     #[test]
