@@ -36,7 +36,9 @@ The programs aren't code-signed, so Windows may warn about an unknown publisher 
 ## Connect the browser
 
 - **With the Neat Download Manager extension:** it works as it is, with nothing to set up. Neat Download Manager itself can't run at the same time, because both use the same port.
-- **With Sluice's own extension:** open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose the `extension` folder from the release. One of the two extensions is enough.
+- **With Sluice's own extension:** open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose `%LOCALAPPDATA%\Programs\Sluice\extension` (paste that into the address bar of the folder dialog). The installer puts the extension there, and always in the same place. One of the two extensions is enough.
+
+Sluice's updates replace the programs but not this folder. To update the extension, download the release again, run the installer, and press the extension's reload button in `chrome://extensions`. If you loaded the extension from another folder before, remove it there and load it from this one.
 
 ## Plugins
 

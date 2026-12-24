@@ -16,7 +16,8 @@
 # 做的事：
 #   1. 如果装过的 Sluice 正在运行，让它保存进度并退出
 #   2. 把 sluice.exe、sluice-window.exe、sluicectl.exe、sluice-host.exe 和
-#      uninstall.ps1 复制到 %LOCALAPPDATA%\Programs\Sluice
+#      uninstall.ps1 复制到 %LOCALAPPDATA%\Programs\Sluice，浏览器扩展放在
+#      它里面的 extension 文件夹，以后更新也在同一个位置
 #   3. 写入 Chrome Native Messaging 主机清单 com.wazixuan.sluice.json，并在
 #      HKCU 注册（只影响当前用户，不需要管理员权限）
 #   4. 在开始菜单放快捷方式，并在“已安装的应用”里登记
@@ -90,6 +91,14 @@ foreach ($name in $Binaries) {
         $missing += $name
     }
 }
+# 发布包里扩展在脚本旁边，源码仓库里在上一级。
+$ExtensionSource = Join-Path $PSScriptRoot 'extension'
+if (-not (Test-Path -LiteralPath $ExtensionSource -PathType Container)) {
+    $ExtensionSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'extension'
+}
+if (-not (Test-Path -LiteralPath (Join-Path $ExtensionSource 'manifest.json') -PathType Leaf)) {
+    $missing += 'extension'
+}
 if ($missing.Count -gt 0) {
     throw (Say "目录 $BuildDir 里缺少：$($missing -join ', ')。请重新下载发布包，或先运行 cargo build --release。" "$BuildDir lacks $($missing -join ', '). Download the release again, or run cargo build --release first.")
 }
@@ -141,6 +150,32 @@ if ($PSCmdlet.ShouldProcess($InstallDir, (Say "创建目录并复制 $($Binaries
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'uninstall.ps1') -Destination $InstallDir -Force
     Write-Step (Say "已复制程序到 $InstallDir" "Copied the programs to $InstallDir")
+}
+
+# 扩展整个换掉：先放到旁边再改名，中途失败时旧的还在。
+$extensionPath = Join-Path $InstallDir 'extension'
+if ($PSCmdlet.ShouldProcess($extensionPath, (Say '放入浏览器扩展' 'Put the browser extension there'))) {
+    $new = "$extensionPath.new"
+    $old = "$extensionPath.old"
+    try {
+        foreach ($path in $new, $old) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+        }
+        New-Item -ItemType Directory -Path $new | Out-Null
+        Get-ChildItem -LiteralPath $ExtensionSource | Where-Object { $_.Name -ne 'test' } |
+            Copy-Item -Destination $new -Recurse
+        if (Test-Path -LiteralPath $extensionPath) { Rename-Item -LiteralPath $extensionPath -NewName 'extension.old' }
+        Rename-Item -LiteralPath $new -NewName 'extension'
+        Write-Step (Say "浏览器扩展在 $extensionPath" "The browser extension is in $extensionPath")
+    } catch {
+        if (-not (Test-Path -LiteralPath $extensionPath) -and (Test-Path -LiteralPath $old)) {
+            Rename-Item -LiteralPath $old -NewName 'extension'
+        }
+        Write-Warning (Say "没能更新浏览器扩展：$_ 关掉打开着这个文件夹的程序，然后重新运行。" "The browser extension was not updated: $_ Close whatever has this folder open, then run this again.")
+    }
+    foreach ($path in $new, $old) {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # 3. Native Messaging 主机清单与注册
@@ -238,4 +273,5 @@ if ($WhatIfPreference) {
     Write-Step (Say '这是 -WhatIf 试运行，没有改动任何文件或注册表。' 'This was a trial run with -WhatIf. Nothing was changed.')
 } else {
     Write-Step (Say '安装完成。从开始菜单打开 Sluice 即可使用。' 'Done. Open Sluice from the Start menu.')
+    Write-Step (Say "用 Sluice 自己的扩展：在 chrome://extensions 里加载 $extensionPath；已经从这里加载过的，点一下它的重新加载按钮。" "For Sluice's own extension, load $extensionPath at chrome://extensions. If it is already loaded from there, press its reload button.")
 }

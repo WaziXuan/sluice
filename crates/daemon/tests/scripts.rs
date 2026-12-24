@@ -291,6 +291,7 @@ fn installing_again_keeps_the_choice_about_starting_with_windows() {
         let args = [&["-WhatIf", "-NoStart", "-BuildDir", build], more].concat();
         let (ok, said) = run_script("install.ps1", root, &args);
         assert!(ok, "{said}");
+        assert!(said.contains("Put the browser extension there"), "{said}");
         said.contains("Start Sluice at sign-in")
     };
     let new = tempfile::tempdir().unwrap();

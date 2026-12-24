@@ -73,8 +73,28 @@ fn capture_name(mode: CaptureMode) -> &'static str {
     }
 }
 
-fn compare_versions(app: Option<&str>, ext: Option<&str>) -> Check {
+/// The extension that belongs to this version. It has a version of its own, because it
+/// does not change with every release.
+fn own_extension() -> Option<String> {
+    let manifest = include_str!("../../../../extension/manifest.json");
+    let manifest: Value = serde_json::from_str(manifest).ok()?;
+    sanitize_version(manifest.get("version"))
+}
+
+/// The numbers of a version that passed `sanitize_version`; `1.2` is the same as `1.2.0`.
+fn numbers(version: &str) -> [u128; 4] {
+    let base = version.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = base
+        .split('.')
+        .map(|part| part.parse().unwrap_or(u128::MAX));
+    std::array::from_fn(|_| parts.next().unwrap_or(0))
+}
+
+fn compare_versions(app: Option<&str>, ext: Option<&str>, own: Option<&str>) -> Check {
     match (app, ext) {
+        (Some(_), Some(e)) if own.is_some_and(|own| numbers(e) < numbers(own)) => {
+            check("version_compare", "fail", "EXT_OUTDATED")
+        }
         (Some(a), Some(e)) if a == e => check("version_compare", "ok", "VERSION_MATCH"),
         (Some(_), Some(_)) => check("version_compare", "ok", "VERSION_DIFF_COMPAT"),
         (Some(_), None) => check("version_compare", "unknown", "EXT_VERSION_UNKNOWN"),
@@ -277,7 +297,12 @@ pub(super) async fn handle_diag(seq: u64, object: &Map<String, Value>) -> Dispos
         },
         ndm_code,
     );
-    let version_check = compare_versions(probe.app_version.as_deref(), ext_version.as_deref());
+    let own = own_extension();
+    let version_check = compare_versions(
+        probe.app_version.as_deref(),
+        ext_version.as_deref(),
+        own.as_deref(),
+    );
     let checks = [
         check("host_binary", "ok", "HOST_OK"),
         probe.pipe_reachable,
@@ -296,6 +321,7 @@ pub(super) async fn handle_diag(seq: u64, object: &Map<String, Value>) -> Dispos
         "ndm_bridge": ndm_state,
         "app_version": probe.app_version,
         "ext_version": ext_version,
+        "ext_expected": own,
         "capture": probe.capture,
         "features": features,
         "checks": checks_json(&checks),
@@ -342,26 +368,32 @@ mod tests {
     }
 
     #[test]
-    fn version_compare_distinguishes_match_compatible_and_unknown() {
-        assert_eq!(
-            compare_versions(Some("0.2.0"), Some("0.2.0")).code,
-            "VERSION_MATCH"
-        );
-        assert_eq!(
-            compare_versions(Some("0.2.0"), Some("0.1.5")).code,
-            "VERSION_DIFF_COMPAT"
-        );
-        assert_eq!(
-            compare_versions(Some("0.2.0"), None).code,
-            "EXT_VERSION_UNKNOWN"
-        );
-        assert_eq!(
-            compare_versions(None, Some("0.1.5")).code,
-            "APP_VERSION_UNKNOWN"
-        );
-        assert_eq!(compare_versions(None, None).code, "APP_VERSION_UNKNOWN");
-        // Different versions with a compatible protocol are not a fault.
-        assert_eq!(compare_versions(Some("0.2.0"), Some("0.1.5")).status, "ok");
+    fn only_an_extension_older_than_the_one_that_belongs_here_is_outdated() {
+        let compare = |app, ext| {
+            let check = compare_versions(app, ext, Some("0.3.0"));
+            (check.status, check.code)
+        };
+        let outdated = ("fail", "EXT_OUTDATED");
+        for old in ["0.2.0", "0.2.10", "0.2", "0.2.9.9", "0.2.0-beta"] {
+            assert_eq!(compare(Some("0.3.1"), Some(old)), outdated, "{old}");
+        }
+        // The app moved on and the extension did not have to, or it is ahead.
+        for fine in ["0.3.0", "0.3", "0.3.0.1", "0.10.0", "1.0"] {
+            let expected = ("ok", "VERSION_DIFF_COMPAT");
+            assert_eq!(compare(Some("0.3.1"), Some(fine)), expected, "{fine}");
+        }
+        let same = ("ok", "VERSION_MATCH");
+        assert_eq!(compare(Some("0.3.0"), Some("0.3.0")), same);
+        let unknown = ("unknown", "EXT_VERSION_UNKNOWN");
+        assert_eq!(compare(Some("0.3.1"), None), unknown);
+        let unknown = ("unknown", "APP_VERSION_UNKNOWN");
+        assert_eq!(compare(None, Some("0.1.5")), unknown);
+        assert_eq!(compare(None, None), unknown);
+    }
+
+    #[test]
+    fn the_version_of_the_own_extension_is_known() {
+        assert!(own_extension().is_some_and(|own| numbers(&own) >= [0, 3, 0, 0]));
     }
 
     #[test]

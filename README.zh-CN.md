@@ -36,7 +36,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ## 连接浏览器
 
 - **用 Neat Download Manager 的扩展**：装好扩展即可，不用设置。Neat Download Manager 本身不能同时运行，因为两者使用同一个端口。
-- **用 Sluice 自己的扩展**：打开 `chrome://extensions`，开启“开发者模式”，点“加载已解压的扩展程序”，选择发布包里的 `extension` 文件夹。两个扩展用一个就够。
+- **用 Sluice 自己的扩展**：打开 `chrome://extensions`，开启“开发者模式”，点“加载已解压的扩展程序”，选择 `%LOCALAPPDATA%\Programs\Sluice\extension`（可以粘贴到选择文件夹窗口的地址栏）。安装脚本把扩展放在这里，位置一直不变。两个扩展用一个就够。
+
+Sluice 自动更新时只换程序，不换这个文件夹。要更新扩展，重新下载发布包并运行安装脚本，再到 `chrome://extensions` 点扩展的重新加载按钮。以前从别的文件夹加载过扩展的，先移除，再从这里加载一次。
 
 ## 链接插件与 MCP
 
