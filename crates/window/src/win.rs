@@ -377,12 +377,106 @@ pub fn move_back(area: Area) {
     }
 }
 
-/// After a new size: the lower right corner is where it was.
+/// A window's edges for resizing reach further than what is seen of it, but not at the top.
 #[cfg(windows)]
-pub fn keep_corner(before: Area) {
-    if let Some((hwnd, now)) = own_window().zip(area()) {
-        let (x, y) = (before[2] - now[2], before[3] - now[3]);
-        move_to(hwnd, [now[0] + x, now[1] + y, before[2], before[3]]);
+fn unseen(hwnd: windows_sys::Win32::Foundation::HWND) -> i32 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SM_CXPADDEDBORDER, SM_CXSIZEFRAME};
+    // SAFETY: a window and plain numbers; one that is gone has a DPI of 0.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        // All but the line that is drawn.
+        GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+            - 1
+    }
+}
+
+/// What is seen of a window that has this area, or the other way round with `-unseen`.
+#[cfg(windows)]
+fn seen(a: Area, unseen: i32) -> Area {
+    [a[0] + unseen, a[1], a[2] - unseen, a[3] - unseen]
+}
+
+/// Where the other small windows are, also those that are about to open.
+#[cfg(windows)]
+fn other_small() -> Vec<Area> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetPropW};
+    unsafe extern "system" fn add(hwnd: HWND, list: LPARAM) -> i32 {
+        let name = wide(SMALL);
+        // SAFETY: `list` is the vector below, borrowed for the length of the call.
+        unsafe {
+            if own_window() != Some(hwnd) && !GetPropW(hwnd, name.as_ptr()).is_null() {
+                let area = area_of(hwnd).map(|a| seen(a, unseen(hwnd)));
+                (*(list as *mut Vec<Area>)).extend(area);
+            }
+        }
+        1
+    }
+    let mut taken: Vec<Area> = Vec::new();
+    // SAFETY: the vector outlives the call.
+    unsafe { EnumWindows(Some(add), &mut taken as *mut Vec<Area> as LPARAM) };
+    taken
+}
+
+/// Several can open at once; each has to see where the one before went.
+#[cfg(windows)]
+fn one_at_a_time(place: impl FnOnce()) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    let name = wide("Local\\Sluice.Corner");
+    // SAFETY: the name outlives the call; the handle is released and closed once.
+    unsafe {
+        let lock = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if !lock.is_null() {
+            WaitForSingleObject(lock, 1000);
+        }
+        place();
+        if !lock.is_null() {
+            ReleaseMutex(lock);
+            CloseHandle(lock);
+        }
+    }
+}
+
+/// From the edge of the screen and between two small windows, in pixels of this window.
+#[cfg(windows)]
+fn spaces(hwnd: windows_sys::Win32::Foundation::HWND) -> [i32; 2] {
+    // SAFETY: a window of this process.
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as i32;
+    [16, 12].map(|points| points * dpi / 96)
+}
+
+#[cfg(windows)]
+fn size_of_area(a: Area) -> [i32; 2] {
+    [a[2] - a[0], a[3] - a[1]]
+}
+
+/// After a new size: the lower right corner is where it was. `fresh`: it has only just
+/// opened and may still make room for others.
+#[cfg(windows)]
+pub fn keep_corner(before: Area, fresh: bool) {
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    let Some((hwnd, now)) = own_window().zip(area()) else {
+        return;
+    };
+    // SAFETY: a window of this process.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let Some((_, work)) = screen(monitor) else {
+        return;
+    };
+    let edge = unseen(hwnd);
+    let (before, size) = (seen(before, edge), size_of_area(seen(now, edge)));
+    if fresh {
+        let [margin, gap] = spaces(hwnd);
+        one_at_a_time(|| {
+            let others = other_small();
+            let spot = crate::place::settled(work, before, size, &others, margin, gap);
+            move_to(hwnd, seen(spot, -edge));
+        });
+    } else {
+        let spot = crate::place::resized(work, before, size);
+        move_to(hwnd, seen(spot, -edge));
     }
 }
 
@@ -390,54 +484,35 @@ pub fn keep_corner(before: Area) {
 /// the ones that are there.
 #[cfg(windows)]
 pub fn move_to_corner() {
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT};
+    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetCursorPos, GetPropW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetPropW,
-        SetWindowPos,
+        GetCursorPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetPropW, SetWindowPos,
     };
-    unsafe extern "system" fn add(hwnd: HWND, list: LPARAM) -> i32 {
-        let name = wide(SMALL);
-        // SAFETY: `list` is the vector below, borrowed for the length of the call.
-        unsafe {
-            if !GetPropW(hwnd, name.as_ptr()).is_null() {
-                (*(list as *mut Vec<Area>)).extend(area_of(hwnd));
-            }
-        }
-        1
-    }
     let Some(hwnd) = own_window() else { return };
-    let (lock, mark) = (wide("Local\\Sluice.Corner"), wide(SMALL));
+    let mark = wide(SMALL);
     let mut mouse = POINT::default();
-    let mut taken: Vec<Area> = Vec::new();
-    // SAFETY: strings, the point and the vector outlive the calls they are given to.
-    unsafe {
-        // Several can open at once; each has to see where the one before went.
-        let lock = CreateMutexW(std::ptr::null(), 0, lock.as_ptr());
-        if !lock.is_null() {
-            WaitForSingleObject(lock, 1000);
-        }
-        GetCursorPos(&mut mouse);
-        if let Some((_, work)) = screen(MonitorFromPoint(mouse, MONITOR_DEFAULTTOPRIMARY)) {
+    one_at_a_time(|| {
+        // SAFETY: a window of this process; the point and the string outlive the calls.
+        unsafe {
+            GetCursorPos(&mut mouse);
+            let monitor = MonitorFromPoint(mouse, MONITOR_DEFAULTTOPRIMARY);
+            let Some((_, work)) = screen(monitor) else {
+                return;
+            };
             // First onto the screen, because its scale decides the size.
             let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE;
             SetWindowPos(hwnd, std::ptr::null_mut(), work[0], work[1], 0, 0, flags);
-            EnumWindows(Some(add), &mut taken as *mut Vec<Area> as LPARAM);
             if let Some(now) = area() {
-                let px = |points: i32| points * GetDpiForWindow(hwnd) as i32 / 96;
-                let size = [now[2] - now[0], now[3] - now[1]];
-                let spot = crate::place::corner(work, size, &taken, px(24), px(12));
-                move_to(hwnd, spot);
+                let edge = unseen(hwnd);
+                let [margin, gap] = spaces(hwnd);
+                let size = size_of_area(seen(now, edge));
+                let spot = crate::place::corner(work, size, &other_small(), margin, gap);
+                move_to(hwnd, seen(spot, -edge));
                 SetPropW(hwnd, mark.as_ptr(), 1 as _);
             }
         }
-        if !lock.is_null() {
-            ReleaseMutex(lock);
-            CloseHandle(lock);
-        }
-    }
+    });
 }
 
 #[cfg(windows)]

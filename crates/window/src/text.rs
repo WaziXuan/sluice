@@ -165,7 +165,9 @@ texts! {
     done_title: "下载完成", "Download complete";
     act_hide: "转到后台", "Hide";
     act_cancel_download: "取消下载", "Cancel download";
-    act_cancel_sure: "确认取消", "Really cancel";
+    act_cancel_sure: "确认取消", "Yes, cancel";
+    act_keep: "保留", "Keep";
+    stays_open: "保持打开", "Stays open";
     act_show_main: "打开主窗口", "Open Sluice";
     // Relink
     relink_title: "更换链接", "Replace link";
@@ -187,6 +189,10 @@ texts! {
     err_open: "无法打开文件：文件已被移动或删除", "Couldn't open the file: it was moved or deleted";
     err_remove: "无法移除任务", "Couldn't remove the download";
     err_confirm: "无法开始下载", "Couldn't start the download";
+    err_cancel: "无法取消下载", "Couldn't cancel the download";
+    err_pause: "无法暂停", "Couldn't pause";
+    err_resume: "无法继续", "Couldn't resume";
+    err_show: "无法打开主窗口", "Couldn't open Sluice";
     err_relink: "无法更换链接", "Couldn't replace the link";
     err_add: "无法添加下载", "Couldn't add the download";
     err_refused: "无法获取文件信息：网站拒绝访问，可能需要登录", "Couldn't get the file details: the site refused. It may need a sign-in";
@@ -339,6 +345,14 @@ impl Lang {
         match self {
             Lang::Zh => format!("{what}：{why}"),
             Lang::En => format!("{what}: {why}"),
+        }
+    }
+
+    /// When the window of a finished download closes by itself.
+    pub fn closes_in(self, secs: u32) -> String {
+        match self {
+            Lang::Zh => format!("{secs} 秒后关闭"),
+            Lang::En => format!("Closes in {secs} s"),
         }
     }
 

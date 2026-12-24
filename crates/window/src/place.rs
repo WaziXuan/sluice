@@ -131,35 +131,91 @@ pub fn visible(area: Area, screens: &[Area]) -> Option<Area> {
     Some(fitted)
 }
 
-/// Where a small window of this size goes on `screen`: the lower right corner, above
-/// those that are there already, then beside them.
-pub fn corner(screen: Area, size: [i32; 2], taken: &[Area], margin: i32, gap: i32) -> Area {
-    let [w, h] = size;
-    let at = |right: i32, bottom: i32| [right - w, bottom - h, right, bottom];
-    let first = at(screen[2] - margin, screen[3] - margin);
-    let mut spot = first;
-    loop {
-        let near = |t: &&Area| {
-            let wide = [
-                t[0] - gap + 1,
-                t[1] - gap + 1,
-                t[2] + gap - 1,
-                t[3] + gap - 1,
-            ];
-            shared(wide, spot).iter().all(|n| *n > 0)
-        };
-        let Some(other) = taken.iter().find(near) else {
-            return spot;
-        };
-        spot = at(spot[2], other[1] - gap);
-        if spot[1] < screen[1] {
-            spot = at(spot[0] - gap, first[3]);
-        }
-        if spot[0] < screen[0] {
-            // The screen is full of them.
-            return first;
+/// Whether two areas are at least `gap` apart, across or down.
+fn apart(a: Area, b: Area, gap: i32) -> bool {
+    a[2] + gap <= b[0] || b[2] + gap <= a[0] || a[3] + gap <= b[1] || b[3] + gap <= a[1]
+}
+
+/// What of `size` fits, and the margin that is left for it, across and down.
+fn fitted(work: Area, size: [i32; 2], margin: i32) -> ([i32; 2], [i32; 2]) {
+    let room = [work[2] - work[0], work[3] - work[1]];
+    let size = [size[0].min(room[0]), size[1].min(room[1])];
+    let edge = [0, 1].map(|i| margin.min((room[i] - size[i]) / 2));
+    (size, edge)
+}
+
+/// The free place that is furthest right, and there the lowest one. If there is any free
+/// place at all, there is one that ends at the margin or at the gap before another window,
+/// both across and down (proofs/small.py), so only those are looked at.
+fn free(work: Area, size: [i32; 2], taken: &[Area], margin: i32, gap: i32) -> Option<Area> {
+    let ([w, h], edge) = fitted(work, size, margin);
+    let ends = |i: usize| {
+        let before = taken.iter().map(move |t| t[i] - gap);
+        before.chain([work[i + 2] - edge[i]])
+    };
+    let mut best: Option<Area> = None;
+    for right in ends(0) {
+        for bottom in ends(1) {
+            let spot = [right - w, bottom - h, right, bottom];
+            // The margin is for looks; on the far sides room counts more.
+            let inside = spot[0] >= work[0]
+                && spot[1] >= work[1]
+                && spot[2] <= work[2] - edge[0]
+                && spot[3] <= work[3] - edge[1];
+            let better = best.is_none_or(|b| (spot[2], spot[3]) > (b[2], b[3]));
+            if inside && better && taken.iter().all(|t| apart(spot, *t, gap)) {
+                best = Some(spot);
+            }
         }
     }
+    best
+}
+
+/// Where a small window of this size goes on `work`, the screen without the taskbar: the
+/// lower right corner, above those that are there already, then beside them. When there is
+/// no room left, each lies a step further up and left, so that none is quite covered.
+pub fn corner(work: Area, size: [i32; 2], taken: &[Area], margin: i32, gap: i32) -> Area {
+    if let Some(spot) = free(work, size, taken, margin, gap) {
+        return spot;
+    }
+    let ([w, h], edge) = fitted(work, size, margin);
+    let step = 2 * gap.max(1);
+    let at = |n: i32| {
+        let left = (work[2] - edge[0] - w - n * step).max(work[0]);
+        let top = (work[3] - edge[1] - h - n * step).max(work[1]);
+        [left, top, left + w, top + h]
+    };
+    let covers = |n: &i32| taken.iter().any(|t| t[2..] == at(*n)[2..]);
+    at((0..=taken.len() as i32).find(|n| !covers(n)).unwrap_or(0))
+}
+
+/// Where a window goes that was at `before` and has another size now: its lower right
+/// corner stays, and with it the buttons, unless that would put its title off the screen.
+pub fn resized(work: Area, before: Area, size: [i32; 2]) -> Area {
+    let (size, _) = fitted(work, size, 0);
+    let mut area = before;
+    for i in [0, 1] {
+        area[i] = (before[i + 2] - size[i]).clamp(work[i], work[i + 2] - size[i]);
+        area[i + 2] = area[i] + size[i];
+    }
+    area
+}
+
+/// The same for one that has only just opened: nobody uses it yet, so it may still go to
+/// where it covers no other.
+pub fn settled(
+    work: Area,
+    before: Area,
+    size: [i32; 2],
+    others: &[Area],
+    margin: i32,
+    gap: i32,
+) -> Area {
+    let stays = resized(work, before, size);
+    if others.iter().all(|t| apart(stays, *t, gap)) {
+        return stays;
+    }
+    free(work, size, others, margin, gap).unwrap_or(stays)
 }
 
 #[cfg(test)]
@@ -202,10 +258,62 @@ mod tests {
         assert_eq!(taken[0], [1436, 716, 1896, 1016]);
         assert_eq!(taken[1], [1436, 404, 1896, 704]);
         assert_eq!(taken[3], [964, 716, 1424, 1016]);
-        // Full: back to the corner. And on the other screen there is all the room.
-        assert_eq!(corner(LEFT, size, &taken, 24, 12), taken[0]);
+        // Full: a step off the corner, so that the one there can still be seen, and so on.
+        let next = corner(LEFT, size, &taken, 24, 12);
+        assert_eq!(next, [1412, 692, 1872, 992]);
+        let more = [taken.clone(), vec![next]].concat();
+        assert_eq!(corner(LEFT, size, &more, 24, 12), [1388, 668, 1848, 968]);
+        // And on the other screen there is all the room.
         let other = corner(RIGHT, size, &taken, 24, 12);
         assert_eq!(other, [3996, 1076, 4456, 1376]);
+    }
+
+    /// Small screens where every place can be tried; proofs/small.py has the large ones.
+    #[test]
+    fn a_free_place_is_found_whenever_there_is_one() {
+        let mut seed = 7u32;
+        let mut any = |below: i32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as i32 % below
+        };
+        let (mut found, mut full) = (0, 0);
+        for _ in 0..3000 {
+            let work = [any(9) - 4, any(9) - 4, 24, 20];
+            let size = [3 + any(8), 2 + any(8)];
+            let (margin, gap) = (any(3), any(3));
+            let taken: Vec<Area> = (0..any(14))
+                .map(|_| {
+                    let (x, y) = (any(24) - 3, any(20) - 3);
+                    [x, y, x + 2 + any(9), y + 2 + any(9)]
+                })
+                .collect();
+            let there = |x: i32, y: i32| {
+                let spot = [x, y, x + size[0], y + size[1]];
+                taken.iter().all(|t| apart(spot, *t, gap))
+            };
+            let room = (work[0]..=work[2] - margin - size[0])
+                .any(|x| (work[1]..=work[3] - margin - size[1]).any(|y| there(x, y)));
+            let spot = corner(work, size, &taken, margin, gap);
+            assert_eq!(there(spot[0], spot[1]), room, "{work:?} {size:?} {taken:?}");
+            assert!(spot[0] >= work[0] && spot[1] >= work[1], "{spot:?}");
+            assert!(spot[2] <= work[2] && spot[3] <= work[3], "{spot:?}");
+            (found, full) = (found + i32::from(room), full + i32::from(!room));
+        }
+        assert!(found > 300 && full > 300, "{found} {full}");
+    }
+
+    #[test]
+    fn a_window_that_grows_keeps_its_buttons_in_place_and_its_title_on_the_screen() {
+        let before = [1436, 716, 1896, 1016];
+        assert_eq!(resized(LEFT, before, [520, 340]), [1376, 676, 1896, 1016]);
+        // Moved to the top by the user, or larger than the screen.
+        let above = [100, 0, 560, 184];
+        assert_eq!(resized(LEFT, above, [460, 260]), [100, 0, 560, 260]);
+        assert_eq!(resized(LEFT, before, [2000, 2000]), LEFT);
+        // Just opened below another: that one is not covered.
+        let other = [1436, 500, 1896, 704];
+        let spot = settled(LEFT, before, [460, 340], &[other], 24, 12);
+        assert_eq!(spot, [1436, 148, 1896, 488]);
     }
 
     #[test]
