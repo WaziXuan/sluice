@@ -33,6 +33,7 @@ use crate::{
     join::{self, PieceFile, StreamFiles},
     playlist::{self, ByteRange, MediaPlaylist, Playlist, sequence_iv},
     probe::fetch_media_playlist,
+    tracks::Quality,
 };
 
 const CHECKPOINT_VERSION: u32 = 3;
@@ -56,6 +57,9 @@ struct Checkpoint {
     /// comes from other addresses. Audio pieces are numbered after the video ones.
     #[serde(default)]
     sizes: Vec<(u32, u64)>,
+    /// The chosen quality, for when the playlist has new ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<Quality>,
     /// Finished video pieces (indices into the video playlist).
     done: Vec<u32>,
     /// Finished audio pieces, when there is a separate audio rendition.
@@ -69,6 +73,7 @@ struct Checkpoint {
 struct Identity {
     fingerprint: String,
     addresses: String,
+    quality: Option<Quality>,
 }
 
 /// State shared by every worker of one run. Pieces are numbered 0..n for the
@@ -230,7 +235,21 @@ pub async fn run(
         return Err(cancelled_error());
     }
 
-    let selected = resolve_playlist(client, &job.request, job.variant.as_deref(), &cancel).await?;
+    let known = match (
+        known_quality(job.checkpoint.as_ref()),
+        job.variant.as_deref(),
+    ) {
+        (None, Some(id)) => Quality::known(id, &job.probe.variants),
+        (known, _) => known,
+    };
+    let selected = resolve_playlist(
+        client,
+        &job.request,
+        job.variant.as_deref(),
+        known.as_ref(),
+        &cancel,
+    )
+    .await?;
     let audio_only = selected.audio_only;
 
     // Taken out of the joined file at the end; better to say now that it cannot be.
@@ -261,6 +280,7 @@ pub async fn run(
     let identity = Identity {
         fingerprint: selected.fingerprint(),
         addresses: selected.addresses(),
+        quality: selected.quality.clone(),
     };
     let ResolvedPlaylist {
         video,
@@ -366,6 +386,7 @@ struct ResolvedPlaylist {
     video: MediaPlaylist,
     audio: Option<MediaPlaylist>,
     scope: Option<String>,
+    quality: Option<Quality>,
     audio_only: bool,
     initial: Url,
     spec_headers: Vec<(String, String)>,
@@ -395,6 +416,7 @@ async fn resolve_playlist(
     client: &reqwest::Client,
     request: &sluice_core::RequestSpec,
     variant: Option<&str>,
+    known: Option<&Quality>,
     cancel: &CancellationToken,
 ) -> Result<ResolvedPlaylist> {
     let (initial, spec_headers) = origin_of(request)?;
@@ -411,6 +433,7 @@ async fn resolve_playlist(
     let final_url = fetched.final_url.clone();
     let parsed = playlist::parse(&fetched.body, &final_url)?;
 
+    let mut quality = None;
     let (video, audio, scope, audio_only) = match parsed {
         Playlist::Media(media) if variant.is_none() => (media, None, None, false),
         Playlist::Media(_) => return Err(crate::tracks::stale_selection()),
@@ -418,7 +441,8 @@ async fn resolve_playlist(
             let version = variant
                 .filter(|id| id.starts_with("v1:"))
                 .map(|_| crate::tracks::master_version(&final_url, &fetched.body));
-            let selection = crate::tracks::select(&master, variant, version.as_deref())?;
+            let selection = crate::tracks::select(&master, variant, version.as_deref(), known)?;
+            quality = Some(Quality::of(&selection));
             let (video, audio, scope, audio_only) = resolve_master(
                 client,
                 selection,
@@ -437,6 +461,7 @@ async fn resolve_playlist(
         video,
         audio,
         scope,
+        quality,
         audio_only,
         initial,
         spec_headers,
@@ -450,7 +475,8 @@ pub(crate) async fn check_relink(
     checkpoint: &serde_json::Value,
     cancel: &CancellationToken,
 ) -> Result<serde_json::Value> {
-    let selected = resolve_playlist(client, request, variant, cancel).await?;
+    let known = known_quality(Some(checkpoint)).or_else(|| Quality::known(variant?, &[]));
+    let selected = resolve_playlist(client, request, variant, known.as_ref(), cancel).await?;
     let mut verified = load_checkpoint(client, Some(checkpoint), &selected, None, cancel)
         .await?
         .ok_or_else(relink_identity_changed)?;
@@ -521,6 +547,10 @@ async fn resolve_master(
 
 // ---------------------------------------------------------------------------
 // Resume and checkpoints
+
+fn known_quality(checkpoint: Option<&serde_json::Value>) -> Option<Quality> {
+    serde_json::from_value(checkpoint?.get("quality")?.clone()).ok()
+}
 
 /// The checkpoint, when its pieces are pieces of this video. An error when they are of
 /// another one, so that nothing stored is lost without a word; `None` when there is
@@ -825,6 +855,7 @@ async fn save_checkpoint(
         fingerprint: identity.fingerprint.clone(),
         addresses: identity.addresses.clone(),
         sizes,
+        quality: identity.quality.clone(),
         done: done_video,
         audio_done: done_audio,
         relink_verified: shared.strict_relink,
@@ -1543,6 +1574,7 @@ mod tests {
             video,
             audio: None,
             scope: None,
+            quality: None,
             audio_only: false,
             initial: url,
             spec_headers: Vec::new(),
@@ -1552,6 +1584,7 @@ mod tests {
             fingerprint: selected.fingerprint(),
             addresses: selected.addresses(),
             sizes: vec![(0, 5)],
+            quality: None,
             done: vec![0, 1],
             audio_done: vec![],
             relink_verified: false,
@@ -1649,7 +1682,7 @@ mod tests {
         else {
             panic!("expected master");
         };
-        let selected = crate::tracks::select(&parsed, None, None).unwrap();
+        let selected = crate::tracks::select(&parsed, None, None, None).unwrap();
         let scope = crate::tracks::checkpoint_scope(selected.variant, selected.track);
         let playlist::Playlist::Media(parsed) = playlist::parse(
             media.as_bytes(),

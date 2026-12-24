@@ -6,7 +6,7 @@ use url::Url;
 use crate::{
     fetch::{self, build_headers, origin_of},
     playlist::{self, MAX_PLAYLIST_BYTES, MediaPlaylist, Playlist},
-    tracks::{external_audio, master_version, select, variant_id},
+    tracks::{external_audio, hand_out, master_version, select, variant_id},
 };
 
 /// Fetches the playlist, validates it (including the best variant and its
@@ -43,9 +43,10 @@ pub async fn probe(client: &reqwest::Client, request: &RequestSpec) -> Result<Pr
         for (index, variant) in info.variants.iter_mut().enumerate() {
             variant.id = variant_id(index, &version);
         }
+        hand_out(&info.variants);
         // Validate that the best variant is a real media playlist, so DRM and
         // live streams are reported at probe time.
-        let automatic = select(master, None, None)?;
+        let automatic = select(master, None, None, None)?;
         let best = automatic.variant;
         let audio_uri = external_audio(automatic.track, best)?;
         // Re-filter headers for each child playlist URL against the original host.

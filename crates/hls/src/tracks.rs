@@ -1,6 +1,10 @@
 //! Rendition resolution using the existing opaque variant field.
 
-use sluice_core::{Error, ErrorKind, Result};
+use std::collections::VecDeque;
+use std::sync::{Mutex, PoisonError};
+
+use serde::{Deserialize, Serialize};
+use sluice_core::{Error, ErrorKind, Result, Variant};
 use url::Url;
 
 use crate::playlist::{Fnv128, MasterPlaylist, MasterVariant, MediaEntry};
@@ -23,14 +27,107 @@ pub(crate) struct Selection<'a> {
     pub audio_only: bool,
 }
 
+/// What a choice stands for. Some servers write a new session into every answer, which
+/// makes all ids stale although the qualities are the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Quality {
+    bandwidth: u64,
+    resolution: Option<(u32, u32)>,
+    codecs: Option<String>,
+    /// Name and language of the sound, when that was chosen too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track: Option<(Option<String>, Option<String>)>,
+    #[serde(default)]
+    audio_only: bool,
+}
+
+impl Quality {
+    pub fn of(selection: &Selection<'_>) -> Self {
+        let variant = selection.variant;
+        let track = selection.track.filter(|_| selection.explicit);
+        Self {
+            bandwidth: variant.bandwidth,
+            resolution: variant.resolution,
+            codecs: variant.codecs.clone(),
+            track: track.map(|track| (track.name.clone(), track.language.clone())),
+            audio_only: selection.audio_only,
+        }
+    }
+
+    /// What `id` stood for when it was handed out: in `choices`, or lately at all. The
+    /// ids of the choices say nothing about sound.
+    pub fn known(id: &str, choices: &[Variant]) -> Option<Self> {
+        let handed_out = HANDED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+        let choice = choices
+            .iter()
+            .chain(handed_out.iter())
+            .find(|choice| choice.id == id)?;
+        Some(Self {
+            bandwidth: choice.bandwidth,
+            resolution: choice.resolution,
+            codecs: choice.codecs.clone(),
+            track: None,
+            audio_only: false,
+        })
+    }
+
+    /// The same choice in a new answer, if there is exactly one.
+    fn find(&self, master: &MasterPlaylist) -> Option<(usize, Option<(usize, bool)>)> {
+        let index = only(master.variants.iter().map(|variant| {
+            variant.bandwidth == self.bandwidth
+                && variant.resolution == self.resolution
+                && variant.codecs == self.codecs
+        }))?;
+        let Some((name, language)) = &self.track else {
+            return Some((index, None));
+        };
+        let group = master.variants[index].audio_group.as_deref();
+        let track = only(master.media.iter().map(|entry| {
+            entry.media_type == "AUDIO"
+                && Some(entry.group_id.as_str()) == group
+                && entry.name == *name
+                && entry.language == *language
+        }))?;
+        Some((index, Some((track, self.audio_only))))
+    }
+}
+
+/// The choices of the last playlists. The New download window asks for them before there
+/// is a task, and the task then only gets the id.
+static HANDED_OUT: Mutex<VecDeque<Variant>> = Mutex::new(VecDeque::new());
+const MOST_HANDED_OUT: usize = 500;
+
+pub(crate) fn hand_out(choices: &[Variant]) {
+    let mut handed_out = HANDED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    for choice in choices.iter().take(MOST_HANDED_OUT) {
+        if handed_out.iter().any(|known| known.id == choice.id) {
+            continue;
+        }
+        if handed_out.len() == MOST_HANDED_OUT {
+            handed_out.pop_front();
+        }
+        handed_out.push_back(choice.clone());
+    }
+}
+
+/// The place of the only `true`.
+fn only(mut matches: impl Iterator<Item = bool>) -> Option<usize> {
+    let index = matches.position(|found| found)?;
+    (!matches.any(|found| found)).then_some(index)
+}
+
+/// `known` is what the id stands for, used when the playlist has new ids.
 pub(crate) fn select<'a>(
     master: &'a MasterPlaylist,
     selection: Option<&str>,
     version: Option<&str>,
+    known: Option<&Quality>,
 ) -> Result<Selection<'a>> {
     let (index, explicit_track) = match selection {
         None => (0, None),
-        Some(id) if id.starts_with("v1:") => decode(id, version).ok_or_else(stale_selection)?,
+        Some(id) if id.starts_with("v1:") => decode(id, version)
+            .or_else(|| known?.find(master))
+            .ok_or_else(stale_selection)?,
         Some(id) => (id.parse().map_err(|_| stale_selection())?, None),
     };
     let variant = master.variants.get(index).ok_or_else(stale_selection)?;

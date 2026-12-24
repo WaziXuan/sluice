@@ -481,14 +481,14 @@ async fn track_external_audio_without_ffmpeg_cannot_publish_silent_video() {
 #[tokio::test]
 async fn track_probe_selection_expires_when_master_changes() {
     let server = TestServer::start().await;
-    let master = |language| {
+    let master = |bandwidth| {
         format!(
             "#EXTM3U\n\
-            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Main\",LANGUAGE=\"{language}\",DEFAULT=YES\n\
-            #EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO=\"a\"\nvideo.m3u8\n"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Main\",LANGUAGE=\"en\",DEFAULT=YES\n\
+            #EXT-X-STREAM-INF:BANDWIDTH={bandwidth},AUDIO=\"a\"\nvideo.m3u8\n"
         )
     };
-    server.set("/master.m3u8", route(master("en")));
+    server.set("/master.m3u8", route(master(100)));
     server.set(
         "/video.m3u8",
         route("#EXTM3U\n#EXTINF:1,\npiece.ts\n#EXT-X-ENDLIST\n"),
@@ -498,7 +498,7 @@ async fn track_probe_selection_expires_when_master_changes() {
     let url = server.url("/master.m3u8");
     let info = hls.probe(&RequestSpec::new(&url)).await.expect("probe");
     let count = server.seen().len();
-    server.set("/master.m3u8", route(master("zh")));
+    server.set("/master.m3u8", route(master(200)));
     let dir = tempfile::tempdir().expect("dir");
     let job = make_job(
         &url,
@@ -2535,4 +2535,79 @@ async fn a_checkpoint_of_the_last_version_goes_on_at_a_new_address() {
             other => panic!("{folder}: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_chosen_quality_is_found_again_when_the_playlist_has_new_ids() {
+    let server = TestServer::start().await;
+    serve_video(&server, "one", "", 1, 4);
+    serve_video(&server, "two", "", 1, 6);
+    serve_video(&server, "big", "", 5, 6);
+    let answer = |small: &str, rest: &str| {
+        route(format!(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9,RESOLUTION=64x36\nbig/list.m3u8?sid={small}\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=32x18\n{small}/list.m3u8\n{rest}"
+        ))
+    };
+    let set = |route| server.set("/m.m3u8", route);
+    set(answer("one", ""));
+    let url = server.url("/m.m3u8");
+    let hls = engine(None);
+    let info = hls.probe(&RequestSpec::new(&url)).await.expect("probe");
+    let id = info.variants[1].id.clone();
+    let dir = tempfile::tempdir().expect("dir");
+    let job = |checkpoint| {
+        let mut job = make_job(
+            &url,
+            vec![],
+            dir.path(),
+            "v.mp4",
+            1,
+            false,
+            checkpoint,
+            Some(&id),
+        );
+        job.probe = info.clone();
+        job
+    };
+    // Every answer has another session in it.
+    set(answer("one", "#1\n"));
+    let parts = job_context(None);
+    let sink = parts.sink.clone();
+    let mut first = job(None);
+    // The task has looked at the link itself, so these ids are other ones too.
+    first.probe = hls.probe(&first.request).await.expect("probe");
+    set(answer("one", "#3\n"));
+    let error = run_job(&hls, first, parts).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound, "{}", error.message);
+    let checkpoint = sink.last().expect("checkpoint");
+    assert_eq!(checkpoint["done"], serde_json::json!([0, 1, 2, 3]));
+
+    // A link for a stopped download: only the checkpoint knows what was chosen.
+    set(answer("two", ""));
+    let checkpoint = hls
+        .preflight_relink(
+            &RequestSpec::new(&url),
+            Some(&id),
+            &checkpoint,
+            &Default::default(),
+        )
+        .await
+        .expect("the same quality");
+    let mut last = job(Some(checkpoint));
+    last.probe.variants.clear();
+
+    // Two that look the same: nobody knows which one it was.
+    set(answer(
+        "two",
+        "#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=32x18\nbig/list.m3u8\n",
+    ));
+    let error = run_job(&hls, last.clone(), job_context(None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidInput);
+
+    set(answer("two", "#2\n"));
+    let outcome = run_job(&hls, last, job_context(None)).await.expect("run");
+    assert_eq!(std::fs::read(outcome.path).expect("read"), whole_video(1));
 }
