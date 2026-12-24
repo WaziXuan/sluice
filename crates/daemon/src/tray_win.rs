@@ -10,22 +10,23 @@ use std::time::Duration;
 use sluice_core::CaptureMode;
 
 use crate::words::t;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION, NOTIFYICONDATAW,
+    NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HMENU, IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LoadIconW, LoadImageW,
+    MF_BYCOMMAND, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP,
-    WM_NCCREATE, WM_NULL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_ENDSESSION, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 /// What the tray asks the daemon to do.
@@ -64,12 +65,15 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn copy_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
-    let encoded = wide(text);
-    let take = encoded.len().min(N);
-    dst[..take].copy_from_slice(&encoded[..take]);
-    if take == N {
-        dst[N - 1] = 0;
+    let mut at = 0;
+    for c in text.chars() {
+        // Half of a character that takes two places would be shown as a box.
+        if at + c.len_utf16() >= N {
+            break;
+        }
+        at += c.encode_utf16(&mut dst[at..]).len();
     }
+    dst[at] = 0;
 }
 
 /// Set once every download has stopped and is saved.
@@ -96,6 +100,7 @@ struct TrayShared {
     saved: Arc<Saved>,
     capture: Arc<Mutex<CaptureMode>>,
     taskbar_created: AtomicU32,
+    menu_open: AtomicBool,
 }
 
 fn action_for(id: u32) -> Option<(TrayEvent, Option<CaptureMode>)> {
@@ -142,6 +147,7 @@ impl TrayHandle {
             saved: Arc::clone(&saved),
             capture,
             taskbar_created: AtomicU32::new(0),
+            menu_open: AtomicBool::new(false),
         };
         let join = std::thread::Builder::new()
             .name("sluice-tray".to_string())
@@ -260,79 +266,151 @@ fn remove_icon(hwnd: HWND) {
     }
 }
 
-fn show_menu(shared: &TrayShared, hwnd: HWND) {
-    let capture = *shared.capture.lock().unwrap_or_else(|e| e.into_inner());
-    let check = |mode: CaptureMode| {
-        if capture == mode {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING | MF_UNCHECKED
-        }
+#[derive(Debug, PartialEq)]
+enum Item {
+    /// What a click on the symbol does as well, in bold.
+    Main(u32, &'static str),
+    Do(u32, &'static str),
+    Line,
+    /// One of these is chosen: the first number, the last and the one now.
+    Choice(&'static str, [(u32, &'static str); 3], u32),
+}
+
+/// The same words as in the window. The letter after `&` picks the line on the keyboard.
+fn menu(capture: CaptureMode) -> [Item; 8] {
+    let now = match capture {
+        CaptureMode::Ask => MENU_CAPTURE_ASK,
+        CaptureMode::Direct => MENU_CAPTURE_DIRECT,
+        CaptureMode::Off => MENU_CAPTURE_OFF,
     };
-    let open = wide(t("打开", "Open"));
-    let pause = wide(t("全部暂停", "Pause all"));
-    let resume = wide(t("全部继续", "Resume all"));
-    let capture_label = wide(t("接管方式", "Browser downloads"));
-    let ask = wide(t("先确认", "Ask first"));
-    let direct = wide(t("直接开始", "Start at once"));
-    let off = wide(t("不接管", "Leave to the browser"));
-    let quit = wide(t("退出", "Quit"));
-    let mut point = POINT { x: 0, y: 0 };
-    // SAFETY: all handles are created and destroyed on this thread; the
-    // strings outlive their use in AppendMenuW.
+    let ways = [
+        (MENU_CAPTURE_ASK, t("先询问(&A)", "&Ask first")),
+        (MENU_CAPTURE_DIRECT, t("直接下载(&D)", "Start &right away")),
+        (MENU_CAPTURE_OFF, t("不接管(&L)", "&Leave to the browser")),
+    ];
+    [
+        Item::Main(MENU_OPEN, t("打开主窗口(&O)", "&Open Sluice")),
+        Item::Line,
+        Item::Do(MENU_RESUME_ALL, t("全部继续(&R)", "&Resume all")),
+        Item::Do(MENU_PAUSE_ALL, t("全部暂停(&P)", "&Pause all")),
+        Item::Line,
+        Item::Choice(t("接管浏览器下载(&B)", "&Browser downloads"), ways, now),
+        Item::Line,
+        Item::Do(MENU_QUIT, t("退出(&X)", "E&xit")),
+    ]
+}
+
+/// The menu for Windows. Whoever gets it destroys it.
+fn build_menu(items: &[Item]) -> Option<HMENU> {
+    // SAFETY: the menus are made here, and each text outlives the call that copies it.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
-            return;
+            return None;
         }
-        AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, open.as_ptr());
-        AppendMenuW(menu, MF_STRING, MENU_PAUSE_ALL as usize, pause.as_ptr());
-        AppendMenuW(menu, MF_STRING, MENU_RESUME_ALL as usize, resume.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        let sub = CreatePopupMenu();
-        if !sub.is_null() {
-            AppendMenuW(
-                sub,
-                check(CaptureMode::Ask),
-                MENU_CAPTURE_ASK as usize,
-                ask.as_ptr(),
-            );
-            AppendMenuW(
-                sub,
-                check(CaptureMode::Direct),
-                MENU_CAPTURE_DIRECT as usize,
-                direct.as_ptr(),
-            );
-            AppendMenuW(
-                sub,
-                check(CaptureMode::Off),
-                MENU_CAPTURE_OFF as usize,
-                off.as_ptr(),
-            );
-            AppendMenuW(menu, MF_POPUP, sub as usize, capture_label.as_ptr());
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, quit.as_ptr());
-        GetCursorPos(&mut point);
-        // Required so the popup menu closes when the user clicks elsewhere.
-        SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-            point.x,
-            point.y,
-            0,
-            hwnd,
-            std::ptr::null(),
-        );
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(menu);
-        if let Some((event, mode)) = action_for(chosen as u32) {
-            if let Some(mode) = mode {
-                *shared.capture.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+        let add = |menu, flags, id: usize, text: &str| {
+            AppendMenuW(menu, flags, id, wide(text).as_ptr());
+        };
+        for item in items {
+            match item {
+                Item::Line => {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                }
+                Item::Do(id, text) => add(menu, MF_STRING, *id as usize, text),
+                Item::Main(id, text) => {
+                    add(menu, MF_STRING, *id as usize, text);
+                    SetMenuDefaultItem(menu, *id, 0);
+                }
+                Item::Choice(text, ways, now) => {
+                    let sub = CreatePopupMenu();
+                    if sub.is_null() {
+                        continue;
+                    }
+                    for (id, text) in ways {
+                        add(sub, MF_STRING, *id as usize, text);
+                    }
+                    let (first, last) = (ways[0].0, ways[2].0);
+                    CheckMenuRadioItem(sub, first, last, *now, MF_BYCOMMAND);
+                    add(menu, MF_POPUP, sub as usize, text);
+                }
             }
-            (shared.cb)(event);
         }
+        Some(menu)
+    }
+}
+
+/// Where the menu opens: at the mouse, or at the symbol when the keyboard asked for it.
+fn menu_place(hwnd: HWND, by_keyboard: bool) -> POINT {
+    let mut point = POINT { x: 0, y: 0 };
+    let symbol = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: ICON_ID,
+        ..Default::default()
+    };
+    let mut r = RECT::default();
+    // SAFETY: structs that are valid for the calls and state their size.
+    unsafe {
+        if by_keyboard && Shell_NotifyIconGetRect(&symbol, &mut r) >= 0 {
+            return POINT {
+                x: (r.left + r.right) / 2,
+                y: r.top,
+            };
+        }
+        GetCursorPos(&mut point);
+    }
+    point
+}
+
+fn show_menu(shared: &TrayShared, hwnd: HWND, by_keyboard: bool) {
+    // Its own loop goes on giving messages to this window.
+    if shared.menu_open.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let capture = *shared.capture.lock().unwrap_or_else(|e| e.into_inner());
+    let mut chosen = 0;
+    if let Some(menu) = build_menu(&menu(capture)) {
+        let point = menu_place(hwnd, by_keyboard);
+        // SAFETY: the menu was made on this thread and is destroyed once.
+        unsafe {
+            // Required so the popup menu closes when the user clicks elsewhere.
+            SetForegroundWindow(hwnd);
+            chosen = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                point.x,
+                point.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+        }
+    }
+    shared.menu_open.store(false, Ordering::SeqCst);
+    if let Some((event, mode)) = action_for(chosen as u32) {
+        if let Some(mode) = mode {
+            *shared.capture.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+        }
+        (shared.cb)(event);
+    }
+}
+
+/// What a message from the symbol asks for.
+#[derive(Debug, PartialEq)]
+enum Wish {
+    Open,
+    Menu { by_keyboard: bool },
+}
+
+fn wish(event: u32) -> Option<Wish> {
+    match event {
+        // Also a click on a notification: whoever does that wants to see more.
+        WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => Some(Wish::Open),
+        WM_RBUTTONUP => Some(Wish::Menu { by_keyboard: false }),
+        WM_CONTEXTMENU => Some(Wish::Menu { by_keyboard: true }),
+        _ => None,
     }
 }
 
@@ -461,11 +539,10 @@ unsafe extern "system" fn wnd_proc(
     }
     match msg {
         WM_TRAY => {
-            let event = (lparam as u32) & 0xFFFF;
-            if event == WM_LBUTTONUP || event == NIN_SELECT || event == NIN_KEYSELECT {
-                (shared.cb)(TrayEvent::Open);
-            } else if event == WM_RBUTTONUP {
-                show_menu(shared, hwnd);
+            match wish((lparam as u32) & 0xFFFF) {
+                Some(Wish::Open) => (shared.cb)(TrayEvent::Open),
+                Some(Wish::Menu { by_keyboard }) => show_menu(shared, hwnd, by_keyboard),
+                None => {}
             }
             0
         }
@@ -530,6 +607,73 @@ mod tests {
         assert_eq!(action_for(9999), None);
     }
 
+    #[test]
+    fn the_menu_is_built_as_it_is_described() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetMenuDefaultItem, GetMenuItemCount, GetMenuState, GetSubMenu, MF_CHECKED,
+        };
+        for (mode, now) in [
+            (CaptureMode::Ask, MENU_CAPTURE_ASK),
+            (CaptureMode::Direct, MENU_CAPTURE_DIRECT),
+            (CaptureMode::Off, MENU_CAPTURE_OFF),
+        ] {
+            // Never shown.
+            let built = build_menu(&menu(mode)).expect("menu");
+            // SAFETY: a menu of this thread, destroyed once.
+            unsafe {
+                assert_eq!(GetMenuItemCount(built), 8);
+                assert_eq!(GetMenuDefaultItem(built, 0, 0), MENU_OPEN);
+                let ways = GetSubMenu(built, 5);
+                for id in MENU_CAPTURE_ASK..=MENU_CAPTURE_OFF {
+                    let on = GetMenuState(ways, id, MF_BYCOMMAND) & MF_CHECKED != 0;
+                    assert_eq!(on, id == now, "{mode:?} {id}");
+                }
+                DestroyMenu(built);
+            }
+        }
+    }
+
+    #[test]
+    fn a_letter_picks_one_line_and_every_line_does_something() {
+        let items = menu(CaptureMode::Ask);
+        let letter = |text: &str| {
+            let (_, after) = text.split_once('&').expect(text);
+            after.chars().next().unwrap().to_ascii_lowercase()
+        };
+        let different = |texts: &[&str]| {
+            let mut letters: Vec<_> = texts.iter().map(|t| letter(t)).collect();
+            letters.sort_unstable();
+            letters.dedup();
+            assert_eq!(letters.len(), texts.len(), "{texts:?}");
+        };
+        let mut top = Vec::new();
+        for item in &items {
+            match item {
+                Item::Line => {}
+                Item::Main(id, text) | Item::Do(id, text) => {
+                    assert!(action_for(*id).is_some());
+                    top.push(*text);
+                }
+                Item::Choice(text, ways, _) => {
+                    top.push(*text);
+                    assert!(ways.iter().all(|(id, _)| action_for(*id).is_some()));
+                    different(&ways.map(|(_, text)| text));
+                }
+            }
+        }
+        different(&top);
+    }
+
+    #[test]
+    fn keys_and_notifications_are_answered_too() {
+        assert_eq!(wish(NIN_BALLOONUSERCLICK), Some(Wish::Open));
+        assert_eq!(wish(WM_CONTEXTMENU), Some(Wish::Menu { by_keyboard: true }));
+        assert_eq!(wish(WM_RBUTTONUP), Some(Wish::Menu { by_keyboard: false }));
+        // Moves of the mouse and a notification that only went away.
+        assert_eq!(wish(0x0200), None);
+        assert_eq!(wish(0x0404), None);
+    }
+
     fn send(hwnd: HWND, msg: u32, wparam: WPARAM) -> LRESULT {
         // SAFETY: the window belongs to this thread and is alive.
         unsafe { SendMessageW(hwnd, msg, wparam, 0) }
@@ -556,6 +700,7 @@ mod tests {
             saved,
             capture: Arc::new(Mutex::new(CaptureMode::Ask)),
             taskbar_created: AtomicU32::new(0),
+            menu_open: AtomicBool::new(false),
         };
         let hwnd = create_window(&mut shared);
         assert!(!hwnd.is_null());
@@ -591,5 +736,7 @@ mod tests {
         let mut small = [9u16; 3];
         copy_wide(&mut small, "abcdef");
         assert_eq!(small, ['a' as u16, 'b' as u16, 0]);
+        copy_wide(&mut small, "a😀");
+        assert_eq!(small[..2], ['a' as u16, 0]);
     }
 }

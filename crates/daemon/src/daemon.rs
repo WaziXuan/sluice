@@ -634,10 +634,10 @@ fn capture_sink(
                     "cannot take a download from the NDM extension: {}",
                     error.message
                 ));
-                notify_tray(
-                    words::t("下载没有开始", "The download did not start"),
-                    &words::reason(&error),
-                );
+                // Asked for just now, so whatever the setting for finished downloads says;
+                // but not over a game.
+                let title = words::t("无法开始下载", "Couldn't start the download");
+                notify_result(title, words::reason(&error), &log, true);
             }
         });
     })
@@ -699,14 +699,15 @@ fn handle_task_event(
                 open_done(windows.clone(), task.id, log);
             } else {
                 let notify = live.notify_done.load(Ordering::SeqCst);
-                notify_finished(&task.file_name, log, notify);
+                notify_finished(&task, log, notify);
             }
         }
         TaskState::Failed { error } => {
             state.no_question(task.id);
             if state.under_way.remove(&task.id) && !live.progress.shows(task.id) {
                 let notify = live.notify_done.load(Ordering::SeqCst);
-                let body = format!("{}\n{}", task.file_name, words::reason(error));
+                let name = words::short_name(&task.file_name);
+                let body = format!("{name}\n{}", words::reason(error));
                 let title = words::t("下载失败", "Download failed");
                 notify_result(title, body, log, notify);
             }
@@ -733,9 +734,9 @@ fn mark_finished(path: &std::path::Path, log: &Arc<Log>) {
 
 /// Shows a balloon when a tray exists, notifications are on, and no full-screen
 /// program or quiet-hours state owns the desktop.
-fn notify_finished(file_name: &str, log: &Arc<Log>, notify_done: bool) {
+fn notify_finished(task: &TaskView, log: &Arc<Log>, notify_done: bool) {
     let title = words::t("下载完成", "Download complete");
-    let body = format!("{file_name} {}", words::t("已保存", "is saved"));
+    let body = words::saved(&task.file_name, &task.dir);
     notify_result(title, body, log, notify_done);
 }
 
