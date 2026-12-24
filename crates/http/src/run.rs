@@ -4,7 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::header::HeaderValue;
@@ -29,6 +29,11 @@ pub(crate) const MAX_RETRIES: u32 = 8;
 const MAX_REPLACED: u32 = 3;
 /// Checkpoint interval; also flushed when 16 MiB more have arrived.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+/// How long checkpoints may fail in a row. An older one is still right, it only costs
+/// downloading more again after a crash.
+const CHECKPOINT_PATIENCE: Duration = Duration::from_secs(60);
+const CLAIM_TRIES: u32 = 4;
+const CLAIM_WAIT: Duration = Duration::from_millis(250);
 
 pub(crate) async fn run(client: &reqwest::Client, job: Job, ctx: JobContext) -> Result<Outcome> {
     let url = parse_url(&job.request.url)?;
@@ -121,6 +126,52 @@ fn checkpoint_fit(
     CheckpointFit::Matches
 }
 
+/// Whether `.part` can be continued. False means that it is gone or was cut short, so
+/// that the download starts over. When it only cannot be reached now, as with a drive
+/// that is not connected yet, that is an error and the saved progress stays.
+fn part_is_there(part: &Path, parent: &Path, total: u64, has_progress: bool) -> Result<bool> {
+    let missing = match std::fs::metadata(part) {
+        // Extending a truncated file with zeros while keeping old `done` offsets
+        // would corrupt the output file.
+        Ok(meta) => return Ok(meta.len() == total),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !has_progress || (missing && (parent.as_os_str().is_empty() || parent.is_dir())) {
+        return Ok(false);
+    }
+    Err(Error::new(
+        ErrorKind::Io,
+        format!(
+            "无法打开下载文件夹 {}：请确认磁盘已连接，文件夹还在",
+            parent.display()
+        ),
+    ))
+}
+
+/// Records that `.part` belongs to this task. Another program may hold the task file
+/// for a moment, so it tries for a second before giving up.
+pub(crate) async fn claim_part(ctx: &JobContext, id: TaskId, total: Option<u64>) -> Result<()> {
+    let marker = serde_json::json!({
+        "version": FORMAT_VERSION,
+        "owned": true,
+        "total": total,
+    });
+    let mut tries = 0;
+    loop {
+        let (sink, marker) = (Arc::clone(&ctx.checkpoints), marker.clone());
+        let saved = tokio::task::spawn_blocking(move || sink.save(id, marker))
+            .await
+            .map_err(|_| internal("无法保存下载状态"))?;
+        match saved {
+            Err(e) if e.kind == ErrorKind::Io && tries < CLAIM_TRIES => tries += 1,
+            saved => return saved,
+        }
+        if sleep_or_cancel(CLAIM_WAIT, &ctx.cancel).await {
+            return Err(cancelled_error());
+        }
+    }
+}
+
 async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Result<Outcome> {
     let total = job
         .probe
@@ -143,11 +194,18 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
             job.probe.etag.as_deref(),
             job.probe.last_modified.as_deref(),
         ) {
-            CheckpointFit::Matches => match std::fs::metadata(&part) {
-                // Reject truncated `.part` files: extending them with zeros while
-                // keeping old `done` offsets would corrupt the output file.
-                Ok(meta) if meta.len() == total => checkpoint.pieces(total),
-                _ => None,
+            CheckpointFit::Matches => match checkpoint.pieces(total) {
+                Some(pieces) => {
+                    let has_progress = pieces.iter().any(|p| p.done > 0);
+                    let (part, parent) = (part.clone(), parent.clone());
+                    let there = tokio::task::spawn_blocking(move || {
+                        part_is_there(&part, &parent, total, has_progress)
+                    })
+                    .await
+                    .map_err(|_| internal("无法准备下载文件"))??;
+                    there.then_some(pieces)
+                }
+                None => None,
             },
             CheckpointFit::Changed => return Err(remote_changed()),
             CheckpointFit::Unusable => None,
@@ -171,16 +229,7 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
         // resizing `.part`. Propagate failure so we never extend `.part` with
         // zeros under a live stale checkpoint, while preserving ownership across
         // crashes.
-        let marker = serde_json::json!({
-            "version": FORMAT_VERSION,
-            "owned": true,
-            "total": total,
-        });
-        let sink = Arc::clone(&ctx.checkpoints);
-        let id = job.id;
-        tokio::task::spawn_blocking(move || sink.save(id, marker))
-            .await
-            .map_err(|_| internal("无法更新下载进度"))??;
+        claim_part(&ctx, job.id, Some(total)).await?;
     }
 
     let in_pieces = pieces.len() > 1;
@@ -224,17 +273,7 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
     // Propagate failure and remove the file we just created so we never leave
     // an unowned `.part` behind.
     if is_fresh_part {
-        let marker = serde_json::json!({
-            "version": FORMAT_VERSION,
-            "owned": true,
-            "total": total,
-        });
-        let sink = Arc::clone(&ctx.checkpoints);
-        let id = job.id;
-        let saved = tokio::task::spawn_blocking(move || sink.save(id, marker))
-            .await
-            .map_err(|_| internal("无法保存下载状态"))?;
-        if let Err(err) = saved {
+        if let Err(err) = claim_part(&ctx, job.id, Some(total)).await {
             let _ = std::fs::remove_file(&part);
             return Err(err);
         }
@@ -290,6 +329,7 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
 
     let mut error: Option<Error> = None;
     let mut stopping = false;
+    let mut unsaved_since: Option<Instant> = None;
     loop {
         if workers.is_empty() {
             break;
@@ -316,10 +356,22 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
             // also triggers one every 16 MiB.
             _ = shared.wait_checkpoint(CHECKPOINT_INTERVAL), if !stopping => {
                 limit.recover(shared.done_total());
-                if let Err(e) = save_checkpoint(
+                let saved = save_checkpoint(
                     &handle, &shared, job.id, &ctx.checkpoints,
                     job.probe.etag.clone(), job.probe.last_modified.clone(), Some(total),
-                ).await {
+                ).await;
+                let failed = match saved {
+                    Ok(Ok(())) => {
+                        unsaved_since = None;
+                        None
+                    }
+                    Ok(Err(e)) => {
+                        let since = *unsaved_since.get_or_insert_with(Instant::now);
+                        (since.elapsed() >= CHECKPOINT_PATIENCE).then_some(e)
+                    }
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = failed {
                     stopping = true;
                     worker_ctx.cancel.cancel();
                     error = Some(e);
@@ -400,6 +452,7 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
     })
 }
 
+/// The outer error means that the data itself could not be written.
 async fn save_checkpoint(
     handle: &WriterHandle,
     shared: &Shared,
@@ -408,7 +461,7 @@ async fn save_checkpoint(
     etag: Option<String>,
     last_modified: Option<String>,
     total: Option<u64>,
-) -> Result<()> {
+) -> Result<Result<()>> {
     let segments = handle.flush(FlushKind::SyncData).await?;
     shared.reset_checkpoint_counter();
     let checkpoint = Checkpoint {
@@ -422,7 +475,7 @@ async fn save_checkpoint(
     let value = checkpoint.to_value();
     tokio::task::spawn_blocking(move || sink.save(id, value))
         .await
-        .map_err(|_| internal("无法保存下载进度"))?
+        .map_err(|_| internal("无法保存下载进度"))
 }
 
 async fn worker(

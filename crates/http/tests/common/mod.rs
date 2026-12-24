@@ -24,6 +24,9 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Default)]
 pub struct RecordingSink {
     saves: Arc<Mutex<Vec<serde_json::Value>>>,
+    /// Which calls fail, counted from 1, as when another program holds the file.
+    pub held: Arc<Mutex<std::collections::HashSet<usize>>>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl RecordingSink {
@@ -43,6 +46,15 @@ impl RecordingSink {
 
 impl CheckpointSink for RecordingSink {
     fn save(&self, _id: TaskId, data: serde_json::Value) -> Result<()> {
+        let call = 1 + self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&call)
+        {
+            return Err(Error::new(ErrorKind::Io, "held by another program"));
+        }
         self.saves
             .lock()
             .unwrap_or_else(|e| e.into_inner())
