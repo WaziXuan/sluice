@@ -1857,7 +1857,11 @@ mod tests {
                     } else {
                         String::new()
                     };
-                    app.dirty_list = true;
+                    // Both ends of the list, or a low window never shows the running ones.
+                    app.visible = ids.clone();
+                    if n % 4 < 2 {
+                        app.visible.reverse();
+                    }
                     let mut out = None;
                     for _ in 0..4 {
                         time += 1.0;
