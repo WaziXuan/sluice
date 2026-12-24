@@ -2,7 +2,7 @@
 // responses, keeps per-tab lists in chrome.storage.session, owns the badge,
 // context menu and the native messaging conversation with sluice-host.
 
-import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, directFile, quietWindow, buildCapture, decideCapture, runCapture } from './lib/capture.js';
+import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, quietWindow, buildCapture, decideCapture, runCapture } from './lib/capture.js';
 import { findEntry, isDownloadable, newEntryId, publicEntry, soundEntries } from './lib/entries.js';
 import { buildGroups, matchPlayerToEntry, safeTitle } from './lib/groups.js';
 import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
@@ -90,7 +90,6 @@ let boundRelink = null;
 let startingRelink = false;
 
 // Site rules (task 07): exact-host preferences and the global temporary pause.
-// The same `autoDecision` (lib/capture.js) is consulted by both takeover paths.
 const sites = createSiteService({
   local: chrome.storage.local,
   getConnState: () => connTracker.current(),
@@ -803,64 +802,6 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 // --- runtime messages --------------------------------------------------------
 
-// Resolve only the one-use ticket in the exact document that reported the click.
-// A page-controlled message must never be allowed to request arbitrary cookies.
-async function directClick(message, sender) {
-  if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.documentId
-    || !sender.tab || sender.tab.incognito || sender.tab.id < 0 || message.url !== undefined
-    || !/^[a-f0-9]{32}$/.test(message.ticket) || !/^https?:\/\//i.test(sender.url)) return {};
-  const [reply] = await chrome.scripting.executeScript({
-    target: { tabId: sender.tab.id, documentIds: [sender.documentId] },
-    world: 'ISOLATED',
-    func: (key) => globalThis.__sluiceTakeClick?.(key) || null,
-    args: [message.ticket],
-  });
-  const url = reply?.result?.url;
-  if (!directFile(url) || !(await isAllowed())) return {};
-  const request = await lookupRequest(url);
-  if (!decideCapture({ url, method: request?.method }).take) return {};
-  const origin = new URL(sender.url).origin + '/';
-  if (sender.url.startsWith('https:') && !url.startsWith('https:')) return {};
-  // Same site decision as onCreated (Alt bypass, global off, pause, site rule).
-  const siteCtx = await sites.captureContext(
-    sites.originFor({ tabUrl: sender.url, referrer: reply.result.referrer }).site,
-    { altHeld: await isAltSkip(sender.tab.id) },
-  );
-  // Consent was taken back while the ticket was being read: let the page's own
-  // anchor click run (the content script replays it when we return {}).
-  if (!siteCtx.consent) return {};
-  const siteCheck = autoDecision(siteCtx);
-  if (!siteCheck.take) {
-    // Leave it to Chrome exactly once; byExtensionId keeps onCreated from taking it.
-    await quiet.restore();
-    if (!(await isAllowed())) return {};
-    await chrome.downloads.download({ url });
-    return { ok: true };
-  }
-  const capture = buildCapture({ url }, {
-    cookie: await cookieHeaderFor(url),
-    referrer: reply.result.referrer === origin ? origin : '',
-    userAgent: navigator.userAgent,
-    pageTitle: sender.tab.title || null,
-    explicit: false,
-  });
-  if (!(await isAllowed())) return {};
-  const result = await sendBrowserCapture(capture, sender.tab.id, pageUrlOf(sender.tab) || sender.url, {
-    siteMode: siteCtx.siteMode,
-  });
-  if (result.outcome === 'accept') {
-    return { ok: true };
-  }
-  if (result.outcome === 'unknown' || (result.relinkBound && result.outcome !== 'decline')) {
-    await setTabError(sender.tab.id, msg('captureUnknown'));
-    return { ok: true };
-  }
-  // Chrome tags this with byExtensionId, preventing another automatic handoff.
-  await quiet.restore();
-  await chrome.downloads.download({ url });
-  return { ok: true };
-}
-
 async function handleMessage(message, sender) {
   if (!message || typeof message !== 'object' || typeof message.type !== 'string') return {};
   const senderTab = sender && sender.tab ? sender.tab : null;
@@ -917,8 +858,6 @@ async function handleMessage(message, sender) {
   }
 
   switch (message.type) {
-    case 'directClick':
-      return directClick(message, sender);
     case 'reportPlayers': {
       if (senderTabId < 0) return { ok: false };
       const gen = await getTabGen(senderTabId);

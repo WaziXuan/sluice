@@ -29,6 +29,11 @@ const server = createServer((req, res) => {
     res.setHeader('Content-Disposition', 'attachment; filename="file.zip"');
     return res.end(Buffer.alloc(3 << 20, 7));
   }
+  if (req.url.startsWith('/ref.zip')) {
+    if (req.headers.referer !== `${site}/`) { res.writeHead(403); return res.end(); }
+    res.setHeader('Content-Type', 'application/zip');
+    return res.end(Buffer.alloc(3 << 20, 8));
+  }
   if (req.url.startsWith('/list.m3u8')) {
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST\n');
@@ -45,7 +50,7 @@ const server = createServer((req, res) => {
   if (req.url.startsWith('/inner')) {
     return res.end('<body style="margin:0"><video muted autoplay loop width="480" height="300" src="/clip.mp4"></video>');
   }
-  return res.end('<title>Test page</title><a id="get" href="/file?n=1">get</a>');
+  return res.end('<title>Test page</title><a id="get" href="/file?n=1">get</a> <a id="ref" href="/ref.zip">ref</a>');
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const site = `http://127.0.0.1:${server.address().port}`;
@@ -62,7 +67,7 @@ const env = {
 mkdirSync(join(home, 'dl'));
 writeFileSync(join(home, 'settings.json'), JSON.stringify({
   version: 1,
-  settings: { download_dir: join(home, 'dl'), capture: 'direct', capture_min_bytes: 0, progress_window: false },
+  settings: { download_dir: join(home, 'dl'), capture: 'direct', progress_window: false },
 }));
 const daemon = app && spawn(app, ['--no-tray', '--no-window'], { env: { ...process.env, ...env }, stdio: 'ignore', windowsHide: true });
 if (daemon) await wait(1500);
@@ -158,6 +163,18 @@ try {
     });
     await until('card', () => b.run(page, `!!document.querySelector('sluice-feedback-host')`));
     assert.equal(existsSync(join(downloads, 'file.zip')), false);
+  });
+
+  // A real click: the page cannot fake the kind that the extension could act on.
+  const click = async (session, selector) => {
+    const [x, y] = await b.run(session, `(() => { const r = document.querySelector('${selector}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) await b.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 }, session);
+  };
+  await step('a site that checks where a click came from gets to see it', async () => {
+    page = await open(`${site}/`);
+    await wait(300);
+    await click(page, '#ref');
+    await until('file', () => existsSync(join(app ? join(home, 'dl') : downloads, 'ref.zip')));
   });
 } catch (e) {
   failed += 1;

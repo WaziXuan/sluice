@@ -108,25 +108,6 @@
   window.addEventListener('click', reportAlt, true);
   window.addEventListener('auxclick', reportAlt, true);
 
-  // Only trusted clicks can mint a ticket. The page cannot access this
-  // extension's isolated world or supply an address in a runtime message.
-  const clicks = new Map();
-  globalThis.__sluiceTakeClick = (ticket) => {
-    const entry = clicks.get(ticket);
-    clicks.delete(ticket);
-    return entry || null;
-  };
-  let directEnabled = false;
-  let revision = 0;
-  function refreshConsent() {
-    if (embedded) return;
-    const current = ++revision;
-    directEnabled = false;
-    clicks.clear();
-    send({ type: 'consent' }).then((r) => {
-      if (current === revision) directEnabled = !!r?.allowed;
-    });
-  }
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.floating) {
       floating = changes.floating.newValue === true;
@@ -136,42 +117,8 @@
       updateVisibility();
     }
     if (area === 'local' && changes.hiddenSites) refreshState();
-    if (area === 'local' && changes.consent) {
-      refreshState();
-      refreshConsent();
-    }
+    if (area === 'local' && changes.consent) refreshState();
   });
-  refreshConsent();
-
-  window.addEventListener('click', async (event) => {
-    if (!directEnabled || !event.isTrusted || !event.cancelable || event.defaultPrevented
-      || event.button !== 0 || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey
-      || chrome.extension?.inIncognitoContext || window !== window.top || !chrome.runtime.id) return;
-    const link = event.composedPath().find((node) => node instanceof HTMLAnchorElement);
-    if (!link || !link.isConnected || link.closest?.('form')
-      || ['onclick', 'ping', 'referrerpolicy', 'download', 'data-method', 'data-turbo-method']
-        .some((attribute) => link.hasAttribute(attribute))
-      || link.download || link.relList.contains('noreferrer')
-      || !['', '_self', '_blank'].includes(link.target.toLowerCase())) return;
-    let target;
-    try { target = new URL(link.href); } catch { return; }
-    if (!/^https?:$/.test(target.protocol) || target.username || target.password || target.hash
-      || (location.protocol === 'https:' && target.protocol !== 'https:')
-      || !/\.(?:iso|zip|7z|rar|tar|gz|bz2|xz|zst|dmg|deb|rpm|msi|exe|apk)$/i.test(target.pathname)) return;
-    const ticket = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-      (b) => b.toString(16).padStart(2, '0')).join('');
-    const original = link.cloneNode(false);
-    original.href = target.href;
-    const referrer = link.relList.contains('noreferrer') || document.referrerPolicy === 'no-referrer'
-      ? '' : location.origin + '/';
-    clicks.set(ticket, { url: target.href, referrer });
-    event.preventDefault();
-    const result = await send({ type: 'directClick', ticket });
-    clicks.delete(ticket);
-    // Worker unreachable, extension reloaded or Chrome refused downloads.download.
-    // A detached anchor uses the original navigation without repeating page handlers.
-    if (!result?.ok) original.click();
-  }, false);
 
   // --- playing state ----------------------------------------------------------
 

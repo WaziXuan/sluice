@@ -1,7 +1,6 @@
 // The service worker with a stand-in for chrome.*: nothing happens before the user agrees.
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { webcrypto } from 'node:crypto';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -120,113 +119,26 @@ test('agreeing turns it on and taking it back clears what was noted', async () =
   assert.deepEqual(calls.cancelled, [2]);
 });
 
-test('verified top-level clicks hand off directly; missing host falls back once without recapture', async () => {
-  await ask({type:'setConsent',allowed:true}, welcome);
-  const url='https://cdn.test/disk.iso';
-  const sender={...script,frameId:0,documentId:'doc-7'};
-  const message={type:'directClick',ticket:'1'.repeat(32)};
-  const fallback=[];
-  const start=calls.sent.length;
-  chrome.scripting={executeScript:async ({target,world})=>{
-    assert.deepEqual(target,{tabId:7,documentIds:['doc-7']});
-    assert.equal(world,'ISOLATED');
-    return [{result:{url,referrer:'https://site.test/'}}];
-  }};
-  chrome.downloads.download=async ({url})=>{fallback.push(url);return 101};
-  await ask({...message,url},sender);
-  await ask(message,{...sender,frameId:2});
-  await ask(message,{...sender,tab:{...page,incognito:true}});
-  assert.equal(calls.sent.length,start);
-  assert.equal((await ask(message,sender)).ok,true);
-  assert.equal(calls.sent.length,start+1);
-  assert.equal(calls.sent.at(-1).capture.explicit,false);
-  assert.deepEqual(fallback,[]);
-  const normal=chrome.runtime.connectNative;
-  chrome.runtime.connectNative=()=>{throw Error('not installed')};
-  assert.equal((await ask(message,sender)).ok,true);
-  assert.deepEqual(fallback,[url]);
-  chrome.runtime.connectNative=normal;
-  listeners.download({...download(101),byExtensionId:'self'});
-  await settle();
-  assert.equal(calls.sent.length,start+1);
-  await ask({type:'setConsent',allowed:false},welcome);
-  await ask(message,sender);
-  assert.equal(calls.sent.length,start+1);
-});
-test('real content script hands off trusted clicks once and replays only when unreachable', async () => {
-  await ask({ type: 'setConsent', allowed: true }, welcome);
-  const sender = { ...script, frameId: 0, documentId: 'doc-7' };
-  const url = 'https://cdn.test/ubuntu-arm64.iso?mirror=1';
-  let click, changed, message, offline = false;
-  let prevented = 0, replayed = 0;
-  const win = { addEventListener(name, fn, capture) {
-    if (name === 'click' && !capture) click = fn;
-  } };
+test('a click on a file link stays with the page, so Chrome sends its Referer', async () => {
+  const added = [];
+  const win = { addEventListener(name, fn) { added.push([name, fn]); } };
   win.top = win;
-  class Anchor {
-    href = url;
-    isConnected = true;
-    target = '';
-    relList = { contains: () => false };
-    hasAttribute(name) { return this.attributes?.includes(name) ?? false; }
-    closest(selector) { return selector === 'form' && this.inForm ? {} : null; }
-    cloneNode() { return { click() { replayed++; } }; }
-  }
-  const context = {
+  runInNewContext(readFileSync(new URL('../content/content.js', import.meta.url), 'utf8'), {
     window: win, document: { readyState: 'loading', addEventListener() {} },
-    HTMLAnchorElement: Anchor, location: new URL(page.url), URL, crypto: webcrypto,
     chrome: {
-      runtime: { id: 'self', sendMessage(m) {
-        if (m.type === 'directClick') message = m;
-        if (offline) throw Error('unreachable');
-        return ask(m, sender);
-      } },
-      storage: { onChanged: { addListener(fn) { changed = fn; } } },
+      runtime: { id: 'self', sendMessage: async () => ({ allowed: true }) },
+      storage: { onChanged: { addListener() {} } },
     },
-  };
-  runInNewContext(readFileSync(new URL('../content/content.js', import.meta.url), 'utf8'), context);
-  let consumed;
-  chrome.scripting.executeScript = async ({ args }) => {
-    consumed = context.__sluiceTakeClick(args[0]);
-    return [{ result: consumed }];
-  };
-  const event = {
-    isTrusted: true, cancelable: true, button: 0, composedPath: () => [new Anchor()],
-    preventDefault() { prevented++; },
-  };
+  });
   await settle();
-  const start = calls.sent.length;
-  for (const anchor of [
-    { attributes: ['download'], download: '' },
-    { inForm: true },
-    { attributes: ['data-method'], dataset: { method: 'post' } },
-    { href: 'blob:https://site.test/file.iso' },
-    { href: 'data:application/octet-stream,bytes' },
-  ]) {
-    const link = Object.assign(new Anchor(), anchor);
-    const result = await click({ ...event, composedPath: () => [link] });
-    assert.equal(result, undefined);
-  }
-  assert.deepEqual([prevented, replayed, calls.sent.length], [0, 0, start]);
-  for (const patch of [{ altKey: true }, { ctrlKey: true }, { button: 1 }, { isTrusted: false },
-    { defaultPrevented: true }, { composedPath: () => [Object.assign(new Anchor(), { href: page.url })] }]) {
-    await click({ ...event, ...patch });
+  let prevented = 0;
+  for (const [name, fn] of added) {
+    if (name === 'click') {
+      fn({ isTrusted: true, cancelable: true, button: 0, preventDefault() { prevented += 1; },
+        composedPath: () => [{ href: 'https://cdn.test/a.zip' }] });
+    }
   }
   assert.equal(prevented, 0);
-  await click(event);
-  assert.equal(consumed.url, url);
-  assert.deepEqual(Object.keys(message).sort(), ['ticket', 'type']);
-  assert.equal(context.__sluiceTakeClick(message.ticket), null);
-  assert.equal(calls.sent.length, start + 1);
-  assert.equal(calls.sent.at(-1).capture.request.url, url);
-  assert.deepEqual([prevented, replayed], [1, 0]);
-  offline = true;
-  await click(event);
-  assert.deepEqual([prevented, replayed], [2, 1]);
-  await ask({ type: 'setConsent', allowed: false }, welcome);
-  changed({ consent: {} }, 'local');
-  await click(event);
-  assert.deepEqual([prevented, replayed], [2, 1]);
 });
 
 test('attachment response restores UI on both outcomes and cleans only accepted items', async () => {

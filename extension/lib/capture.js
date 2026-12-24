@@ -54,9 +54,7 @@ export function decideCapture(item, ctx = {}) {
 }
 
 /**
- * The site-rule landing for one automatic capture. Both automatic takeover
- * paths (the direct-link early path and `onCreated`) call this same function
- * so they can never disagree and take a download over twice after a bypass.
+ * The site-rule landing for one automatic capture.
  *
  * Decision order: authorization and safety limits (already checked by
  * `decideCapture`) -> Alt one-time bypass -> global off or temporary pause ->
@@ -223,7 +221,7 @@ export async function runCapture(item, ctx, io) {
   return { taken: true, reason: 'accept', canceled: true };
 }
 
-// Keep navigable formats (pages, PDF, media) on the browser's normal path.
+// Files Chrome never opens as a page, unlike PDF and media.
 export function directFile(value) {
   try {
     const url = new URL(value);
