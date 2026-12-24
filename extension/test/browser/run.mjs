@@ -54,6 +54,12 @@ const server = createServer((req, res) => {
   if (req.url.startsWith('/two')) {
     return res.end('<video muted autoplay loop width="480" height="300" src="/clip.mp4"></video><video muted preload="auto" width="200" src="/clip.mp4?other=1"></video>');
   }
+  if (req.url.startsWith('/player')) {
+    return res.end(`<body style="margin:0"><my-player style="display:block;width:480px;margin-left:100px;overflow:hidden"></my-player><script>
+      customElements.define('my-player', class extends HTMLElement { connectedCallback() {
+        this.attachShadow({ mode: location.search.slice(1) }).innerHTML = '<div><video muted autoplay loop width="480" height="300" src="/clip.mp4"></video></div>';
+      } })</script>`);
+  }
   if (req.url.startsWith('/outer')) {
     // Another site as far as Chrome is concerned, so the frame gets a process of its own.
     return res.end(`<title>Outer</title><iframe id="f" width="500" height="320" src="${site.replace('127.0.0.1', 'localhost')}/inner"></iframe>`);
@@ -170,6 +176,16 @@ try {
     await b.run(page, `document.querySelectorAll('video').forEach((v) => v.pause())`);
     await wait(400);
     await popupList(`${site}/two`, (s) => s.current.length === 1);
+  });
+
+  await step('a player that hides its parts gets the button too', async () => {
+    await b.run(worker, `chrome.storage.local.set({ floating: true })`);
+    for (const mode of ['open', 'closed']) {
+      page = await open(`${site}/player?${mode}`);
+      await until(`button, ${mode}`, () => b.run(page, `document.getElementById('sluice-page-button-host')?.style.display === 'block'`));
+      await popupList(`${site}/player?${mode}`, (s) => s.current.length === 1);
+      assert.equal(await b.run(page, `document.getElementById('sluice-page-button-host').getBoundingClientRect().left`), 110);
+    }
   });
 
   await step('a video in an embedded page gets its button, which downloads that video', async () => {

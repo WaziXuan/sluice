@@ -172,6 +172,7 @@ test('content script follows the largest visible playing video, pins an open men
   const env = {
     window: win, document: doc,
     requestAnimationFrame(fn) { frame = fn; return 1; },
+    setTimeout: () => 1,
     ResizeObserver: class { observe() {} unobserve() {} },
     MutationObserver: class { observe() {} },
     chrome: {

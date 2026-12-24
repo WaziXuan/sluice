@@ -70,11 +70,12 @@
   }
 
   let observing = false;
+  let observer = null;
   function observeDom() {
     if (observing) return;
     observing = true;
     scanMedia(document);
-    const mo = new MutationObserver((mutations) => {
+    observer = new MutationObserver((mutations) => {
       let removed = false;
       for (const video of players) {
         if (!video.isConnected) {
@@ -94,7 +95,52 @@
         }
       }
     });
-    mo.observe(document.documentElement || document, { childList: true, subtree: true });
+    observer.observe(document.documentElement || document, { childList: true, subtree: true });
+  }
+
+  // --- players inside a shadow root -------------------------------------------
+
+  const MEDIA_EVENTS = ['play', 'playing', 'pause', 'ended', 'emptied'];
+  const SEARCH_PAUSE_MS = 2000;
+  const openedRoots = new WeakSet();
+  let searchTimer = 0;
+  let searchedAt = 0;
+
+  function shadowRootOf(node) {
+    if (node.shadowRoot) return node.shadowRoot;
+    // A closed root is found this way too. Only elements a page defines itself are worth asking about.
+    return node.localName.includes('-') ? chrome.dom?.openOrClosedShadowRoot?.(node) ?? null : null;
+  }
+
+  /** Media events stay inside a shadow root, so listen in each one that holds a video. */
+  function openRoots(from) {
+    for (const node of from.querySelectorAll('*')) {
+      const root = shadowRootOf(node);
+      if (!root) continue;
+      openRoots(root);
+      if (openedRoots.has(root) || !root.querySelector('video, audio')) continue;
+      openedRoots.add(root);
+      observeDom();
+      root.addEventListener('encrypted', onEncrypted, true);
+      for (const event of MEDIA_EVENTS) root.addEventListener(event, onMediaStateChange, true);
+      observer.observe(root, { childList: true, subtree: true });
+      scanMedia(root);
+    }
+  }
+
+  /** A file was found but no player is known: look for one where the page keeps it apart. */
+  function searchRoots() {
+    if (players.size || searchTimer) return;
+    searchTimer = setTimeout(() => {
+      searchTimer = 0;
+      searchedAt = Date.now();
+      if (players.size) return;
+      openRoots(document);
+      if (!players.size) return;
+      updateVisibility();
+      reportPlayers();
+      refreshState();
+    }, Math.max(0, searchedAt + SEARCH_PAUSE_MS - Date.now()));
   }
 
   // --- Alt+click --------------------------------------------------------------
@@ -258,8 +304,8 @@
     if (!video.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
     const { left, right, top, bottom } = video.getBoundingClientRect();
     const rect = { left, right, top, bottom };
-    for (let parent = video.parentElement; parent && parent !== document.documentElement;
-      parent = parent.parentElement) {
+    const around = (node) => node.assignedSlot || node.parentElement || node.getRootNode?.().host;
+    for (let parent = around(video); parent && parent !== document.documentElement; parent = around(parent)) {
       const style = getComputedStyle(parent);
       if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
       const clip = parent.getBoundingClientRect();
@@ -720,6 +766,7 @@
     entries = Array.isArray(state.entries) ? state.entries : [];
     buttonHidden = state.hidden === true;
     refused = state.needsConsent === true;
+    if (entries.length) searchRoots();
     updateVisibility();
     render();
   }
@@ -727,6 +774,7 @@
   function onRuntimeMessage(message) {
     if (!message || typeof message !== 'object') return;
     if (message.type === 'entriesChanged' || message.type === 'refresh') {
+      if (embedded) searchRoots();
       refreshState();
     }
   }
@@ -765,7 +813,7 @@
     document.addEventListener('keydown', (event) => {
       if (panelOpen && event.key === 'Escape') dismiss(true);
     }, true);
-    for (const event of ['play', 'playing', 'pause', 'ended', 'emptied']) {
+    for (const event of MEDIA_EVENTS) {
       document.addEventListener(event, onMediaStateChange, true);
     }
     await refreshState();
