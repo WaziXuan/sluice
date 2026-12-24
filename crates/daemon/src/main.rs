@@ -8,6 +8,7 @@ mod daemon;
 mod factory;
 mod hand_over;
 mod host_file;
+mod journal;
 mod launcher;
 mod logs;
 mod motw;

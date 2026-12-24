@@ -111,48 +111,37 @@ mod request {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sluice_core::{Error, ErrorKind};
-
-    fn task(id: u64, state: &str, waits: bool) -> TaskView {
-        let mut task = serde_json::json!({
-            "id": id, "kind": "http", "url": "http://127.0.0.1/a", "dir": "", "file_name": "a",
-            "state": state, "total": null, "done": 0, "bytes_per_sec": 0,
-            "eta_secs": null, "connections": 1, "speed_limit": 0, "resumable": true,
-            "pieces": [], "variants": [], "created_unix": 0, "finished_unix": null,
-        });
-        if waits {
-            let error = Error::new(ErrorKind::Network, "gone");
-            task["retry"] = serde_json::json!({ "at_unix": 1, "error": error });
-        }
-        serde_json::from_value(task).expect("task")
-    }
+    use crate::journal::tests::{task, waiting};
+    use sluice_core::TaskState::{
+        AwaitingConfirm, Done, Merging, Paused, Probing, Queued, Running,
+    };
 
     #[test]
     fn only_a_download_at_work_needs_the_computer() {
-        for state in ["probing", "running", "merging"] {
-            assert!(needs_the_computer(&task(1, state, false)), "{state}");
+        for state in [Probing, Running, Merging] {
+            assert!(needs_the_computer(&task(1, state)));
         }
-        for state in ["queued", "paused", "awaiting_confirm", "done"] {
-            assert!(!needs_the_computer(&task(1, state, false)), "{state}");
+        for state in [Queued, Paused, AwaitingConfirm, Done] {
+            assert!(!needs_the_computer(&task(1, state)));
         }
-        assert!(!needs_the_computer(&task(1, "queued", true)));
+        assert!(!needs_the_computer(&waiting(1)));
     }
 
     #[test]
     fn the_request_lives_as_long_as_the_last_download() {
         let mut awake = Awake::default();
-        awake.see(&task(1, "running", false));
-        awake.see(&task(2, "running", false));
+        awake.see(&task(1, Running));
+        awake.see(&task(2, Running));
         assert_eq!(awake.request.is_some(), cfg!(windows));
-        awake.see(&task(1, "done", false));
+        awake.see(&task(1, Done));
         assert_eq!(awake.request.is_some(), cfg!(windows));
-        awake.see(&task(2, "queued", true));
+        awake.see(&waiting(2));
         assert!(awake.request.is_none());
-        awake.see(&task(2, "running", false));
+        awake.see(&task(2, Running));
         awake.forget(TaskId(2));
         assert!(awake.request.is_none());
-        awake.see(&task(3, "running", false));
-        awake.see_all(&[task(4, "paused", false)]);
+        awake.see(&task(3, Running));
+        awake.see_all(&[task(4, Paused)]);
         assert!(awake.request.is_none());
     }
 }

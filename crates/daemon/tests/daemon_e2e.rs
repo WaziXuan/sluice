@@ -1266,6 +1266,23 @@ async fn logs_are_written_under_the_home_folder_without_query_strings() {
         "query string leaked into the log: {text}"
     );
     assert!(!text.to_lowercase().contains("cookie"));
+    assert!(text.contains(concat!("starting: version ", env!("CARGO_PKG_VERSION"))));
+    assert!(
+        text.contains("task 1: new, Http from 127.0.0.1, "),
+        "{text}"
+    );
+    assert!(text.contains("task 1: running"), "{text}");
+    assert!(!text.contains("/q/"), "{text}");
+    for _ in 0..50 {
+        // The line comes from the same event as the state above, but a moment later.
+        if fs::read_to_string(&log_file).is_ok_and(|text| text.contains("task 1: done, 1024 bytes"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = fs::read_to_string(&log_file).expect("log file");
+    assert!(text.contains("task 1: done, 1024 bytes"), "{text}");
     for entry in fs::read_dir(home.logs()).expect("logs dir") {
         let entry = entry.expect("entry");
         let size = entry.metadata().expect("meta").len();

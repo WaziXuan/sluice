@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::args::Args;
 use crate::awake::Awake;
+use crate::journal::Journal;
 use crate::launcher::WindowLauncher;
 use crate::logs::Log;
 use crate::ndm::{self, Bridge};
@@ -126,7 +127,8 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
     };
     let ffmpeg = crate::tools::find_ffmpeg(exe_dir.as_deref());
     log.info(&format!(
-        "starting: ffmpeg {}",
+        "starting: version {}, ffmpeg {}",
+        crate::update::VERSION,
         if ffmpeg.is_some() {
             "found next to the daemon or in PATH"
         } else {
@@ -360,7 +362,9 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
         // and seed `finished_seen` with already-Done tasks so we do not re-notify them.
         if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
             state.awake.see_all(&tasks);
+            log.info(&format!("{} tasks from before", tasks.len()));
             for task in tasks {
+                state.journal.known(&task);
                 match &task.state {
                     TaskState::Done => {
                         state.finished_seen.insert(task.id);
@@ -381,7 +385,9 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
                 Ok(Event::Removed { id }) => {
                     state.confirm_opened.remove(&id);
                     state.finished_seen.remove(&id);
+                    state.under_way.remove(&id);
                     state.awake.forget(id);
+                    log.info(&state.journal.removed(id));
                 }
                 Ok(Event::Settings { settings }) => {
                     live.apply(&settings);
@@ -611,6 +617,7 @@ struct WatchState {
     /// Tasks that were on their way this session, so that their failure is news.
     under_way: HashSet<TaskId>,
     awake: Awake,
+    journal: Journal,
 }
 
 fn handle_task_event(
@@ -620,13 +627,15 @@ fn handle_task_event(
     state: &mut WatchState,
     live: &Live,
 ) {
+    if let Some(line) = state.journal.line(&task) {
+        log.info(&line);
+    }
     if task.state.is_active() {
         state.under_way.insert(task.id);
     }
     match &task.state {
         TaskState::AwaitingConfirm => {
             if state.confirm_opened.insert(task.id) {
-                log.info(&format!("task {} is waiting for confirmation", task.id));
                 windows.confirm(task.id);
             }
         }
@@ -650,7 +659,6 @@ fn handle_task_event(
         TaskState::Failed { error } => {
             state.confirm_opened.remove(&task.id);
             if state.under_way.remove(&task.id) {
-                log.info(&format!("task {} failed: {:?}", task.id, error.kind));
                 if !live.progress.shows(task.id) {
                     let notify = live.notify_done.load(Ordering::SeqCst);
                     let body = format!("{}\n{}", task.file_name, error.message);
