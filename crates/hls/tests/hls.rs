@@ -3023,3 +3023,115 @@ async fn sound_with_tags_and_ac3_are_joined_and_h265_is_marked() {
     );
     assert_eq!(std::fs::read(outcome.path).expect("read"), bare);
 }
+
+/// Like the client of the daemon: redirects are left to the engine.
+fn plain_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+}
+
+#[tokio::test]
+async fn private_headers_stay_on_the_host_of_the_playlist() {
+    let server = TestServer::start().await;
+    let elsewhere = |path: &str| server.url(path).replace("127.0.0.1", "localhost");
+    server.set("/near.ts", route(pattern(500, 1)));
+    server.set("/far.ts", route(pattern(500, 2)));
+    server.set("/behind.ts", route(pattern(500, 3)));
+    let away = Route {
+        status: 302,
+        redirect_to: Some(elsewhere("/behind.ts")),
+        ..Route::default()
+    };
+    server.set("/away.ts", away);
+    server.set(
+        "/h.m3u8",
+        route(format!(
+            "#EXTM3U\n#EXTINF:1,\nnear.ts\n#EXTINF:1,\n{}\n#EXTINF:1,\naway.ts\n#EXT-X-ENDLIST\n",
+            elsewhere("/far.ts")
+        )),
+    );
+    let private = ["Cookie", "Authorization", "X-Token", "Api-Key"];
+    let mut headers: Vec<_> = private.iter().map(|name| (*name, "secret")).collect();
+    headers.push(("Referer", "https://page.test/"));
+    let dir = tempfile::tempdir().expect("dir");
+    let url = server.url("/h.m3u8");
+    let job = make_job(&url, headers, dir.path(), "v.mp4", 1, false, None, None);
+    let hls = HlsEngine::new(plain_client().build().expect("client"), None);
+    run_job(&hls, job, job_context(None)).await.expect("run");
+    let seen = server.seen();
+    for (path, at_home) in [
+        ("/h.m3u8", true),
+        ("/near.ts", true),
+        ("/away.ts", true),
+        ("/far.ts", false),
+        ("/behind.ts", false),
+    ] {
+        let request = seen.iter().find(|r| r.path == path).expect(path);
+        let has = |name: &str| {
+            request
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(name))
+        };
+        assert!(has("Referer"), "{path}");
+        for name in private {
+            assert_eq!(has(name), at_home, "{path} {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_playlist_from_the_internet_asks_nothing_at_home() {
+    let server = TestServer::start().await;
+    let home = server.url("/router.ts");
+    let port = home.split([':', '/']).nth(4).expect("port").to_string();
+    let public = |path: &str| format!("http://video.example.com:{port}{path}");
+    server.set("/router.ts", route(pattern(500, 1)));
+    server.set("/s.ts", route(pattern(500, 2)));
+    let to_home = Route {
+        status: 302,
+        redirect_to: Some(home.clone()),
+        ..Route::default()
+    };
+    server.set("/turn.ts", to_home);
+    let media = |piece: &str, before: &str| {
+        route(format!(
+            "#EXTM3U\n{before}#EXTINF:1,\n{piece}\n#EXT-X-ENDLIST\n"
+        ))
+    };
+    server.set("/piece.m3u8", media(&home, ""));
+    server.set("/turn.m3u8", media("turn.ts", ""));
+    let key = format!("#EXT-X-KEY:METHOD=AES-128,URI=\"{home}\"\n");
+    server.set("/key.m3u8", media("s.ts", &key));
+    let map = format!("#EXT-X-MAP:URI=\"{home}\"\n");
+    server.set("/map.m3u8", media("s.ts", &map));
+    let master = format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n{home}\n");
+    server.set("/master.m3u8", route(master));
+    let address = home
+        .split('/')
+        .nth(2)
+        .expect("host")
+        .parse()
+        .expect("address");
+    let client = plain_client().resolve("video.example.com", address).build();
+    let hls = HlsEngine::new(client.expect("client"), None);
+    for list in ["piece", "turn", "key", "map", "master"] {
+        let dir = tempfile::tempdir().expect("dir");
+        let url = public(&format!("/{list}.m3u8"));
+        let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, None, None);
+        let error = run_job(&hls, job, job_context(None)).await.unwrap_err();
+        assert_eq!(
+            error.kind,
+            ErrorKind::InvalidInput,
+            "{list} {}",
+            error.message
+        );
+    }
+    assert!(!server.seen().iter().any(|r| r.path == "/router.ts"));
+    // The same playlist at home may.
+    let dir = tempfile::tempdir().expect("dir");
+    let url = server.url("/turn.m3u8");
+    let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, None, None);
+    run_job(&hls, job, job_context(None))
+        .await
+        .expect("at home");
+}

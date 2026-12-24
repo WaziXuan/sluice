@@ -1254,12 +1254,11 @@ async fn fetch_piece_once(
     }
     let response = tokio::select! {
         _ = shared.cancel.cancelled() => return Err(fail(cancelled_error(), false)),
-        result = shared.client.get(url.clone()).headers(map).send() => result,
+        result = fetch::open(&shared.client, url, &map) => result,
     };
     let response = match response {
         Ok(response) => response,
-        Err(e) => {
-            let error = map_reqwest_error(e, safe);
+        Err(error) => {
             let retryable = error.retryable();
             return Err(fail(error, retryable));
         }

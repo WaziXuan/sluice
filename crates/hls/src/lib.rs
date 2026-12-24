@@ -5,6 +5,7 @@ mod crypto;
 mod fetch;
 mod inspect;
 mod join;
+mod local;
 mod playlist;
 mod probe;
 mod run;

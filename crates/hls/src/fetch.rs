@@ -14,7 +14,7 @@ use sluice_core::{Error, ErrorKind, RequestSpec, Result};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::playlist::MAX_PLAYLIST_BYTES;
+use crate::{local, playlist::MAX_PLAYLIST_BYTES};
 
 /// Generic desktop browser UA; carries no information about this machine.
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -118,13 +118,6 @@ pub fn origin_of(request: &RequestSpec) -> Result<(Url, Vec<(String, String)>)> 
     Ok((url, headers))
 }
 
-pub fn is_sensitive_header(name: &str) -> bool {
-    matches!(
-        name,
-        "cookie" | "cookie2" | "authorization" | "proxy-authorization"
-    )
-}
-
 fn is_hop_by_hop_header(name: &str) -> bool {
     matches!(
         name,
@@ -143,8 +136,8 @@ fn is_hop_by_hop_header(name: &str) -> bool {
     )
 }
 
-/// Cookie and Authorization go only to the playlist's own host; an https to
-/// http downgrade on the same host does not get them either.
+/// Cookie, Authorization and unknown headers go only to the playlist's own host; an https
+/// to http downgrade on the same host does not get them either.
 pub fn same_host_for_secrets(origin: &Url, target: &Url) -> bool {
     let (Some(oh), Some(th)) = (origin.host_str(), target.host_str()) else {
         return false;
@@ -152,15 +145,22 @@ pub fn same_host_for_secrets(origin: &Url, target: &Url) -> bool {
     if !oh.eq_ignore_ascii_case(th) {
         return false;
     }
+    // The same site, now encrypted.
+    let is_upgrade = (origin.scheme(), target.scheme()) == ("http", "https")
+        && origin.port().is_none()
+        && target.port().is_none();
+    if is_upgrade {
+        return true;
+    }
     if origin.port_or_known_default() != target.port_or_known_default() {
         return false;
     }
     !(origin.scheme() == "https" && target.scheme() == "http")
 }
 
-/// Turns the browser's headers into the ones for one request. Cookie and
-/// Authorization are kept only when `origin` allows it; Referer and User-Agent
-/// may go anywhere. Headers the engine controls itself are dropped.
+/// Turns the browser's headers into the ones for one request. Those that may hold a
+/// sign-in are kept only when `origin` allows it; Referer and User-Agent may go
+/// anywhere. Headers the engine controls itself are dropped.
 pub fn build_headers(
     spec: &[(String, String)],
     target: &Url,
@@ -176,7 +176,7 @@ pub fn build_headers(
         if is_hop_by_hop_header(&lower) {
             continue;
         }
-        if is_sensitive_header(&lower) && !allow_secrets {
+        if !allow_secrets && !sluice_core::headers::travels(name) {
             continue;
         }
         if lower == "user-agent" {
@@ -424,7 +424,55 @@ where
     }
 }
 
-/// One request; anything but a success is an error.
+const MAX_REDIRECTS: usize = 10;
+
+/// One request. Follows redirects itself when the client does not: headers that may hold
+/// a sign-in stay on their host, and no public address leads into the home network.
+pub async fn open(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &HeaderMap,
+) -> Result<reqwest::Response> {
+    let safe = safe_url_of(url);
+    let (mut url, mut headers) = (url.clone(), headers.clone());
+    for _ in 0..=MAX_REDIRECTS {
+        let request = client.get(url.clone()).headers(headers.clone());
+        let response = request.send().await;
+        let response = response.map_err(|e| map_reqwest_error(e, &safe))?;
+        let from = response.url().clone();
+        let Some(next) = redirect_target(&response, &from) else {
+            return Ok(response);
+        };
+        local::check(&from, &next)?;
+        if !same_host_for_secrets(&from, &next) {
+            let names: Vec<HeaderName> = headers.keys().cloned().collect();
+            for name in names {
+                if !sluice_core::headers::travels(name.as_str()) {
+                    headers.remove(name);
+                }
+            }
+        }
+        url = next;
+    }
+    Err(Error::new(
+        ErrorKind::InvalidInput,
+        format!("无法获取 {safe}：跳转次数过多"),
+    ))
+}
+
+/// Where a redirect leads, unless it gives up encryption; that one counts as a refusal.
+fn redirect_target(response: &reqwest::Response, from: &Url) -> Option<Url> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let next = from
+        .join(&header_string(response.headers(), "location")?)
+        .ok()?;
+    let is_allowed = next.scheme() == "https" || next.scheme() == "http" && from.scheme() == "http";
+    is_allowed.then_some(next)
+}
+
+/// Like `open`, but anything but a success is an error.
 async fn send(
     client: &reqwest::Client,
     url: &Url,
@@ -432,7 +480,7 @@ async fn send(
     safe: &str,
     cancel: Option<&CancellationToken>,
 ) -> std::result::Result<reqwest::Response, AttemptFail> {
-    let send = client.get(url.clone()).headers(headers.clone()).send();
+    let send = open(client, url, headers);
     let resp = match cancel {
         Some(token) => tokio::select! {
             _ = token.cancelled() => return Err(AttemptFail::cancelled()),
@@ -440,7 +488,11 @@ async fn send(
         },
         None => send.await,
     };
-    let resp = resp.map_err(|e| AttemptFail::from_reqwest(e, safe))?;
+    let resp = resp.map_err(|error| AttemptFail {
+        retryable: error.retryable(),
+        error,
+        retry_after: None,
+    })?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
         return Ok(resp);

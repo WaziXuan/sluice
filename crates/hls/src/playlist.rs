@@ -2,7 +2,7 @@
 //! Untrusted input: unknown tags are ignored, malformed attributes tolerated,
 //! never panics.
 
-use crate::fetch::safe_url_of;
+use crate::{fetch::safe_url_of, local};
 use std::collections::HashMap;
 
 use sluice_core::{Error, ErrorKind, Result, Variant};
@@ -344,9 +344,18 @@ pub fn parse(body: &[u8], base: &Url) -> Result<Playlist> {
         .iter()
         .any(|line| line.starts_with("#EXT-X-STREAM-INF"))
     {
-        parse_master(&rest, base).map(Playlist::Master)
+        let master = parse_master(&rest, base)?;
+        let sounds = master.media.iter().filter_map(|entry| entry.uri.as_ref());
+        let mut named = master.variants.iter().map(|v| &v.uri).chain(sounds);
+        named.try_for_each(|uri| local::check(base, uri))?;
+        Ok(Playlist::Master(master))
     } else {
-        parse_media(&rest, base).map(Playlist::Media)
+        let media = parse_media(&rest, base)?;
+        let others = media.maps.iter().map(|map| &map.uri);
+        let others = others.chain(media.keys.iter().map(|key| &key.uri));
+        let mut named = media.pieces.iter().map(|piece| &piece.uri).chain(others);
+        named.try_for_each(|uri| local::check(base, uri))?;
+        Ok(Playlist::Media(media))
     }
 }
 
