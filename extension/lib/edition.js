@@ -26,7 +26,7 @@ export async function addOptions(place, failed) {
   input.setAttribute('role', 'switch');
   row.append(label, input);
   const note = document.createElement('p');
-  note.className = 'site-hint';
+  note.className = 'site-hint edition-note';
   note.textContent = zh ? '只下载你有权保存的内容。不保证能下载，刷新网页后生效。' : 'Only download what you have the right to save. It may not work. Reload the page after a change.';
   place.append(row, note);
   input.checked = await allowsYouTube();
