@@ -309,7 +309,7 @@ pub async fn run(
     // Taken out of the joined file at the end; better to say now that it cannot be.
     let extract = job.request.sound_only() && !audio_only;
     let must_join = selected.audio.is_some()
-        || selected.video.changes_map()
+        || selected.video.needs_ffmpeg()
         || (audio_only && selected.video.is_fmp4());
     if (extract || must_join) && ffmpeg.is_none() {
         return Err(Error::needs_ffmpeg());

@@ -142,9 +142,12 @@ impl MediaPlaylist {
         self.pieces.iter().any(|piece| piece.map.is_some())
     }
 
-    /// Only ffmpeg can join pieces of different formats.
-    pub fn changes_map(&self) -> bool {
-        self.pieces.windows(2).any(|two| two[0].map != two[1].map)
+    /// Only ffmpeg can join pieces of different formats, or of fMP4 with a new time.
+    pub fn needs_ffmpeg(&self) -> bool {
+        let differ = |two: &[Piece]| {
+            two[0].map != two[1].map || two[1].map.is_some() && two[1].discontinuity
+        };
+        self.pieces.windows(2).any(differ)
     }
 
     /// Digest of what the playlist is made of: names, lengths, order and encryption of

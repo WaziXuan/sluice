@@ -38,15 +38,14 @@ pub struct StreamFiles {
 
 impl StreamFiles {
     fn changes_map(&self) -> bool {
-        let mut first: Option<Option<usize>> = None;
-        for piece in &self.pieces {
-            match first {
-                None => first = Some(piece.map),
-                Some(prev) if prev != piece.map => return true,
-                _ => {}
-            }
-        }
-        false
+        self.pieces.windows(2).any(|two| two[0].map != two[1].map)
+    }
+
+    /// The pieces, cut where the time or the format starts anew.
+    fn runs(&self) -> Vec<&[PieceFile]> {
+        self.pieces
+            .chunk_by(|a, b| !b.discontinuity && a.map == b.map)
+            .collect()
     }
 }
 
@@ -66,7 +65,7 @@ pub struct Produced {
 
 /// Joins the video stream (and optional separate audio stream). With
 /// `remux_mp4` and ffmpeg the result is an MP4 with `-c copy -movflags
-/// +faststart`; a failed remux of a plain .ts keeps the .ts.
+/// +faststart`; a failed remux keeps the plain concatenation.
 pub async fn join(
     part_dir: &Path,
     video: StreamFiles,
@@ -75,49 +74,32 @@ pub async fn join(
     remux_mp4: bool,
     cancel: &CancellationToken,
 ) -> Result<Produced> {
-    let needs_ffmpeg = audio.is_some()
-        || video.changes_map()
-        || audio.as_ref().is_some_and(StreamFiles::changes_map);
-    if needs_ffmpeg {
-        let ffmpeg = ffmpeg.ok_or_else(Error::needs_ffmpeg)?;
-        return join_with_ffmpeg(part_dir, &video, audio.as_ref(), ffmpeg, remux_mp4, cancel).await;
+    // Pieces of fMP4 whose time starts anew would lie on top of each other.
+    let must = audio.is_some() || video.changes_map() || video.is_fmp4 && video.runs().len() > 1;
+    if must && ffmpeg.is_none() {
+        return Err(Error::needs_ffmpeg());
     }
-
-    let joined = part_dir.join("joined.part");
-    if video.is_fmp4 {
-        let Some(init) = video.maps.first() else {
-            return Err(Error::new(ErrorKind::Internal, "无法合并：缺少初始化段"));
-        };
-        let mut files = Vec::with_capacity(1 + video.pieces.len());
-        files.push(init.clone());
-        files.extend(video.pieces.iter().map(|p| p.file.clone()));
-        concat_files(&files, &joined, cancel).await?;
-        if remux_mp4 && let Some(ffmpeg) = ffmpeg {
-            let out = part_dir.join("remux.out");
-            let args = remux_args(&joined, &out, "mp4");
-            match run_ffmpeg(ffmpeg, &args, part_dir, cancel).await {
-                Ok(()) if output_ready(&out).await => {
-                    let _ = tokio::fs::remove_file(&joined).await;
-                    return Ok(Produced {
-                        file: out,
-                        ext: "mp4",
-                    });
-                }
-                Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
-                _ => {
-                    // Keep the plain concatenation: it is already a valid MP4.
-                    let _ = tokio::fs::remove_file(&out).await;
-                }
-            }
+    if let Some(ffmpeg) = ffmpeg.filter(|_| must || remux_mp4) {
+        let joined = join_runs(part_dir, &video, audio.as_ref(), ffmpeg, remux_mp4, cancel).await;
+        match joined {
+            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            Err(_) => {}
+            joined => return joined,
         }
-        return Ok(Produced {
-            file: joined,
-            ext: "mp4",
-        });
+        if must {
+            let audio = audio.as_ref();
+            return join_with_ffmpeg(part_dir, &video, audio, ffmpeg, remux_mp4, cancel).await;
+        }
     }
 
-    // Plain MPEG-TS: concatenating the pieces in order is the standard join.
-    let files: Vec<PathBuf> = video.pieces.iter().map(|p| p.file.clone()).collect();
+    // Joining the pieces of MPEG-TS, or those of fMP4 behind their map, gives a valid file.
+    let joined = part_dir.join("joined.part");
+    let mut files = Vec::with_capacity(1 + video.pieces.len());
+    if video.is_fmp4 {
+        let init = video.maps.first();
+        files.push(init.ok_or_else(missing_map)?.clone());
+    }
+    files.extend(video.pieces.iter().map(|p| p.file.clone()));
     concat_files(&files, &joined, cancel).await?;
     if remux_mp4 && let Some(ffmpeg) = ffmpeg {
         let out = part_dir.join("remux.out");
@@ -132,15 +114,142 @@ pub async fn join(
             }
             Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
             _ => {
-                // Remux failed: keep the .ts and finish normally.
                 let _ = tokio::fs::remove_file(&out).await;
             }
         }
     }
     Ok(Produced {
         file: joined,
-        ext: "ts",
+        ext: if video.is_fmp4 { "mp4" } else { "ts" },
     })
+}
+
+fn missing_map() -> Error {
+    Error::new(ErrorKind::Internal, "无法合并：缺少初始化段")
+}
+
+/// Lets ffmpeg read the pieces where they are, one run after the other. Each run starts
+/// where the one before it ended, whatever the times in it say, and no joined copy is
+/// needed on the disk.
+async fn join_runs(
+    part_dir: &Path,
+    video: &StreamFiles,
+    audio: Option<&StreamFiles>,
+    ffmpeg: &Path,
+    remux_mp4: bool,
+    cancel: &CancellationToken,
+) -> Result<Produced> {
+    let mut args = quiet_args();
+    // Otherwise ffmpeg calls it a success when it had to stop in the middle.
+    args.push("-xerror".into());
+    let pictures = video.runs();
+    // Picture and sound are read apart, so that they need the same places to begin at.
+    let mut lengths = audio.and_then(|_| run_lengths(&pictures));
+    let list = write_runs(
+        part_dir,
+        "runs_video.txt",
+        video,
+        lengths.as_deref(),
+        cancel,
+    )
+    .await?;
+    runs_input(&mut args, &list);
+    if let Some(audio) = audio {
+        let sounds = audio.runs();
+        if sounds.len() != pictures.len() {
+            lengths = run_lengths(&sounds);
+        }
+        let files: Vec<_> = audio.pieces.iter().map(|p| p.file.clone()).collect();
+        let packed = match audio.is_fmp4 {
+            true => None,
+            false => concatenation_extension(&files, cancel).await?,
+        };
+        // Bare sound has no times but those in its tags, which only a playlist uses.
+        let is_bare = !audio.is_fmp4 && !starts_like_ts(&files).await?;
+        if sounds.len() == 1 && is_bare {
+            let list = write_local_playlist(part_dir, "local_audio.m3u8", audio, packed).await?;
+            input(&mut args, PIECE_FORMATS, &list);
+        } else {
+            let lengths = lengths.as_deref();
+            let list = write_runs(part_dir, "runs_audio.txt", audio, lengths, cancel).await?;
+            runs_input(&mut args, &list);
+        }
+        args.extend(["-map", "0:v:0", "-map", "1:a:0"].map(String::from));
+    }
+    finish_join(part_dir, video, args, ffmpeg, remux_mp4, cancel).await
+}
+
+/// How long the playlist says that each run is.
+fn run_lengths(runs: &[&[PieceFile]]) -> Option<Vec<f64>> {
+    let length = |run: &&[PieceFile]| {
+        let known = run.iter().all(|piece| piece.duration > 0.0);
+        known.then(|| run.iter().map(|piece| piece.duration).sum())
+    };
+    runs.iter().map(length).collect()
+}
+
+/// Whether the first piece is MPEG-TS, perhaps with a picture in front of it.
+async fn starts_like_ts(files: &[PathBuf]) -> Result<bool> {
+    let Some(first) = files.first() else {
+        return Ok(false);
+    };
+    Ok(crate::inspect::is_ts(
+        &crate::inspect::beginning(first).await?,
+    ))
+}
+
+/// ffmpeg opens all files of a run at once, and Windows allows a program about 8000.
+const MAX_OPEN: usize = 3500;
+
+/// Writes a list for ffmpeg's concat format with one entry for each run.
+async fn write_runs(
+    part_dir: &Path,
+    name: &str,
+    stream: &StreamFiles,
+    lengths: Option<&[f64]>,
+    cancel: &CancellationToken,
+) -> Result<PathBuf> {
+    let mut text = String::from("ffconcat version 1.0\n");
+    for (index, run) in stream.runs().into_iter().enumerate() {
+        let mut files = Vec::with_capacity(1 + run.len());
+        if let Some(map) = run[0].map {
+            files.push(stream.maps.get(map).ok_or_else(missing_map)?.clone());
+        }
+        files.extend(run.iter().map(|piece| piece.file.clone()));
+        if files.len() > MAX_OPEN {
+            let whole = part_dir.join(format!("{name}.{index}.part"));
+            concat_files(&files, &whole, cancel).await?;
+            files = vec![whole];
+        }
+        let names: Option<Vec<&str>> = files
+            .iter()
+            .map(|file| file.file_name().and_then(|name| name.to_str()))
+            .collect();
+        let names = names.ok_or_else(|| Error::new(ErrorKind::Internal, "片段文件名无效"))?;
+        // The formats are named for each file, because the list itself is in one that
+        // must not be found inside a piece: it could name other files of this computer.
+        text.push_str(&format!(
+            "file 'concat:{}'\noption format_whitelist {MEDIA_FORMATS}\n",
+            names.join("|")
+        ));
+        if let Some(length) = lengths.and_then(|lengths| lengths.get(index)) {
+            text.push_str(&format!("duration {length:.6}\n"));
+        }
+    }
+    let path = part_dir.join(name);
+    let written = tokio::fs::write(&path, text).await;
+    written.map_err(|e| Error::new(ErrorKind::Io, format!("无法写入合并列表：{e}")))?;
+    Ok(path)
+}
+
+fn runs_input(args: &mut Vec<String>, list: &Path) {
+    args.extend(["-f", "concat", "-safe", "0"].map(String::from));
+    limited_input(
+        args,
+        "file,concat",
+        &format!("concat,{MEDIA_FORMATS}"),
+        list,
+    );
 }
 
 pub(crate) async fn join_audio_only(
@@ -243,6 +352,9 @@ async fn concat_inner(files: &[PathBuf], tmp: &Path, cancel: &CancellationToken)
 const FILE_FORMATS: &str =
     "mov,matroska,webm,mpegts,mpeg,avi,flv,asf,mp3,aac,ac3,eac3,ogg,flac,wav";
 
+/// What pieces may be.
+const MEDIA_FORMATS: &str = "mpegts,mov,aac,mp3,ac3,eac3";
+
 /// What a playlist of our own may lead to.
 const PIECE_FORMATS: &str = "hls,mpegts,mov,aac,mp3,ac3,eac3";
 
@@ -252,9 +364,13 @@ fn file_input(args: &mut Vec<String>, file: &Path) {
 
 /// Every input goes through here: ffmpeg opens local files only, in known formats.
 fn input(args: &mut Vec<String>, formats: &str, file: &Path) {
+    limited_input(args, "file", formats, file);
+}
+
+fn limited_input(args: &mut Vec<String>, protocols: &str, formats: &str, file: &Path) {
     let limits = [
         "-protocol_whitelist",
-        "file",
+        protocols,
         "-format_whitelist",
         formats,
         "-i",
@@ -392,6 +508,18 @@ async fn join_with_ffmpeg(
         args.push("-map".into());
         args.push("1:a:0".into());
     }
+    finish_join(part_dir, video, args, ffmpeg, remux_mp4, cancel).await
+}
+
+/// Runs ffmpeg on the inputs in `args`.
+async fn finish_join(
+    part_dir: &Path,
+    video: &StreamFiles,
+    mut args: Vec<String>,
+    ffmpeg: &Path,
+    remux_mp4: bool,
+    cancel: &CancellationToken,
+) -> Result<Produced> {
     args.push("-c".into());
     args.push("copy".into());
     let container = if remux_mp4 || video.is_fmp4 {
@@ -408,6 +536,10 @@ async fn join_with_ffmpeg(
     args.push(container.into());
     args.push(out.to_string_lossy().into_owned());
     match run_ffmpeg(ffmpeg, &args, part_dir, cancel).await {
+        Ok(()) if !output_ready(&out).await => Err(Error::new(
+            ErrorKind::Internal,
+            "无法合并：ffmpeg 没有生成文件",
+        )),
         Ok(()) => Ok(Produced {
             file: out,
             ext: if container == "mp4" { "mp4" } else { "ts" },

@@ -1933,12 +1933,12 @@ async fn cancellation_kills_ffmpeg_and_returns_quickly() {
     let target = dir.path().join("slow.mp4");
     let job_runner = engine(Some(fake));
     let handle = tokio::spawn(async move { job_runner.run(job, parts.ctx).await });
-    // Wait until the part dir holds the joined file: ffmpeg has been started.
+    // Wait until the part dir holds the list for ffmpeg: it has been started.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut merging = false;
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if part_dir_for(&target).join("joined.part").exists() {
+        if part_dir_for(&target).join("runs_video.txt").exists() {
             merging = true;
             break;
         }
@@ -2008,7 +2008,10 @@ async fn ffmpeg_receives_only_local_paths_and_whitelists_file_protocol() {
     );
     let args = std::fs::read_to_string(&record).expect("recorded args");
     assert!(args.contains("-protocol_whitelist"), "{args}");
-    assert!(args.contains("-protocol_whitelist file -"), "{args}");
+    assert!(
+        args.contains("-protocol_whitelist \"file,concat\" -"),
+        "{args}"
+    );
     assert!(args.contains("-format_whitelist"), "{args}");
     assert!(args.contains("-c copy"), "{args}");
     assert!(args.contains("-movflags +faststart"), "{args}");
@@ -2018,7 +2021,8 @@ async fn ffmpeg_receives_only_local_paths_and_whitelists_file_protocol() {
     );
     assert!(!args.contains("token=secret"), "{args}");
     // Arguments were passed as an array: no shell splitting surprises.
-    assert!(args.contains("joined.part"), "{args}");
+    assert!(args.contains("runs_video.txt"), "{args}");
+    assert_eq!(args.matches(" -i ").count(), 1, "{args}");
 }
 
 #[tokio::test]
@@ -2749,4 +2753,109 @@ async fn progress_moves_while_a_large_piece_arrives() {
     let last = progress.borrow().clone();
     let (stored, _) = last.pieces_done.expect("pieces");
     assert_eq!(last.done, u64::from(stored) * 400_000);
+}
+
+/// The times of all packets of the first stream of a kind, in order.
+fn packet_times(ffprobe: &std::path::Path, file: &std::path::Path, stream: &str) -> Vec<f64> {
+    let out = std::process::Command::new(ffprobe)
+        .args(["-v", "error", "-select_streams", stream])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .expect("ffprobe");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let times = text
+        .split([',', '\r', '\n'])
+        .filter(|part| !part.is_empty());
+    let mut times: Vec<f64> = times.map(|part| part.parse().expect("time")).collect();
+    times.sort_by(f64::total_cmp);
+    times
+}
+
+/// Three seconds of picture and sound, cut into pieces of one second. Returns their
+/// names and, for fMP4, that of the map.
+fn cut_video(
+    ffmpeg: &std::path::Path,
+    dir: &std::path::Path,
+    name: &str,
+    streams: &str,
+    fmp4: bool,
+) -> (Vec<String>, Option<String>) {
+    let ext = if fmp4 { "m4s" } else { "ts" };
+    let kind = if fmp4 { "fmp4" } else { "mpegts" };
+    let args = format!(
+        "-nostdin -v error -f lavfi -i testsrc=size=64x36:rate=25 -f lavfi -i sine=r=48000 -t 3 {streams} \
+         -c:v libx264 -g 25 -bf 0 -c:a aac -f hls -hls_time 1 -hls_list_size 0 -hls_segment_type {kind} \
+         -hls_fmp4_init_filename {name}.mp4 -hls_segment_filename {name}%d.{ext} {name}.m3u8"
+    );
+    let made = std::process::Command::new(ffmpeg)
+        .current_dir(dir)
+        .args(args.split_whitespace())
+        .status()
+        .expect("ffmpeg");
+    assert!(made.success());
+    let pieces = (0..3).map(|n| format!("{name}{n}.{ext}")).collect();
+    (pieces, fmp4.then(|| format!("{name}.mp4")))
+}
+
+#[tokio::test]
+async fn time_goes_on_where_a_playlist_has_a_discontinuity() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        return;
+    };
+    let media = media_dir();
+    let server = TestServer::start().await;
+    // The same three pieces, an inserted clip whose time starts anew, and the first again.
+    let list = |name: &str, streams: &str, fmp4: bool| {
+        let first = cut_video(&ffmpeg, media.path(), &format!("{name}a"), streams, fmp4);
+        let clip = cut_video(&ffmpeg, media.path(), &format!("{name}b"), streams, fmp4);
+        let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n");
+        for (index, (pieces, map)) in [&first, &clip, &first].into_iter().enumerate() {
+            if index > 0 {
+                text.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            if let Some(map) = map {
+                text.push_str(&format!("#EXT-X-MAP:URI=\"{map}\"\n"));
+            }
+            for piece in pieces {
+                text.push_str(&format!("#EXTINF:1.0,\n{piece}\n"));
+            }
+        }
+        for (pieces, map) in [&first, &clip] {
+            for file in pieces.iter().chain(map) {
+                let body = std::fs::read(media.path().join(file)).expect("piece");
+                server.set(&format!("/{file}"), route(body));
+            }
+        }
+        server.set(&format!("/{name}.m3u8"), route(text + "#EXT-X-ENDLIST\n"));
+    };
+    for fmp4 in [false, true] {
+        let kind = if fmp4 { "f" } else { "t" };
+        list(&format!("{kind}both"), "-map 0:v -map 1:a", fmp4);
+        list(&format!("{kind}v"), "-map 0:v", fmp4);
+        list(&format!("{kind}s"), "-map 1:a", fmp4);
+        let master = format!(
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"A\",URI=\"{kind}s.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\n{kind}v.m3u8\n"
+        );
+        server.set(&format!("/{kind}apart.m3u8"), route(master));
+    }
+    for name in ["tboth", "fboth", "tapart", "fapart"] {
+        let dir = tempfile::tempdir().expect("dir");
+        let url = server.url(&format!("/{name}.m3u8"));
+        let job = make_job(&url, vec![], dir.path(), "v.mp4", 4, true, None, None);
+        let outcome = run_job(&engine(Some(ffmpeg.clone())), job, job_context(None)).await;
+        let file = outcome.expect(name).path;
+        for (stream, packets, step) in [("v:0", 225, 0.04), ("a:0", 420, 1024.0 / 48000.0)] {
+            let times = packet_times(&ffprobe, &file, stream);
+            assert!(times.len() >= packets, "{name} {stream} {}", times.len());
+            let widest = times
+                .windows(2)
+                .map(|two| two[1] - two[0])
+                .fold(0.0, f64::max);
+            assert!(widest < step + 0.05, "{name} {stream} waits {widest}");
+            let end = times.last().unwrap() + step;
+            assert!((end - 9.0).abs() < 0.15, "{name} {stream} ends at {end}");
+        }
+    }
 }

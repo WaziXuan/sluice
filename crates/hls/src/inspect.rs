@@ -29,12 +29,27 @@ async fn head(stream: &StreamFiles) -> Result<Vec<u8>> {
     let first = stream.pieces.first();
     let map = first.and_then(|piece| stream.maps.get(piece.map?));
     let file: Option<&Path> = map.or(first.map(|piece| &piece.file)).map(AsRef::as_ref);
-    let mut head = Vec::new();
-    if let Some(file) = file {
-        let file = tokio::fs::File::open(file).await?;
-        file.take(ENOUGH).read_to_end(&mut head).await?;
+    match file {
+        Some(file) => beginning(file).await,
+        None => Ok(Vec::new()),
     }
+}
+
+pub(crate) async fn beginning(file: &Path) -> Result<Vec<u8>> {
+    let mut head = Vec::new();
+    let file = tokio::fs::File::open(file).await?;
+    file.take(ENOUGH).read_to_end(&mut head).await?;
     Ok(head)
+}
+
+pub(crate) fn is_ts(data: &[u8]) -> bool {
+    ts_start(data).is_some()
+}
+
+/// There may be a picture in front of it, as a disguise.
+fn ts_start(data: &[u8]) -> Option<usize> {
+    let is_start = |at: &usize| (0..3).all(|n| data.get(at + n * PACKET) == Some(&0x47));
+    (0..data.len()).find(is_start)
 }
 
 fn holds(data: &[u8], name: &[u8]) -> bool {
@@ -43,9 +58,7 @@ fn holds(data: &[u8], name: &[u8]) -> bool {
 
 /// The kinds of streams that the first program table of a transport stream lists.
 fn stream_types(data: &[u8]) -> Vec<u8> {
-    // There may be a picture in front of it, as a disguise.
-    let is_start = |at: &usize| (0..3).all(|n| data.get(at + n * PACKET) == Some(&0x47));
-    let Some(start) = (0..data.len()).find(is_start) else {
+    let Some(start) = ts_start(data) else {
         return Vec::new();
     };
     data[start..]
