@@ -104,8 +104,33 @@ struct Shared {
     audio_keys: Mutex<Vec<Option<[u8; 16]>>>,
     done: Mutex<DoneState>,
     missing: Mutex<Missing>,
-    /// Bytes stored for the progress bar, including pieces from before resume.
+    /// Bytes of pieces that are still on their way.
+    in_flight: AtomicU64,
+    /// Bytes for the progress bar, including pieces from before resume.
     shown_bytes: AtomicU64,
+}
+
+/// Bytes that have arrived for one piece; they no longer count when it is dropped.
+struct Arriving<'a> {
+    shared: &'a Shared,
+    bytes: u64,
+}
+
+impl Arriving<'_> {
+    fn add(&mut self, bytes: u64) {
+        self.bytes += bytes;
+        self.shared.in_flight.fetch_add(bytes, Ordering::Relaxed);
+    }
+    fn restart(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.shared.in_flight.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        self.restart();
+    }
 }
 
 /// Pieces that the server did not have.
@@ -174,6 +199,23 @@ impl Shared {
     }
     fn keys_for(&self, audio: bool) -> &Mutex<Vec<Option<[u8; 16]>>> {
         if audio { &self.audio_keys } else { &self.keys }
+    }
+    fn arriving(&self) -> Arriving<'_> {
+        Arriving {
+            shared: self,
+            bytes: 0,
+        }
+    }
+    /// While running. A piece that starts again does not turn the bar back.
+    fn progress_now(&self, done: &DoneState) -> Progress {
+        let now = done.bytes + self.in_flight.load(Ordering::Relaxed);
+        self.shown_bytes.fetch_max(now, Ordering::Relaxed);
+        self.progress(done, false)
+    }
+    /// Only what is on the disk, for when nothing is on its way.
+    fn progress_stored(&self, done: &DoneState, merging: bool) -> Progress {
+        self.shown_bytes.store(done.bytes, Ordering::Relaxed);
+        self.progress(done, merging)
     }
     fn progress(&self, done: &DoneState, merging: bool) -> Progress {
         let total = self.count();
@@ -325,6 +367,7 @@ pub async fn run(
         audio_keys: Mutex::new(vec![None; audio_keys]),
         done: Mutex::new(DoneState::default()),
         missing: Mutex::new(Missing::default()),
+        in_flight: AtomicU64::new(0),
         shown_bytes: AtomicU64::new(0),
     });
 
@@ -340,14 +383,14 @@ pub async fn run(
     save_checkpoint(&shared, &ctx, job.id, &identity).await;
     if let Err(e) = workers_result {
         let done = shared.done.lock().await;
-        let _ = ctx.progress.send(shared.progress(&done, false));
+        let _ = ctx.progress.send(shared.progress_stored(&done, false));
         return Err(e);
     }
 
     // Joining.
     {
         let done = shared.done.lock().await;
-        let _ = ctx.progress.send(shared.progress(&done, true));
+        let _ = ctx.progress.send(shared.progress_stored(&done, true));
     }
     let video_files = stream_files(&shared, false)?;
     if sound_missing && inspect::is_silent(&video_files).await? {
@@ -964,10 +1007,9 @@ async fn run_queue(
                     drop(permit);
                 }
                 result?;
-                // One update per finished piece; the manager samples and rate
-                // limits what reaches clients.
+                // The manager samples and rate limits what reaches clients.
                 let done = shared.done.lock().await;
-                let _ = ctx.progress.send(shared.progress(&done, false));
+                let _ = ctx.progress.send(shared.progress_now(&done));
             }
         });
     }
@@ -986,6 +1028,10 @@ async fn run_queue(
                 set_parallelism(shared, usize::from(*wanted.borrow_and_update()));
             }
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                {
+                    let done = shared.done.lock().await;
+                    let _ = ctx.progress.send(shared.progress_now(&done));
+                }
                 if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                     last_checkpoint = Instant::now();
                     recover_parallelism(shared);
@@ -1027,7 +1073,14 @@ async fn download_maps(shared: &Arc<Shared>) -> Result<()> {
             if tokio::fs::metadata(&path).await.is_ok() {
                 continue;
             }
-            let mut bytes = fetch_piece(shared, &map.uri, map.byte_range, "初始化段").await?;
+            let mut bytes = fetch_piece(
+                shared,
+                &map.uri,
+                map.byte_range,
+                "初始化段",
+                &mut shared.arriving(),
+            )
+            .await?;
             if let Some(key_index) = map.key {
                 let key = ensure_key(shared, playlist, audio, key_index).await?;
                 let iv = playlist.keys[key_index].iv.ok_or_else(|| {
@@ -1048,7 +1101,9 @@ async fn download_piece(shared: &Arc<Shared>, index: usize) -> Result<()> {
     let audio = shared.is_audio(index);
     let piece = shared.piece(index)?.clone();
     let playlist = shared.playlist_for(index)?;
-    let mut raw = match fetch_piece(shared, &piece.uri, piece.byte_range, "片段").await {
+    let mut arriving = shared.arriving();
+    let fetched = fetch_piece(shared, &piece.uri, piece.byte_range, "片段", &mut arriving);
+    let mut raw = match fetched.await {
         Err(e) if matches!(e.status, Some(404 | 410)) => return miss(shared, index, e).await,
         fetched => fetched?,
     };
@@ -1064,8 +1119,8 @@ async fn download_piece(shared: &Arc<Shared>, index: usize) -> Result<()> {
     let length = raw.len() as u64;
     if done.pieces.insert(index as u32, length).is_none() {
         done.bytes += length;
-        shared.shown_bytes.store(done.bytes, Ordering::Relaxed);
     }
+    drop(arriving);
     drop(done);
     shared.missing.lock().await.in_a_row = 0;
     Ok(())
@@ -1140,6 +1195,7 @@ async fn fetch_piece(
     url: &Url,
     byte_range: Option<ByteRange>,
     what: &str,
+    arriving: &mut Arriving<'_>,
 ) -> Result<Vec<u8>> {
     let safe = safe_url_of(url);
     let mut failures: u32 = 0;
@@ -1147,8 +1203,8 @@ async fn fetch_piece(
         if shared.cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        let mut received: u64 = 0;
-        match fetch_piece_once(shared, url, byte_range, &safe, what, &mut received).await {
+        arriving.restart();
+        match fetch_piece_once(shared, url, byte_range, &safe, what, arriving).await {
             Ok(bytes) => return Ok(bytes),
             Err(fail) if fail.retryable => {
                 failures += 1;
@@ -1183,7 +1239,7 @@ async fn fetch_piece_once(
     byte_range: Option<ByteRange>,
     safe: &str,
     what: &str,
-    received: &mut u64,
+    arriving: &mut Arriving<'_>,
 ) -> std::result::Result<Vec<u8>, PieceFail> {
     let headers = build_headers(&shared.spec_headers, url, Some(&shared.origin), None);
     let mut map = fetch::header_map(&headers);
@@ -1291,14 +1347,11 @@ async fn fetch_piece_once(
                         false,
                     ));
                 }
-                let len = body.len() as u64;
-                if len > *received {
-                    let delta = len - *received;
-                    *received = len;
-                    tokio::select! {
-                        _ = shared.cancel.cancelled() => return Err(fail(cancelled_error(), false)),
-                        _ = shared.limiter.acquire(delta) => {}
-                    }
+                let length = chunk.len() as u64;
+                arriving.add(length);
+                tokio::select! {
+                    _ = shared.cancel.cancelled() => return Err(fail(cancelled_error(), false)),
+                    _ = shared.limiter.acquire(length) => {}
                 }
                 stall
                     .as_mut()

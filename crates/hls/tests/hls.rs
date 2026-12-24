@@ -2720,3 +2720,33 @@ async fn ffmpeg_is_found_after_it_was_installed() {
     *installed.lock().unwrap() = Some(ffmpeg);
     assert!(run_job(&hls, job, job_context(None)).await.is_ok());
 }
+
+#[tokio::test]
+async fn progress_moves_while_a_large_piece_arrives() {
+    let server = TestServer::start().await;
+    slow_playlist(&server, 2, 400_000, 400_000);
+    let dir = tempfile::tempdir().expect("dir");
+    let url = server.url("/live/list.m3u8");
+    let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, None, None);
+    let parts = job_context(None);
+    let (cancel, mut progress) = (parts.cancel.clone(), parts.progress.clone());
+    let running = tokio::spawn(async move { engine(None).run(job, parts.ctx).await });
+    let mut values = Vec::new();
+    while values.len() < 4 {
+        tokio::time::timeout(Duration::from_secs(20), progress.changed())
+            .await
+            .expect("progress in time")
+            .expect("running");
+        let now = progress.borrow_and_update().clone();
+        if now.pieces_done == Some((0, 2)) && now.done > 0 && values.last() != Some(&now.done) {
+            values.push(now.done);
+        }
+    }
+    assert!(values.is_sorted(), "{values:?}");
+    cancel.cancel();
+    running.await.expect("join").expect_err("cancelled");
+    // Half a piece is not kept.
+    let last = progress.borrow().clone();
+    let (stored, _) = last.pieces_done.expect("pieces");
+    assert_eq!(last.done, u64::from(stored) * 400_000);
+}
