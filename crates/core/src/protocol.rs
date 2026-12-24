@@ -1,4 +1,5 @@
-//! Messages on the named pipe: UTF-8 JSON, one message per line, at most `MAX_LINE` bytes.
+//! Messages on the named pipe: UTF-8 JSON, one message per line, at most `MAX_LINE` bytes
+//! to the server and `MAX_REPLY` back.
 //! Client sends `Envelope<Command>`, server answers with `ServerMessage::Reply` of the same `seq`.
 
 use std::path::PathBuf;
@@ -23,6 +24,9 @@ pub const CAPTURE_FEATURES: &[&str] = &[
     "sound",
 ];
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
+/// A client reads more from its own service than that takes: the list of many tasks comes
+/// in one message. Clients up to 0.3 stop at `MAX_LINE`.
+pub const MAX_REPLY: usize = 64 * 1024 * 1024;
 
 fn is_false(value: &bool) -> bool {
     !*value

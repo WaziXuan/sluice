@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use sluice_core::protocol::{Command, Envelope, Event, PROTOCOL_VERSION, Reply, ServerMessage};
+use sluice_core::protocol::{
+    Command, Envelope, Event, MAX_REPLY, PROTOCOL_VERSION, Reply, ServerMessage,
+};
 use sluice_core::{Error, ErrorKind, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
@@ -74,7 +76,7 @@ impl Client {
             )
         })?;
 
-        let mut framer = Framer::new();
+        let mut framer = Framer::with_limit(MAX_REPLY);
         let mut buf = [0u8; READ_BUFFER];
         // A server that never answers hello must not hang the caller forever.
         let reply_line = tokio::time::timeout(
@@ -340,7 +342,7 @@ async fn open_pipe(path: &str) -> Result<NamedPipeClient> {
     }
 }
 
-/// Reads one newline-terminated line, never buffering more than `MAX_LINE`.
+/// Reads one newline-terminated line, never buffering more than the framer allows.
 async fn read_line<R: AsyncRead + Unpin>(
     rd: &mut R,
     framer: &mut Framer,

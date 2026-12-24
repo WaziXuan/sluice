@@ -307,6 +307,10 @@ impl Task {
         if !self.state().is_active() {
             view.pieces = Vec::new();
         }
+        if *self.state() == TaskState::Done {
+            // Nothing left to choose, and a long list of finished videos stays small.
+            view.variants = Vec::new();
+        }
         view
     }
 }

@@ -1365,3 +1365,24 @@ async fn a_look_that_is_interrupted_still_answers() {
         assert!(h.store.load_tasks().unwrap().is_empty());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_video_no_longer_lists_its_versions() {
+    let h = Harness::new(fast_settings()).await;
+    let version = serde_json::json!({ "id": "v", "label": "720p", "bandwidth": 1 });
+    h.hls().set_probe(ProbeScript::Info(ProbeInfo {
+        variants: vec![serde_json::from_value(version).unwrap()],
+        ..hls_probe("a.mp4", Some(1000))
+    }));
+    h.hls().push_run(RunScript::Hold);
+    let mut new = NewTask::new(RequestSpec::new("https://a.test/a.m3u8"));
+    new.kind = Some(TaskKind::Hls);
+    let id = h.add_with(new).await;
+    let view = h.wait_state(id, |s| *s == TaskState::Running).await;
+    assert_eq!(view.variants.len(), 1);
+    h.cmd(Command::Pause { id }).await;
+    h.wait_state(id, |s| *s == TaskState::Paused).await;
+    h.cmd(Command::Resume { id }).await;
+    let view = h.wait_state(id, |s| *s == TaskState::Done).await;
+    assert!(view.variants.is_empty());
+}

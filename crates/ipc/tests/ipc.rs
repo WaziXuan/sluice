@@ -705,3 +705,47 @@ async fn wire_messages_are_single_lines() {
     assert!(!s.contains('\n'));
     assert!(s.contains("lagged"), "{s}");
 }
+
+struct ManyTasks(broadcast::Sender<Event>);
+
+impl Handler for ManyTasks {
+    fn handle(&self, command: Command) -> BoxFuture<'_, Reply> {
+        Box::pin(async move {
+            match command {
+                Command::Hello { .. } => Reply::Hello {
+                    version: PROTOCOL_VERSION,
+                    app_version: "0.1.0".into(),
+                    capture: CaptureMode::Ask,
+                    capture_min_bytes: 1024,
+                    capture_skip_ext: Vec::new(),
+                    features: Vec::new(),
+                },
+                Command::List => Reply::Tasks {
+                    tasks: (1..=20_000).map(sample_task).collect(),
+                },
+                _ => Reply::Ok,
+            }
+        })
+    }
+
+    fn events(&self) -> broadcast::Receiver<Event> {
+        self.0.subscribe()
+    }
+}
+
+#[tokio::test]
+async fn a_list_of_many_tasks_arrives() {
+    let list = Reply::Tasks {
+        tasks: (1..=20_000).map(sample_task).collect(),
+    };
+    assert!(serde_json::to_vec(&list).unwrap().len() > MAX_LINE);
+    let name = random_name("many");
+    let handler = Arc::new(ManyTasks(broadcast::channel(4).0));
+    let (stop, join) = start_with(&name, handler).await;
+    let client = Client::connect(&name).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(client.request(Command::List).await.unwrap(), list);
+    }
+    stop.cancel();
+    join.await.unwrap();
+}
