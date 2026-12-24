@@ -103,7 +103,12 @@ fn main() {
 
     // One main window; a second start brings the first to the front.
     let lock = if opt.mode == Mode::Main && !headless {
-        match win::InstanceLock::acquire("Sluice.Window") {
+        // One window for each service: one set apart by its pipe has its own.
+        let name = match std::env::var("SLUICE_PIPE") {
+            Ok(pipe) if !pipe.is_empty() => format!("Sluice.Window.{pipe}"),
+            _ => "Sluice.Window".to_string(),
+        };
+        match win::InstanceLock::acquire(&name) {
             Some(l) => Some(l),
             None => {
                 win::show_existing_window("Sluice");
