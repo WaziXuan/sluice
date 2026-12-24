@@ -163,6 +163,8 @@ pub struct Selection {
     anchor: Option<TaskId>,
     /// The row reached last: where the arrow keys go on from.
     focus: Option<TaskId>,
+    /// The chosen row went away by itself: the one now in its place, not chosen.
+    place: Option<TaskId>,
 }
 
 impl Selection {
@@ -184,18 +186,18 @@ impl Selection {
     }
 
     pub fn clear(&mut self) {
-        self.ids.clear();
-        (self.anchor, self.focus) = (None, None);
+        *self = Selection::default();
     }
 
     pub fn select_only(&mut self, id: TaskId) {
         self.ids.clear();
         self.ids.insert(id);
-        (self.anchor, self.focus) = (Some(id), Some(id));
+        (self.anchor, self.focus, self.place) = (Some(id), Some(id), None);
     }
 
     /// A click on a row: Shift = range from the anchor, Ctrl = toggle, otherwise only this one.
     pub fn click(&mut self, id: TaskId, visible: &[TaskId], mods: Mods) {
+        self.place = None;
         if mods.shift
             && let Some(anchor) = self.anchor
             && let (Some(a), Some(b)) = (
@@ -241,14 +243,21 @@ impl Selection {
         };
         let (first, last) = (touched.first().copied(), touched.last().copied());
         let (start, end) = if down { (first, last) } else { (last, first) };
-        self.anchor = start.or(before.anchor);
-        self.focus = end.or(before.focus);
+        let old = |id: Option<TaskId>| id.filter(|id| visible.contains(id));
+        self.anchor = start.or_else(|| old(before.anchor));
+        self.focus = end.or_else(|| old(before.focus));
+        self.place = None;
     }
 
     /// An arrow key: the next row alone, or with Shift everything from the anchor to it.
     /// Returns the row to bring into view.
     pub fn step(&mut self, visible: &[TaskId], by: isize, extend: bool) -> Option<TaskId> {
         let last = visible.len().checked_sub(1)?;
+        if let Some(id) = self.place
+            && let Some(at) = visible.iter().position(|x| *x == id)
+        {
+            return self.reach(visible, at, extend);
+        }
         let from = self.focus.or(self.primary());
         let at = from.and_then(|id| visible.iter().position(|x| *x == id));
         let to = at.map_or(0, |i| i.saturating_add_signed(by).min(last));
@@ -279,6 +288,18 @@ impl Selection {
         self.ids = visible.iter().copied().collect();
         self.anchor = visible.first().copied();
         self.focus = visible.last().copied();
+        self.place = None;
+    }
+
+    /// The list went from `old` to `new`: what left it is no longer selected. When that was
+    /// all, the keys still go on from the same place.
+    pub fn follow(&mut self, old: &[TaskId], new: &[TaskId]) {
+        let existing: BTreeSet<TaskId> = new.iter().copied().collect();
+        let at = self.focus.or(self.primary()).or(self.place);
+        self.retain(&existing);
+        self.place = at
+            .filter(|_| self.focus.is_none() && self.ids.is_empty())
+            .and_then(|id| neighbour(old, id, |id| existing.contains(&id)));
     }
 
     /// Drop ids that no longer exist (or are hidden by the filter).
@@ -298,6 +319,14 @@ impl Selection {
             .filter(|a| self.ids.contains(a))
             .or_else(|| self.ids.iter().next().copied())
     }
+}
+
+/// This row or the next one that stays; the one before it when none comes after.
+pub fn neighbour(list: &[TaskId], id: TaskId, stays: impl Fn(TaskId) -> bool) -> Option<TaskId> {
+    let at = list.iter().position(|x| *x == id)?;
+    let (before, after) = list.split_at(at);
+    let mut near = after.iter().chain(before.iter().rev()).copied();
+    near.find(|id| stays(*id))
 }
 
 /// The rows between two heights in the list, measured from the top of its first row.

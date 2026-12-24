@@ -48,9 +48,7 @@ fn bezier(p: [f32; 4], x: f32) -> f32 {
 struct Sink {
     x: f32,
     v: f32,
-    until: f64,
     last: f64,
-    down: bool,
     moving: bool,
 }
 
@@ -76,19 +74,44 @@ impl Sink {
     }
 }
 
-/// How far something is pushed down, 0 to 1. A quick click is held long enough to be seen.
+/// Whether something looks pushed. A quick click, or Space and Enter, are held long
+/// enough to be seen.
+pub fn pushed(ctx: &egui::Context, resp: &Response) -> bool {
+    let (id, now) = (resp.id.with("pushed"), ctx.input(|i| i.time));
+    let down = resp.is_pointer_button_down_on();
+    let since = ctx.data(|d| d.get_temp::<f64>(id));
+    if !on() {
+        return down;
+    }
+    let by_key = resp.clicked() && !ctx.input(|i| i.pointer.any_released());
+    if (down && since.is_none()) || by_key {
+        ctx.data_mut(|d| d.insert_temp(id, now));
+        return true;
+    }
+    let left = since.map_or(0.0, |at| at + HOLD - now);
+    if !down && left <= 0.0 {
+        if since.is_some() {
+            ctx.data_mut(|d| d.remove::<f64>(id));
+        }
+        return false;
+    }
+    if !down {
+        crate::app::wake(ctx, left);
+    }
+    true
+}
+
+/// Seconds that a push is to be seen at least.
+const HOLD: f64 = 0.09;
+
+/// How far something is pushed down, 0 to 1.
 fn sink(ctx: &egui::Context, resp: &Response) -> f32 {
     let (id, now) = (resp.id.with("sink"), ctx.input(|i| i.time));
     let mut s = ctx.data(|d| d.get_temp::<Sink>(id)).unwrap_or_default();
-    let down = resp.is_pointer_button_down_on();
-    if (!down && s.x == 0.0 && s.v == 0.0 && now >= s.until) || !on() {
+    let held = pushed(ctx, resp);
+    if (!held && s.x == 0.0 && s.v == 0.0) || !on() {
         return 0.0;
     }
-    if down && !s.down {
-        s.until = now + 0.09;
-    }
-    s.down = down;
-    let held = down || now < s.until;
     if !s.moving {
         // At rest no time passes.
         s.last = now;
@@ -96,7 +119,7 @@ fn sink(ctx: &egui::Context, resp: &Response) -> f32 {
     let dt = ((now - s.last) as f32).clamp(0.0, 0.05);
     s.step(held, dt);
     s.last = now;
-    if s.moving || (held && !down) {
+    if s.moving {
         ctx.request_repaint();
     }
     ctx.data_mut(|d| d.insert_temp(id, s));
@@ -152,7 +175,11 @@ pub fn feel(ui: &mut Ui, kind: Feel, paint: impl FnOnce(&mut Ui) -> Response) ->
         return (r, down);
     }
     let fade = |name: &str, on: bool| ctx.animate_bool_with_time(r.id.with(name), on, secs(0.083));
-    let mut dim = 0.24 * fade("dim", r.is_pointer_button_down_on());
+    let mut dim = 0.24
+        * fade(
+            "dim",
+            matches!(kind, Feel::Button | Feel::Accent) && pushed(&ctx, &r),
+        );
     if kind == Feel::Accent {
         dim += 0.1 * fade("over", r.hovered());
     }
@@ -201,12 +228,25 @@ struct Glide {
     start: f64,
     secs: f32,
     seen: u64,
+    what: Id,
 }
 
 impl Glide {
+    /// The same thing in another place: the whole way moves along with it.
+    fn shift(&mut self, what: Id, to: [f32; 2]) {
+        if self.what == what {
+            let by = [to[0] - self.to[0], to[1] - self.to[1]];
+            self.from = [self.from[0] + by[0], self.from[1] + by[1]];
+            self.to = to;
+        }
+    }
+
     /// Where the edges are after `k` (0 to 1) of the way. With `stretch` the edge in front
     /// takes a third of the time, then the one behind catches up (WinUI's own curves).
     fn at(&self, k: f32, stretch: bool) -> [f32; 2] {
+        if k >= 1.0 {
+            return self.to;
+        }
         let (front, back) = if stretch {
             (
                 bezier([0.9, 0.1, 1.0, 0.2], (k * 3.0).min(1.0)),
@@ -227,6 +267,19 @@ impl Glide {
 
 /// Where the two edges are now, on their way to `to`.
 pub fn glide(ctx: &egui::Context, id: Id, to: [f32; 2], time: f32, stretch: bool) -> [f32; 2] {
+    glide_to(ctx, id, Id::new(to.map(f32::to_bits)), to, time, stretch)
+}
+
+/// The same, but only a change of `what` is a journey: when the layout moves the same
+/// thing, the edges are there at once.
+pub fn glide_to(
+    ctx: &egui::Context,
+    id: Id,
+    what: Id,
+    to: [f32; 2],
+    time: f32,
+    stretch: bool,
+) -> [f32; 2] {
     let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
     let part = |g: &Glide| {
         if g.secs > 0.0 {
@@ -244,8 +297,10 @@ pub fn glide(ctx: &egui::Context, id: Id, to: [f32; 2], time: f32, stretch: bool
             start: now,
             secs: 0.0,
             seen: pass,
+            what,
         },
     };
+    g.shift(what, to);
     if g.to != to {
         g = Glide {
             from: g.at(part(&g), stretch),
@@ -253,6 +308,7 @@ pub fn glide(ctx: &egui::Context, id: Id, to: [f32; 2], time: f32, stretch: bool
             start: now,
             secs: secs(time),
             seen: pass,
+            what,
         };
     }
     g.seen = pass;
@@ -291,6 +347,81 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_journey_goes_on_from_where_it_is_and_ends_at_the_new_place() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut look = |page: &str, to: f32| {
+            time += 0.02;
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut at = [0.0; 2];
+            let _ = ctx.run_ui(input, |ui| {
+                let what = Id::new(page);
+                at = glide_to(ui.ctx(), Id::new("bar"), what, [to, to + 16.0], 0.5, true);
+            });
+            at
+        };
+        look("a", 0.0);
+        let mut before = [0.0; 2];
+        for _ in 0..8 {
+            before = look("b", 200.0);
+        }
+        let turned = look("c", 50.0);
+        let near = (turned[0] - before[0]).abs() < 1.0;
+        assert!(near || !on(), "{before:?} {turned:?}");
+        // The window gets higher under way: the journey moves with its end.
+        look("c", 80.0);
+        for _ in 0..30 {
+            look("c", 80.0);
+        }
+        assert_eq!(look("c", 80.0), [80.0, 96.0]);
+        assert_eq!(
+            look("c", 120.0),
+            [120.0, 136.0],
+            "the same page is just there"
+        );
+    }
+
+    #[test]
+    fn a_quick_push_is_seen_and_then_lets_the_window_rest() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut look = |events: Vec<egui::Event>| {
+            time += 0.02;
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut down = false;
+            let _ = ctx.run_ui(input, |ui| {
+                let r = ui.allocate_response(vec2(99.0, 99.0), egui::Sense::click());
+                down = pushed(ui.ctx(), &r);
+            });
+            down
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(50.0, 50.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        look(vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))]);
+        assert!(!look(vec![]));
+        assert!(look(vec![button(true)]));
+        assert!(
+            look(vec![button(false)]) || !on(),
+            "let go at once, still seen"
+        );
+        for _ in 0..6 {
+            look(vec![]);
+        }
+        assert!(!look(vec![]));
+    }
+
+    #[test]
     fn the_bar_starts_and_ends_exactly_in_place() {
         let g = Glide {
             from: [10.0, 26.0],
@@ -298,6 +429,7 @@ mod tests {
             start: 0.0,
             secs: 0.5,
             seen: 0,
+            what: Id::NULL,
         };
         for stretch in [true, false] {
             for (k, want) in [(0.0, g.from), (1.0, g.to)] {

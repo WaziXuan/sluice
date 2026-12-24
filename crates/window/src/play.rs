@@ -2,7 +2,7 @@
 //! made-up data and no daemon connection. Same step language as LogonLoom's self-test:
 //!
 //!   click X Y · dbl X Y · rclick X Y · move X Y · key NAME · ctrl NAME · text …
-//!   wait MS · shot FILE · focus · close
+//!   shift NAME · wheel DY · wait MS · shot FILE · focus · close
 //!
 //! The real mouse and keyboard stay out of it, and the window repaints only while
 //! steps remain.
@@ -121,8 +121,16 @@ impl Play {
                 .events
                 .push(button(self.at, egui::PointerButton::Secondary, false)),
             "text" => raw.events.push(egui::Event::Text(step[1].clone())),
-            k @ ("key" | "ctrl") => {
-                let modifiers = if k == "ctrl" {
+            "wheel" => raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, num(1)),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            }),
+            k @ ("key" | "ctrl" | "shift") => {
+                let modifiers = if k == "shift" {
+                    egui::Modifiers::SHIFT
+                } else if k == "ctrl" {
                     egui::Modifiers {
                         ctrl: true,
                         command: true,

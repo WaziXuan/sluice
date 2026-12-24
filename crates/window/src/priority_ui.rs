@@ -26,6 +26,10 @@ pub fn label(lang: Lang, key: &str) -> &'static str {
         "priority.set_next" => lang.t("排到下一个", "Move to next"),
         "priority.restore_normal" => lang.t("恢复普通优先级", "Restore normal priority"),
         "priority.waiting_for_slot" => lang.t("优先 · 等待空位", "Priority · Waiting for a slot"),
+        "priority.only_queued" => lang.t(
+            "无法调整优先级：只能调整排队中的任务",
+            "Couldn't change priority: only queued downloads can be moved",
+        ),
         _ => unreachable!("unknown priority text key"),
     }
 }

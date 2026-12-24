@@ -1,0 +1,583 @@
+//! The main window as a hand and a keyboard use it: whole frames with made-up tasks.
+
+use eframe::App as _;
+use eframe::egui::{Event, Pos2, Rect, pos2, vec2};
+
+use super::tests::{commands, main_window, press};
+use super::*;
+use crate::views::{DETAILS_BAR_H, DETAILS_H};
+
+struct Desk {
+    ctx: egui::Context,
+    app: App,
+    asked: Receiver<WorkerMsg>,
+    time: f64,
+    size: egui::Vec2,
+    mods: Modifiers,
+    /// What was written where in the last frame.
+    said: Vec<(String, Rect)>,
+}
+
+const CTRL: Modifiers = Modifiers {
+    ctrl: true,
+    command: true,
+    ..Modifiers::NONE
+};
+
+impl Desk {
+    fn new(tasks: usize) -> Self {
+        let mut many = crate::demo::demo_many("temp");
+        many.truncate(tasks);
+        Self::with(many)
+    }
+
+    fn with(tasks: Vec<TaskView>) -> Self {
+        let (ctx, mut app, asked) = main_window(tasks);
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, Some(false));
+        (app.play, app.shots) = (None, None);
+        app.title_dark = Some(false);
+        app.connected = true;
+        app.lang = Lang::En;
+        let mut desk = Desk {
+            ctx,
+            app,
+            asked,
+            time: 0.0,
+            size: vec2(1000.0, 700.0),
+            mods: Modifiers::NONE,
+            said: vec![],
+        };
+        desk.rest(3);
+        desk
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.04;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            modifiers: self.mods,
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let mut frame = eframe::Frame::_new_kittest();
+        let out = self.ctx.run_ui(input, |ui| {
+            app.logic(&ui.ctx().clone(), &mut frame);
+            app.ui(ui, &mut frame);
+        });
+        self.said = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    let seen = t.visual_bounding_rect().intersect(s.clip_rect);
+                    let text = t.galley.text().to_string();
+                    seen.is_positive().then_some((text, seen))
+                }
+                _ => None,
+            })
+            .collect();
+    }
+
+    fn rest(&mut self, frames: usize) {
+        (0..frames).for_each(|_| self.frame(vec![]));
+    }
+
+    fn key(&mut self, key: Key, mods: Modifiers) {
+        self.hold(key, mods, 1);
+    }
+
+    /// Pressed, repeated by Windows while it is down, and let go.
+    fn hold(&mut self, key: Key, modifiers: Modifiers, times: usize) {
+        self.mods = modifiers;
+        for _ in 0..times {
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+        self.mods = Modifiers::NONE;
+        self.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+
+    fn go(&mut self, at: Pos2) {
+        self.frame(vec![Event::PointerMoved(at)]);
+    }
+
+    fn button(&mut self, at: Pos2, button: egui::PointerButton, pressed: bool) {
+        self.frame(vec![Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: self.mods,
+        }]);
+    }
+
+    fn down(&mut self, at: Pos2) {
+        self.go(at);
+        self.button(at, egui::PointerButton::Primary, true);
+    }
+
+    fn up(&mut self, at: Pos2) {
+        self.button(at, egui::PointerButton::Primary, false);
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.down(at);
+        self.up(at);
+    }
+
+    fn row(&self, i: usize) -> Option<Rect> {
+        let id = crate::views::row_id(self.app.visible[i]);
+        self.ctx.read_response(id).map(|r| r.rect)
+    }
+
+    /// Whether the row is to be seen in full: in the list and not under the details.
+    fn in_sight(&self, i: usize) -> bool {
+        let bottom = self.size.y - self.app.details_height;
+        self.row(i)
+            .is_some_and(|r| r.top() > 90.0 && r.bottom() <= bottom + 1.0)
+    }
+
+    fn at(&self, text: &str) -> Pos2 {
+        let found = self.said.iter().find(|(t, _)| t == text);
+        found
+            .unwrap_or_else(|| panic!("{text} is not there: {:?}", self.said))
+            .1
+            .center()
+    }
+
+    fn chosen(&self) -> Vec<usize> {
+        let ids: Vec<TaskId> = self.app.selection.ids().collect();
+        let place = |id: &TaskId| self.app.visible.iter().position(|x| x == id);
+        let mut at: Vec<usize> = ids.iter().map(|id| place(id).expect("a ghost")).collect();
+        at.sort();
+        at
+    }
+}
+
+#[test]
+fn undo_sets_a_task_going_again_before_the_pause_was_heard_of() {
+    let mut desk = Desk::new(6);
+    let id = desk.app.visible[0];
+    let mut task = desk.app.task(id).unwrap().clone();
+    task.state = TaskState::Running;
+    desk.app.upsert(task);
+    commands(&desk.asked);
+    desk.app.remove(vec![id]);
+    desk.app.undo(0);
+    let sent = commands(&desk.asked);
+    assert!(
+        matches!(sent.as_slice(), [Command::Pause { id: a }, Command::Resume { id: b }] if (*a, *b) == (id, id)),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn notes_do_not_push_out_the_chance_to_undo() {
+    let mut desk = Desk::new(6);
+    let id = desk.app.visible[2];
+    desk.app.remove(vec![id]);
+    commands(&desk.asked);
+    for n in 0..9 {
+        desk.app.toast(format!("note {n}"), Tone::Red);
+        desk.rest(1);
+    }
+    assert!(commands(&desk.asked).is_empty(), "it was removed for good");
+    assert!(desk.said.iter().any(|(t, _)| t == "Undo"));
+    desk.key(Key::Z, CTRL);
+    assert!(desk.app.visible.contains(&id));
+}
+
+#[test]
+fn ctrl_z_takes_back_the_newest_removal_first() {
+    let mut desk = Desk::new(12);
+    let ids = desk.app.visible.clone();
+    for id in &ids[..7] {
+        desk.app.remove(vec![*id]);
+    }
+    desk.rest(2);
+    assert_eq!(desk.app.visible.len(), 5);
+    for id in ids[..7].iter().rev() {
+        desk.key(Key::Z, CTRL);
+        assert!(desk.app.visible.contains(id));
+        assert_eq!(desk.app.selection.focus(), Some(*id), "and shows it");
+    }
+    assert_eq!(desk.app.visible, ids);
+    let sent = commands(&desk.asked);
+    assert!(!sent.iter().any(|c| matches!(c, Command::Remove { .. })));
+}
+
+#[test]
+fn after_a_removal_the_keys_go_on_from_the_same_place() {
+    let mut desk = Desk::new(12);
+    let ids = desk.app.visible.clone();
+    desk.click(desk.row(3).unwrap().center());
+    desk.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(desk.app.selection.ids().collect::<Vec<_>>(), [ids[4]]);
+    // Held down it does not eat its way through the list.
+    desk.hold(Key::Delete, Modifiers::NONE, 6);
+    assert_eq!(desk.app.visible.len(), 10);
+    desk.key(Key::End, Modifiers::NONE);
+    desk.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(desk.chosen(), [8], "the last one gone, the one before it");
+}
+
+#[test]
+fn a_task_that_goes_by_itself_leaves_nothing_chosen_but_the_place() {
+    let mut desk = Desk::new(12);
+    let ids = desk.app.visible.clone();
+    desk.click(desk.row(3).unwrap().center());
+    desk.app
+        .on_incoming(Incoming::Removed { id: ids[3] }, &desk.ctx.clone());
+    desk.rest(2);
+    assert!(desk.app.selection.is_empty(), "nobody chose the next one");
+    desk.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(desk.app.selection.focus(), Some(ids[4]));
+}
+
+#[test]
+fn esc_after_a_box_brings_back_only_what_is_still_there() {
+    let mut desk = Desk::new(12);
+    let gone = desk.app.visible[1];
+    desk.click(desk.row(1).unwrap().center());
+    desk.rest(12);
+    let (a, b) = (desk.row(3).unwrap().center(), desk.row(4).unwrap().center());
+    desk.down(a);
+    desk.go(b);
+    desk.go(b);
+    assert!(desk.app.pull.is_some());
+    desk.app
+        .on_incoming(Incoming::Removed { id: gone }, &desk.ctx.clone());
+    desk.rest(1);
+    desk.key(Key::Escape, Modifiers::NONE);
+    assert!(!desk.app.selection.contains(gone));
+    desk.up(b);
+}
+
+#[test]
+fn deleting_while_a_box_is_pulled_takes_only_what_was_in_it() {
+    let mut desk = Desk::new(12);
+    let ids = desk.app.visible.clone();
+    let (a, b) = (desk.row(2).unwrap().center(), desk.row(3).unwrap().center());
+    desk.down(a);
+    desk.go(b);
+    desk.go(b);
+    assert_eq!(desk.chosen(), [2, 3]);
+    desk.key(Key::Delete, Modifiers::NONE);
+    desk.go(b + vec2(3.0, 0.0));
+    assert_eq!(desk.app.selection.ids().collect::<Vec<_>>(), [ids[4]]);
+    desk.up(b);
+}
+
+#[test]
+fn a_double_click_low_in_the_list_means_the_row_under_the_pointer() {
+    {
+        let mut desk = Desk::new(40);
+        for id in desk.app.visible.clone() {
+            let mut task = desk.app.task(id).unwrap().clone();
+            task.state = TaskState::Paused;
+            desk.app.upsert(task);
+        }
+        desk.rest(2);
+        let low = (0..40).rfind(|i| desk.in_sight(*i)).unwrap();
+        let (id, at) = (desk.app.visible[low], desk.row(low).unwrap().center());
+        commands(&desk.asked);
+        desk.click(at);
+        assert_eq!(desk.chosen(), [low], "it answers at once");
+        desk.rest(3);
+        desk.click(at);
+        let sent = commands(&desk.asked);
+        assert!(
+            matches!(sent.as_slice(), [Command::Resume { id: x }] if *x == id),
+            "{sent:?}"
+        );
+        desk.rest(20);
+        assert!(desk.app.details_height > DETAILS_H - 1.0);
+        assert!(desk.in_sight(low), "the details must not cover it");
+    }
+}
+
+#[test]
+fn the_name_in_the_details_leads_back_to_its_row() {
+    let mut desk = Desk::new(60);
+    desk.click(desk.row(1).unwrap().center());
+    desk.rest(20);
+    let name = desk
+        .app
+        .task(desk.app.visible[1])
+        .unwrap()
+        .file_name
+        .clone();
+    desk.go(desk.row(2).unwrap().center());
+    for _ in 0..10 {
+        desk.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -300.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    desk.rest(20);
+    assert!(!desk.in_sight(1), "scrolled away");
+    let at = desk.at(&name);
+    desk.click(at);
+    desk.rest(3);
+    assert!(desk.in_sight(1));
+    assert_eq!(desk.chosen(), [1]);
+}
+
+#[test]
+fn opening_the_details_keeps_the_chosen_row_in_sight() {
+    let mut desk = Desk::new(40);
+    desk.app.details_open = false;
+    let low = (0..40).rfind(|i| desk.in_sight(*i)).unwrap() - 1;
+    desk.click(desk.row(low).unwrap().center());
+    desk.rest(20);
+    assert!(desk.in_sight(low));
+    // The sidebar has the same arrow; the one of the details is the last.
+    let arrow = crate::theme::I_CHEVRON_UP.to_string();
+    let at = desk.said.iter().rfind(|(t, _)| *t == arrow).unwrap().1;
+    desk.click(at.center());
+    assert!(desk.app.details_open);
+    desk.rest(20);
+    assert!(desk.in_sight(low));
+}
+
+#[test]
+fn the_list_never_shows_through_the_details_while_they_move() {
+    let mut desk = Desk::new(40);
+    let check = |desk: &Desk, others: &[String]| {
+        let top = desk.size.y - desk.app.details_height;
+        for (text, r) in &desk.said {
+            let below = r.bottom() > top + 1.0 && others.contains(text);
+            assert!(!below, "{text} at {r:?}, the details begin at {top}");
+        }
+    };
+    let name = |id: &TaskId| desk.app.task(*id).unwrap().file_name.clone();
+    let mut names: Vec<String> = desk.app.visible.iter().map(name).collect();
+    let chosen = names.remove(1);
+    desk.click(desk.row(1).unwrap().center());
+    let mut moved = 0;
+    for _ in 0..12 {
+        check(&desk, &names);
+        moved += usize::from((1.0..DETAILS_H - 6.0).contains(&desk.app.details_height));
+        desk.rest(1);
+    }
+    desk.frame(vec![press(Key::Escape)]);
+    for _ in 0..12 {
+        check(&desk, &names);
+        let height = desk.app.details_height;
+        if (DETAILS_BAR_H + 4.0..DETAILS_H - 6.0).contains(&height) {
+            moved += 1;
+            let top = desk.size.y - height;
+            let still = desk.said.iter().any(|(t, r)| *t == chosen && r.top() > top);
+            assert!(still, "it goes with what it showed");
+        }
+        desk.rest(1);
+    }
+    // With Windows' animations off it is simply there.
+    assert!(moved >= 4 || !crate::motion::on(), "{moved}");
+}
+
+#[test]
+fn the_right_button_on_another_row_chooses_just_that_one() {
+    let mut desk = Desk::new(12);
+    desk.click(desk.row(1).unwrap().center());
+    desk.rest(12);
+    let at = desk.row(3).unwrap().center();
+    desk.mods = CTRL;
+    desk.go(at);
+    desk.button(at, egui::PointerButton::Secondary, true);
+    desk.button(at, egui::PointerButton::Secondary, false);
+    desk.mods = Modifiers::NONE;
+    assert_eq!(desk.chosen(), [3]);
+}
+
+#[test]
+fn esc_leaves_the_search_field_and_down_goes_to_what_it_found() {
+    let mut desk = Desk::new(12);
+    desk.key(Key::F, CTRL);
+    let part = desk
+        .app
+        .task(desk.app.visible[2])
+        .unwrap()
+        .file_name
+        .clone();
+    desk.frame(vec![Event::Text(part.clone())]);
+    desk.rest(2);
+    assert_eq!(desk.app.search, part);
+    desk.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(desk.app.search, part, "what was typed stays");
+    desk.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(desk.app.search, "", "until it is asked for again");
+    desk.key(Key::F, CTRL);
+    desk.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(desk.chosen(), [0]);
+    desk.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(desk.chosen(), [1], "the keys are the list's now");
+}
+
+#[test]
+fn a_button_with_the_focus_leaves_the_list_its_keys() {
+    let mut desk = Desk::new(12);
+    desk.key(Key::Tab, Modifiers::NONE);
+    let focused = desk.ctx.memory(|m| m.focused());
+    assert!(focused.is_some() && focused != desk.app.row_focus);
+    desk.key(Key::A, CTRL);
+    assert_eq!(desk.chosen().len(), 12);
+    desk.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(desk.app.visible.len(), 0);
+}
+
+#[test]
+fn shift_f10_opens_the_menu_of_the_chosen_row_for_the_keyboard() {
+    let mut desk = Desk::new(40);
+    desk.key(Key::End, Modifiers::NONE);
+    let id = *desk.app.visible.last().unwrap();
+    desk.key(Key::F10, Modifiers::SHIFT);
+    desk.rest(3);
+    assert!(egui::Popup::is_any_open(&desk.ctx));
+    let near = desk.row(39).unwrap();
+    let item = desk.at("Remove");
+    assert!((item.y - near.center().y).abs() < 400.0 && near.x_range().contains(item.x));
+    // The first line has the focus, so Enter is enough.
+    assert!(desk.ctx.memory(|m| m.focused()).is_some());
+    desk.key(Key::Escape, Modifiers::NONE);
+    desk.rest(2);
+    assert!(!egui::Popup::is_any_open(&desk.ctx));
+    let row = Some(crate::views::row_id(id));
+    assert_eq!(desk.ctx.memory(|m| m.focused()), row, "back where it was");
+    assert_eq!(desk.app.selection.focus(), Some(id));
+}
+
+#[test]
+fn enter_on_a_dead_link_asks_for_a_new_one() {
+    let mut desk = Desk::with(crate::demo::demo_tasks("temp"));
+    let dead = |t: &&TaskView| {
+        let step = model::next_step(&t.state);
+        step == Some(model::RecoveryStep::FetchNewLink)
+    };
+    let id = desk.app.tasks.iter().find(dead).unwrap().id;
+    commands(&desk.asked);
+    desk.app.selection.select_only(id);
+    desk.key(Key::Enter, Modifiers::NONE);
+    assert!(desk.app.relink.as_ref().is_some_and(|r| r.id == id));
+    assert!(commands(&desk.asked).is_empty());
+}
+
+#[test]
+fn the_scroll_bar_scrolls_and_pulls_no_box() {
+    let mut desk = Desk::new(200);
+    let row = desk.row(1).unwrap();
+    let mut moved = false;
+    // The bar stands in its own strip right of the rows.
+    for x in [row.right() + 5.0, row.right() + 9.0] {
+        desk.down(pos2(x, 200.0));
+        desk.go(pos2(x, 260.0));
+        desk.go(pos2(x, 300.0));
+        assert!(desk.app.pull.is_none(), "{x}");
+        moved |= !desk.in_sight(1);
+        desk.up(pos2(x, 300.0));
+        desk.app.selection.clear();
+        desk.rest(12);
+    }
+    assert!(moved, "the bar scrolls the list");
+}
+
+#[test]
+fn a_box_moves_the_list_along_at_the_edge_of_the_screen() {
+    let mut desk = Desk::new(200);
+    let at = desk.row(3).unwrap().center();
+    desk.down(at);
+    // Maximized there is nothing below the window to pull to.
+    let edge = pos2(at.x, desk.size.y - 2.0);
+    desk.go(edge);
+    desk.rest(80);
+    assert!(desk.chosen().len() > 14, "{}", desk.chosen().len());
+    assert_eq!(desk.chosen()[0], 3);
+    desk.up(edge);
+}
+
+/// Everything a person can do, in made-up orders of 60 steps each.
+#[test]
+fn any_order_of_steps_keeps_the_selection_whole_and_loses_no_task() {
+    for seed in 1..=12u64 {
+        let mut desk = Desk::new(24);
+        let all: BTreeSet<TaskId> = desk.app.visible.iter().copied().collect();
+        let mut dead = BTreeSet::new();
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut dice = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        let mut held = false;
+        for step in 0..60 {
+            let at = pos2(500.0 + dice(200) as f32, 130.0 + dice(560) as f32);
+            match dice(13) {
+                0 if !held => {
+                    desk.down(at);
+                    held = true;
+                }
+                1 if held => {
+                    desk.up(at);
+                    held = false;
+                }
+                2 | 3 => desk.go(at),
+                4 => desk.key(Key::Escape, Modifiers::NONE),
+                5 => desk.key(Key::Delete, Modifiers::NONE),
+                6 | 7 => desk.key(Key::Z, CTRL),
+                8 => desk.key(Key::ArrowDown, Modifiers::SHIFT),
+                9 => desk.key(Key::A, CTRL),
+                10 => {
+                    // The service removes one, as another window might.
+                    let id = TaskId(all.iter().nth(dice(24)).unwrap().0);
+                    dead.insert(id);
+                    desk.app
+                        .on_incoming(Incoming::Removed { id }, &desk.ctx.clone());
+                }
+                11 => {
+                    let tasks = desk.app.tasks.clone();
+                    desk.app
+                        .on_incoming(Incoming::Tasks { tasks }, &desk.ctx.clone());
+                }
+                _ => desk.app.toast(format!("note {step}"), Tone::Gray),
+            }
+            desk.rest(1);
+            desk.chosen();
+            let app = &desk.app;
+            let chosen = !app.selection.is_empty();
+            assert_eq!(app.selection.primary().is_some(), chosen);
+            for id in app.selection.focus().iter().chain(&app.selection.primary()) {
+                assert!(app.visible.contains(id), "seed {seed} step {step}");
+            }
+            for c in commands(&desk.asked) {
+                if let Command::Remove { id, .. } = c {
+                    dead.insert(id);
+                }
+            }
+            let offered = app.toasts.iter().filter_map(|t| t.undo.as_ref());
+            let offered: BTreeSet<TaskId> = offered.flat_map(|u| u.ids.clone()).collect();
+            for id in all.difference(&dead) {
+                let seen = app.visible.contains(id);
+                assert!(
+                    seen != offered.contains(id),
+                    "seed {seed} step {step}: {id:?} is lost"
+                );
+            }
+        }
+    }
+}
