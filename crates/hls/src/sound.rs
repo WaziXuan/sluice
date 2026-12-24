@@ -14,23 +14,24 @@ use sluice_core::{
 };
 use tokio::sync::watch;
 
-use crate::{join, run};
+use crate::{Ffmpeg, join, run};
 
 const REPORT: Duration = Duration::from_millis(200);
 
 pub struct SoundEngine {
     inner: Arc<dyn Engine>,
-    ffmpeg: Option<PathBuf>,
+    ffmpeg: Ffmpeg,
 }
 
 impl SoundEngine {
     /// `inner` downloads ordinary files.
-    pub fn new(inner: Arc<dyn Engine>, ffmpeg: Option<PathBuf>) -> Self {
+    pub fn new(inner: Arc<dyn Engine>, ffmpeg: impl Into<Ffmpeg>) -> Self {
+        let ffmpeg = ffmpeg.into();
         Self { inner, ffmpeg }
     }
 
-    fn ffmpeg(&self) -> Result<&Path> {
-        self.ffmpeg.as_deref().ok_or_else(needs_ffmpeg)
+    fn ffmpeg(&self) -> Result<PathBuf> {
+        self.ffmpeg.find().ok_or_else(Error::needs_ffmpeg)
     }
 
     async fn probe_sound(&self, request: &RequestSpec, sound: &Sound) -> Result<ProbeInfo> {
@@ -63,7 +64,7 @@ impl SoundEngine {
     }
 
     async fn run_sound(&self, job: Job, ctx: JobContext) -> Result<Outcome> {
-        let ffmpeg = self.ffmpeg()?;
+        let ffmpeg = &self.ffmpeg()?;
         let part_dir = run::part_path(&job.target);
         run::claim_part_dir(&part_dir, job.id).await?;
 
@@ -323,13 +324,6 @@ impl CheckpointSink for PartSaves {
         };
         self.all.save(id, self.index, part)
     }
-}
-
-pub(crate) fn needs_ffmpeg() -> Error {
-    Error::new(
-        ErrorKind::InvalidInput,
-        "无法处理声音：这需要 ffmpeg，但电脑上没有找到",
-    )
 }
 
 fn playlist_refused() -> Error {

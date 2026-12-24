@@ -264,8 +264,11 @@ pub async fn run(
 
     // Taken out of the joined file at the end; better to say now that it cannot be.
     let extract = job.request.sound_only() && !audio_only;
-    if extract && ffmpeg.is_none() {
-        return Err(crate::sound::needs_ffmpeg());
+    let must_join = selected.audio.is_some()
+        || selected.video.changes_map()
+        || (audio_only && selected.video.is_fmp4());
+    if (extract || must_join) && ffmpeg.is_none() {
+        return Err(Error::needs_ffmpeg());
     }
 
     let part_dir = part_path(&job.target);

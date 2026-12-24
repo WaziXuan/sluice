@@ -79,19 +79,7 @@ pub async fn join(
         || video.changes_map()
         || audio.as_ref().is_some_and(StreamFiles::changes_map);
     if needs_ffmpeg {
-        let Some(ffmpeg) = ffmpeg else {
-            let reason = if audio.is_some() {
-                "有独立音轨"
-            } else {
-                "初始化段在播放中途发生变化"
-            };
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "无法合并：{reason}，需要 ffmpeg 才能合并（直接拼接会丢失声音或损坏文件）。请安装 ffmpeg 并放到 PATH 后重试。"
-                ),
-            ));
-        };
+        let ffmpeg = ffmpeg.ok_or_else(Error::needs_ffmpeg)?;
         return join_with_ffmpeg(part_dir, &video, audio.as_ref(), ffmpeg, remux_mp4, cancel).await;
     }
 
@@ -174,12 +162,7 @@ pub(crate) async fn join_audio_only(
         return Ok(Produced { file, ext });
     }
 
-    let ffmpeg = ffmpeg.ok_or_else(|| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "无法保存仅音频：此音轨格式需要 ffmpeg 抽取或封装",
-        )
-    })?;
+    let ffmpeg = ffmpeg.ok_or_else(Error::needs_ffmpeg)?;
     let list = write_local_playlist(part_dir, "extract_audio.m3u8", &audio, None).await?;
     let file = part_dir.join("extract-audio.out");
     match tokio::fs::remove_file(&file).await {

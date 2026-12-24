@@ -132,7 +132,9 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
             "not found (HLS tasks will not remux to MP4)"
         }
     ));
-    let factory = crate::factory::engine_factory(ffmpeg);
+    let dir = exe_dir.clone();
+    let find = move || crate::tools::find_ffmpeg(dir.as_deref());
+    let factory = crate::factory::engine_factory(sluice_hls::Ffmpeg::found_by(find));
     let manager = match Manager::start(Arc::clone(&store), factory).await {
         Ok(manager) => manager,
         Err(err) => {

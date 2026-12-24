@@ -142,6 +142,11 @@ impl MediaPlaylist {
         self.pieces.iter().any(|piece| piece.map.is_some())
     }
 
+    /// Only ffmpeg can join pieces of different formats.
+    pub fn changes_map(&self) -> bool {
+        self.pieces.windows(2).any(|two| two[0].map != two[1].map)
+    }
+
     /// Digest of what the playlist is made of: names, lengths, order and encryption of
     /// the pieces. Hosts, folders and queries change with every signed link, so they are
     /// left out. Another fingerprint means that stored pieces cannot be used.

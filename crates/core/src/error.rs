@@ -23,6 +23,10 @@ pub enum ErrorKind {
     Internal,
 }
 
+/// The whole message of the error for something that only ffmpeg can do, when it is not
+/// on this computer. See `Error::is_needs_ffmpeg`.
+pub const NEEDS_FFMPEG: &str = "无法完成：这需要 ffmpeg，但电脑上没有找到，请安装后重试";
+
 /// How the message of an error begins when a server lacks pieces of a video; their number
 /// follows. The window shows it as it is.
 pub const PIECES_MISSING: &str = "无法下载完整：服务器缺少 ";
@@ -49,6 +53,12 @@ impl Error {
     pub fn with_status(mut self, status: u16) -> Self {
         self.status = Some(status);
         self
+    }
+    pub fn needs_ffmpeg() -> Self {
+        Self::new(ErrorKind::InvalidInput, NEEDS_FFMPEG)
+    }
+    pub fn is_needs_ffmpeg(&self) -> bool {
+        self.message == NEEDS_FFMPEG
     }
     pub fn retryable(&self) -> bool {
         matches!(self.kind, ErrorKind::Network | ErrorKind::Timeout)

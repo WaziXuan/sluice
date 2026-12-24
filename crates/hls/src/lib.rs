@@ -14,19 +14,42 @@ pub use run::verify_relink_identity;
 pub use sound::SoundEngine;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use sluice_core::{
     BoxFuture, Engine, Job, JobContext, Outcome, ProbeInfo, RequestSpec, Result, TaskKind,
 };
 
+/// Where ffmpeg is. It is looked for whenever it is needed, because the user may install
+/// it after being told that it is missing.
+#[derive(Clone)]
+pub struct Ffmpeg(Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>);
+
+impl Ffmpeg {
+    pub fn found_by(find: impl Fn() -> Option<PathBuf> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(find))
+    }
+
+    pub(crate) fn find(&self) -> Option<PathBuf> {
+        (self.0)()
+    }
+}
+
+impl From<Option<PathBuf>> for Ffmpeg {
+    fn from(path: Option<PathBuf>) -> Self {
+        Self::found_by(move || path.clone())
+    }
+}
+
 pub struct HlsEngine {
     client: reqwest::Client,
-    ffmpeg: Option<PathBuf>,
+    ffmpeg: Ffmpeg,
 }
 
 impl HlsEngine {
     /// `ffmpeg`: used only to remux (`-c copy`); without it the result stays .ts.
-    pub fn new(client: reqwest::Client, ffmpeg: Option<PathBuf>) -> Self {
+    pub fn new(client: reqwest::Client, ffmpeg: impl Into<Ffmpeg>) -> Self {
+        let ffmpeg = ffmpeg.into();
         Self { client, ffmpeg }
     }
 
@@ -74,7 +97,7 @@ impl Engine for HlsEngine {
     fn run(&self, job: Job, ctx: JobContext) -> BoxFuture<'_, Result<Outcome>> {
         Box::pin(async move {
             sound::no_second_link(&job.request)?;
-            run::run(&self.client, self.ffmpeg.as_deref(), job, ctx).await
+            run::run(&self.client, self.ffmpeg.find().as_deref(), job, ctx).await
         })
     }
 }

@@ -224,7 +224,7 @@ async fn explicit_track_selection_fetches_only_selected_language() {
     assert!(error.message.contains("ffmpeg"));
     let requests = server.seen();
     let paths: Vec<_> = requests[before..].iter().map(|r| r.path.as_str()).collect();
-    assert!(paths.contains(&"/b.m3u8") && paths.contains(&"/b.aac"));
+    assert!(paths.contains(&"/b.m3u8") && !paths.contains(&"/b.aac"));
     assert!(!paths.contains(&"/a.m3u8") && !paths.contains(&"/a.aac"));
     assert!(!dir.path().join("v.mp4").exists());
 }
@@ -467,13 +467,9 @@ async fn track_external_audio_without_ffmpeg_cannot_publish_silent_video() {
     let err = run_job(&engine(None), job, job_context(None))
         .await
         .expect_err("requires mux");
-    assert!(err.message.contains("ffmpeg"));
-    assert!(
-        server
-            .seen()
-            .iter()
-            .any(|request| request.path == "/audio.ts")
-    );
+    assert!(err.is_needs_ffmpeg());
+    // Said before anything is downloaded.
+    assert!(!server.seen().iter().any(|r| r.path.ends_with(".ts")));
     assert!(!dir.path().join("v.mp4").exists());
     assert!(!dir.path().join("v.ts").exists());
 }
@@ -1669,8 +1665,7 @@ async fn separate_audio_without_ffmpeg_is_an_error_not_silent_video() {
         .await
         .expect_err("needs ffmpeg");
     assert_eq!(err.kind, ErrorKind::InvalidInput);
-    assert!(err.message.contains("ffmpeg"), "{}", err.message);
-    assert!(err.message.contains("音轨"), "{}", err.message);
+    assert!(err.is_needs_ffmpeg(), "{}", err.message);
     assert!(!dir.path().join("sep.mp4").exists());
     assert!(!dir.path().join("sep.ts").exists());
 }
@@ -2694,4 +2689,32 @@ async fn a_dead_link_is_given_up_soon() {
         .unwrap_err();
     assert_eq!(error.status, Some(404));
     assert!(server.seen().len() < 100, "{}", server.seen().len());
+}
+
+#[tokio::test]
+async fn ffmpeg_is_found_after_it_was_installed() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let media = media_dir();
+    let (files, _) = generate_separate_media(&ffmpeg, media.path()).expect("media");
+    let server = TestServer::start().await;
+    for (name, bytes) in files {
+        server.set(&format!("/{name}"), route(bytes));
+    }
+    let installed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let place = installed.clone();
+    let hls = HlsEngine::new(
+        client(),
+        sluice_hls::Ffmpeg::found_by(move || place.lock().unwrap().clone()),
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let url = server.url("/master.m3u8");
+    let job = make_job(&url, vec![], dir.path(), "v.mp4", 2, true, None, None);
+    let error = run_job(&hls, job.clone(), job_context(None))
+        .await
+        .unwrap_err();
+    assert!(error.is_needs_ffmpeg());
+    *installed.lock().unwrap() = Some(ffmpeg);
+    assert!(run_job(&hls, job, job_context(None)).await.is_ok());
 }
