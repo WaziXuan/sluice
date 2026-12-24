@@ -1386,3 +1386,46 @@ async fn a_finished_video_no_longer_lists_its_versions() {
     let view = h.wait_state(id, |s| *s == TaskState::Done).await;
     assert!(view.variants.is_empty());
 }
+
+/// The extension asks again with the same number when the first answer does not come. The
+/// look of the first request may still be under way, and its connection may be gone.
+#[tokio::test(start_paused = true)]
+async fn asking_again_during_the_look_makes_no_second_task() {
+    for first_is_gone in [false, true] {
+        let h = Harness::new(Settings {
+            capture: CaptureMode::Direct,
+            ..fast_settings()
+        })
+        .await;
+        h.http().set_run(RunScript::Hold);
+        let gate = Arc::new(Notify::new());
+        h.http()
+            .set_probe(ProbeScript::Gate(gate.clone(), probe_info(TaskKind::Http)));
+        let ask = || {
+            let manager = h.manager.clone();
+            tokio::spawn(async move {
+                let request = taken_from_the_browser("a.zip", "again");
+                manager.capture_checked(request).await
+            })
+        };
+        let first = ask();
+        h.wait_until_probe_calls(1).await;
+        if first_is_gone {
+            first.abort();
+        }
+        let second = ask();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        gate.notify_one();
+        let answer = within(Duration::from_secs(2), second).await.unwrap();
+        let id = answer.task.expect("the one task").id;
+        if !first_is_gone {
+            let answer = within(Duration::from_secs(2), first).await.unwrap();
+            assert_eq!(answer.task.expect("the same task").id, id);
+        }
+        // And once more after it is all over.
+        let late = ask().await.unwrap();
+        assert_eq!(late.task.unwrap().id, id);
+        assert_eq!(h.http().probe_calls().len(), 1);
+        assert_eq!(h.list().await.len(), 1);
+    }
+}
