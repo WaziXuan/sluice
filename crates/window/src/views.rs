@@ -1536,7 +1536,7 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         .ctx()
         .animate_bool_with_time(resp.id.with("selected"), selected, time);
     // A gap between two selected rows, so each stays one thing.
-    let back = rect.shrink2(vec2(0.0, 3.0));
+    let back = rect.shrink2(vec2(0.0, 1.0));
     let outline = |opacity: f32| {
         let line = Stroke::new(1.0, accent().gamma_multiply(opacity));
         p.rect_stroke(back, 8, line, StrokeKind::Inside);
@@ -1545,7 +1545,9 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         p.rect_filled(back, 8, hover().gamma_multiply(fade * (1.0 - lit)));
     }
     if lit > 0.0 {
-        p.rect_filled(back, 8, selected_bg().gamma_multiply(lit));
+        // With several, the ticked boxes say it already.
+        let strength = if sole { 1.0 } else { 0.6 };
+        p.rect_filled(back, 8, selected_bg().gamma_multiply(lit * strength));
     }
     let down = motion::pushed(ui.ctx(), &resp) && ui.ctx().dragged_id().is_none();
     let press = resp.id.with("press");
