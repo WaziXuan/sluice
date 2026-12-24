@@ -209,12 +209,35 @@ fn hand(r: Response) -> Response {
     r.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// Shows what the keyboard is at. Only Tab brings the focus to something that is not
+/// typed into, so nobody sees this who uses the mouse.
+pub fn focus_ring(p: &egui::Painter, r: Rect, radius: u8) {
+    p.rect_stroke(r, radius, Stroke::new(2.0, accent()), StrokeKind::Inside);
+}
+
+/// Around a button, with a gap: some are filled with the same colour.
+fn ringed(ui: &Ui, r: Response) -> Response {
+    if r.has_focus() {
+        focus_ring(ui.painter(), r.rect.expand(3.0), 8);
+    }
+    r
+}
+
 fn press(ui: &mut Ui, b: egui::Button) -> Response {
-    hand(feel(ui, Feel::Button, |ui| ui.add(b)).0)
+    let r = hand(feel(ui, Feel::Button, |ui| ui.add(b)).0);
+    ringed(ui, r)
 }
 
 pub fn button(ui: &mut Ui, label: &str) -> Response {
     press(ui, egui::Button::new(label).min_size(vec2(0.0, CONTROL_H)))
+}
+
+/// For what is seldom needed: only text until the pointer is over it.
+pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
+    let b = egui::Button::new(txt(label, 13.0, text2()))
+        .frame_when_inactive(false)
+        .min_size(vec2(0.0, CONTROL_H));
+    press(ui, b)
 }
 
 pub fn ico_button(ui: &mut Ui, code: char, label: &str) -> Response {
@@ -227,7 +250,8 @@ fn filled(ui: &mut Ui, job: LayoutJob, fill: Color32, line: Stroke) -> Response 
         .fill(fill)
         .stroke(line)
         .min_size(vec2(0.0, CONTROL_H));
-    hand(feel(ui, Feel::Accent, |ui| ui.add(b)).0)
+    let r = hand(feel(ui, Feel::Accent, |ui| ui.add(b)).0);
+    ringed(ui, r)
 }
 
 fn bold(label: &str, color: Color32) -> LayoutJob {
@@ -255,6 +279,7 @@ pub fn icon_button(ui: &mut Ui, code: char, tip: &str) -> Response {
         .frame_when_inactive(false)
         .min_size(vec2(28.0, 28.0));
     let r = hand(feel(ui, Feel::Icon, |ui| ui.add(b)).0);
+    let r = ringed(ui, r);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
     if tip.is_empty() {
         r
@@ -295,7 +320,7 @@ fn menu(
             })
             .0
     });
-    let r = hand(r);
+    let r = ringed(ui, hand(r));
     if tip.is_empty() || egui::Popup::is_any_open(ui.ctx()) {
         r
     } else {
@@ -355,6 +380,19 @@ pub fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
         w.inactive.bg_stroke = Stroke::new(1.0, border_strong());
         w.hovered.bg_stroke = Stroke::new(1.0, text3());
         ui.add(edit.margin(Margin::symmetric(10, 7)))
+    })
+    .inner
+}
+
+/// A field in a list: its outline shows under the pointer and while it is used.
+pub fn quiet_field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, border_strong());
+        v.extreme_bg_color = Color32::TRANSPARENT;
+        v.text_edit_bg_color = None;
+        ui.add(edit.margin(Margin::symmetric(10, 5)))
     })
     .inner
 }

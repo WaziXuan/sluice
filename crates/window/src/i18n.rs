@@ -30,7 +30,6 @@ impl Lang {
         }
     }
 
-    #[cfg(test)]
     pub fn code(self) -> &'static str {
         match self {
             Lang::Zh => "zh-CN",

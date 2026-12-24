@@ -107,6 +107,7 @@ impl App {
         };
         let count = |f: Filter| self.shown().filter(|t| f.matches(t)).count();
         let states = Filter::STATES.map(|f| (f, count(f)));
+        let active = active_tone(self.shown().map(|t| &t.state));
         let kinds = Category::ALL.map(|c| (Filter::Kind(c), count(Filter::Kind(c))));
         let (mut go, mut settings, mut update) = (None, false, false);
         let mut plugins = false;
@@ -144,7 +145,7 @@ impl App {
                 let on = |f| self.view == View::List && self.filter == f;
                 for (i, (f, n)) in states.into_iter().enumerate() {
                     let (icon, tone) = match f {
-                        Filter::Active => (I_ACTIVE, Tone::Accent),
+                        Filter::Active => (I_ACTIVE, active),
                         Filter::Done => (I_DONE, Tone::Gray),
                         Filter::Failed => (I_FAILED, Tone::Red),
                         _ => (I_ALL, Tone::Gray),
@@ -300,8 +301,11 @@ impl App {
             let w = ui.available_width();
             let (r, resp) = ui.allocate_exact_size(vec2(w, 46.0), Sense::click());
             let p = ui.painter();
-            if resp.hovered() || resp.has_focus() {
+            if resp.hovered() {
                 p.rect_filled(r, 6, hover());
+            }
+            if resp.has_focus() {
+                focus_ring(p, r.shrink(1.0), 6);
             }
             let y = if second.is_empty() { 23.0 } else { 15.0 };
             let icon = match tone {
@@ -347,14 +351,17 @@ impl App {
                 self.open_new("");
             }
             self.list_menu(ui);
-            let sort = self.sort;
+            let (sort, reverse) = (self.sort, self.reverse);
+            let tick = |on| if on { I_CHECK } else { '\0' };
             choice_menu(ui, sort.label(lang), lang.sort_tip(), |ui| {
                 for s in Sort::ALL {
-                    let tick = if s == sort { I_CHECK } else { '\0' };
-                    if menu_item(ui, tick, s.label(lang)).clicked() {
-                        self.sort = s;
-                        self.dirty_list = true;
+                    if menu_item(ui, tick(s == sort), s.label(lang)).clicked() {
+                        self.sort_by(s, false);
                     }
+                }
+                menu_line(ui);
+                if menu_item(ui, tick(reverse), lang.sort_reverse()).clicked() {
+                    self.sort_by(sort, !reverse);
                 }
             });
             self.search_field(ui, if narrow { 130.0 } else { 190.0 });
@@ -367,6 +374,51 @@ impl App {
             return self.empty_state(ui);
         }
         self.rows(ui);
+    }
+
+    fn sort_by(&mut self, sort: Sort, reverse: bool) {
+        (self.sort, self.reverse) = (sort, reverse);
+        self.dirty_list = true;
+    }
+
+    /// A heading to sort by: again, the other way round. Its arrow points up when the
+    /// small ones come first.
+    fn heading(&mut self, ui: &mut Ui, at: egui::Pos2, align: Align2, name: &str, sort: Sort) {
+        let on = self.sort == sort;
+        let galley = |color| {
+            let font = plain(12.0);
+            ui.painter().layout_no_wrap(name.into(), font, color)
+        };
+        let r = align.anchor_size(at, galley(text3()).size());
+        let id = Id::new(("heading", sort.label(Lang::En)));
+        let resp = ui
+            .interact(r.expand2(vec2(6.0, 6.0)), id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let color = if on || resp.hovered() || resp.has_focus() {
+            text()
+        } else {
+            text3()
+        };
+        ui.painter().galley(r.min, galley(color), color);
+        if resp.has_focus() {
+            focus_ring(ui.painter(), resp.rect, 4);
+        }
+        if on {
+            let up = (sort == Sort::Size) == self.reverse;
+            let icon = if up { I_CHEVRON_UP } else { I_CHEVRON_DOWN };
+            // Beside the word, on the side where there is room.
+            let x = match align.x() {
+                Align::Min => r.right() + 11.0,
+                _ => r.left() - 9.0,
+            };
+            let font = FontId::new(12.0, icons());
+            let at = egui::pos2(x, r.center().y);
+            ui.painter()
+                .text(at, Align2::CENTER_CENTER, icon, font, color);
+        }
+        if resp.clicked() {
+            self.sort_by(sort, on && !self.reverse);
+        }
     }
 
     fn search_field(&mut self, ui: &mut Ui, width: f32) {
@@ -447,7 +499,13 @@ impl App {
                 (range.max, Align2::RIGHT_CENTER)
             };
             let at = egui::pos2(x, rect.center().y);
-            ui.painter().text(at, align, name, plain(12.0), text3());
+            match i {
+                0 => self.heading(ui, at, align, name, Sort::Name),
+                4 => self.heading(ui, at, align, name, Sort::Size),
+                _ => {
+                    ui.painter().text(at, align, name, plain(12.0), text3());
+                }
+            }
         }
         let line = Stroke::new(1.0, border());
         ui.painter()
@@ -457,6 +515,7 @@ impl App {
         let (mut acts, mut picked) = (Vec::new(), None);
         // Under the rows: they get the clicks, this gets the pulling, also beside them.
         let list = ui.available_rect_before_wrap();
+        self.page = (list.height() / ROW_H) as usize;
         let zone = list.expand2(vec2(24.0, 0.0));
         let ground = ui.interact(zone, Id::new("list-ground"), Sense::click_and_drag());
         let scroll_id = ui.make_persistent_id(egui::IdSalt::new("tasks"));
@@ -493,8 +552,15 @@ impl App {
                 .pull(&pull.before, &visible[touched], &visible, down, pull.mods);
         }
         let sole = self.selection.ids().nth(1).is_none();
+        let at = self.selection.focus().or(self.selection.primary());
         let focus = self.selection.focus().filter(|_| !sole);
+        let mut focused = None;
         let out = area.show_rows(ui, ROW_H, visible.len(), |ui, range| {
+            // Tab stops at the list once, at the row the keys go on from.
+            let first = visible.get(range.start).copied();
+            let stop = at
+                .filter(|id| visible[range.clone()].contains(id))
+                .or(first);
             for i in range {
                 let id = visible[i];
                 let Some(task) = self.task(id) else { continue };
@@ -504,10 +570,14 @@ impl App {
                     selected,
                     sole,
                     focus: focus == Some(id),
+                    stop: stop == Some(id),
                     line: !next.is_some_and(|id| self.selection.contains(*id)),
                     priority: self.priority_tier(id),
                 };
                 let resp = row(ui, task, look, lang, &mut acts);
+                if resp.has_focus() {
+                    focused = Some(resp.id);
+                }
                 if resp.clicked() || (resp.secondary_clicked() && !selected) {
                     let mods = ui.input(|i| Mods {
                         ctrl: i.modifiers.command,
@@ -529,6 +599,7 @@ impl App {
                 });
             }
         });
+        self.row_focus = focused;
         if let Some((id, mods)) = picked {
             self.selection.click(id, &visible, mods);
         } else if ground.clicked() && ui.input(|i| i.modifiers.is_none()) {
@@ -725,6 +796,12 @@ impl App {
         let shown = motion::opening(&ctx, Id::new("details"), open);
         let height = shown * egui::lerp(56.0..=236.0, full);
         self.details_height = height;
+        if self.keep_shown {
+            // The panel that opens must not cover the row the keys went to. A clicked row
+            // stays under the pointer instead.
+            self.keep_shown = open && (shown < 1.0 || (large && self.details_open && full < 1.0));
+            self.scroll_to = self.selection.focus().or(self.scroll_to);
+        }
         if height <= 0.0 {
             return;
         }
@@ -797,7 +874,7 @@ impl App {
                         .filter(|id| self.task(**id).is_some_and(|t| fits(&t.state)))
                         .count()
                 };
-                let (resumable, pausable) = (fitting(model::can_resume), fitting(model::can_pause));
+                let (resumable, pausable) = (fitting(model::can_start), fitting(model::can_pause));
                 if one && t.state == TaskState::Done {
                     if ico_button(ui, I_FOLDER, lang.act_open_folder()).clicked() {
                         acts.push(Act::OpenFolder(t.id));
@@ -809,14 +886,23 @@ impl App {
                 if !one && ico_button(ui, I_CLOSE, lang.act_remove()).clicked() {
                     acts.push(Act::Remove(ids.to_vec()));
                 }
-                if one && model::link_expired(&t.state) {
-                    if primary_ico_button(ui, I_LINK, lang.act_relink()).clicked() {
-                        acts.push(Act::Relink(t.id));
+                if one && let Some(step) = model::next_step(&t.state) {
+                    use model::RecoveryStep::{OpenFolder, OpenProxySettings};
+                    if let Some((icon, label, act)) = step_button(lang, step, t.id)
+                        && primary_ico_button(ui, icon, label).clicked()
+                    {
+                        acts.push(act);
+                    }
+                    // Trying again comes after these two, and nobody else would do it.
+                    if matches!(step, OpenFolder | OpenProxySettings)
+                        && ico_button(ui, I_PLAY, lang.act_retry()).clicked()
+                    {
+                        acts.push(Act::Resume(ids.to_vec()));
                     }
                 } else if resumable > 0 {
-                    let failed = one && matches!(t.state, TaskState::Failed { .. });
-                    let label = if failed {
-                        lang.act_retry()
+                    let asks = fitting(|s| *s == TaskState::AwaitingConfirm);
+                    let label = if asks == resumable {
+                        lang.act_download()
                     } else {
                         lang.act_resume()
                     };
@@ -912,7 +998,7 @@ impl App {
         let mut facts = Vec::new();
         match &t.state {
             TaskState::Failed { error } => {
-                let text = model::error_text(lang, error);
+                let text = model::failure_text(lang, error);
                 facts.push(text.trim_end_matches('.').to_string());
             }
             state => facts.push(
@@ -951,7 +1037,8 @@ impl App {
         paint_pieces(ui.painter(), bar, t);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.set_min_height(28.0);
+            // As high as the fields from the start, or the first words sit higher.
+            ui.set_min_height(if done { 28.0 } else { CONTROL_H });
             ui.spacing_mut().item_spacing.x = 6.0;
             if done {
                 ui.label(ico(I_CLOCK, 15.0, text3()));
@@ -1007,7 +1094,7 @@ impl App {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(ui, icon, tip).clicked() {
-                        acts.push([Act::CopyLink(t.id), Act::OpenFolder(t.id)][i].clone());
+                        acts.push([Act::CopyLinks(vec![t.id]), Act::OpenFolder(t.id)][i].clone());
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         one_line(ui, value, 12.0, text2());
@@ -1098,7 +1185,7 @@ pub fn nav_item(
             p.rect_filled(rect, 6, hover().gamma_multiply(over));
         }
         if resp.has_focus() {
-            p.rect_stroke(rect, 6, Stroke::new(1.5, accent()), StrokeKind::Inside);
+            focus_ring(p, rect.shrink(1.0), 6);
         }
         p.text(
             rect.left_center() + vec2(21.0, 0.0),
@@ -1132,6 +1219,19 @@ pub fn nav_item(
     };
     let (resp, down) = feel(ui, Feel::Tile, paint);
     (resp.on_hover_cursor(CursorIcon::PointingHand), down)
+}
+
+/// The count of unfinished tasks stands out when one waits for the user or is running.
+fn active_tone<'a>(states: impl Iterator<Item = &'a TaskState>) -> Tone {
+    let mut tone = Tone::Gray;
+    for state in states {
+        match tone_of(state) {
+            Tone::Yellow => return Tone::Yellow,
+            Tone::Accent => tone = Tone::Accent,
+            _ => {}
+        }
+    }
+    tone
 }
 
 pub fn tone_of(s: &TaskState) -> Tone {
@@ -1175,16 +1275,27 @@ struct Look {
     sole: bool,
     /// Reached last of several.
     focus: bool,
+    /// The one row that Tab stops at.
+    stop: bool,
     /// A line under it: not towards a selected row.
     line: bool,
+}
+
+pub fn row_id(id: TaskId) -> Id {
+    Id::new(("task", id.0))
 }
 
 /// One task: file and state, progress, speed, time left, size and two buttons.
 fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -> Response {
     let Look { selected, sole, .. } = look;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    let sense = if look.stop {
+        Sense::click()
+    } else {
+        Sense::CLICK
+    };
     let resp = ui
-        .interact(rect, Id::new(("task", t.id.0)), Sense::click())
+        .interact(rect, row_id(t.id), sense)
         .on_hover_cursor(CursorIcon::PointingHand);
     let over = ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none();
     let columns = Columns::new(rect);
@@ -1222,6 +1333,15 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         let from = rect.left() + PAD + 46.0;
         p.hline(from..=rect.right() - PAD, rect.bottom() - 0.5, line);
     }
+    if resp.has_focus() {
+        focus_ring(p, back.shrink(1.0), 8);
+        // Up and down go through the list, not to whatever is above or below.
+        let filter = egui::EventFilter {
+            vertical_arrows: true,
+            ..Default::default()
+        };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, filter));
+    }
     let y = rect.center().y;
     let name = columns.0[0];
     let tile = Rect::from_center_size(egui::pos2(name.min + 17.0, y), vec2(34.0, 34.0));
@@ -1251,7 +1371,7 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
             crate::priority_ui::waiting_text(lang, &t.state, look.priority).map(str::to_string)
         })
         .unwrap_or_else(|| match &t.state {
-            TaskState::Failed { error } => model::error_text(lang, error),
+            TaskState::Failed { error } => model::failure_text(lang, error),
             state => model::status_of(state).label(lang).to_string(),
         });
     let color = match tone {
@@ -1262,7 +1382,19 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     let font = FontId::new(15.0, icons());
     let icon = state_icon(&t.state);
     p.text(at, Align2::CENTER_CENTER, icon, font, tone.solid());
-    let g = cut(p, &state, plain(12.0), color, room - 20.0);
+    let mut g = cut(p, &state, plain(12.0), color, room - 20.0);
+    // A reason too long for its column goes on below the bar, which then stands beside
+    // the name. No speed or time is in the way.
+    let long = g.elided && (tone == Tone::Red || t.retry.is_some());
+    if long {
+        let room = columns.0[4].min - GAP - left - 20.0;
+        g = cut(p, &state, plain(12.0), color, room);
+    }
+    let resp = if g.elided {
+        resp.on_hover_text(&state)
+    } else {
+        resp
+    };
     p.galley(
         egui::pos2(left + 20.0, y + 10.5 - g.size().y / 2.0),
         g,
@@ -1270,24 +1402,30 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     );
 
     let progress = columns.0[1];
+    let level = if long { y - 10.0 } else { y };
+    let moving = matches!(t.state, TaskState::Running | TaskState::Merging);
+    let nothing = !moving && fmt::progress_fraction(t) == 0.0;
     if t.state == TaskState::Done {
         let at = lang.moment(t.finished_unix.unwrap_or(t.created_unix));
         let at_left = egui::pos2(progress.min, y);
         p.text(at_left, Align2::LEFT_CENTER, at, plain(12.0), text3());
+    } else if nothing {
+        // An empty bar would look like a download that hangs.
+        let end = egui::pos2(progress.max, level);
+        p.text(end, Align2::RIGHT_CENTER, "—", plain(12.0), text3());
     } else {
         let fill = match model::status_of(&t.state) {
-            Status::Failed => danger(),
-            Status::Paused | Status::Queued => text3(),
+            Status::Paused | Status::Queued | Status::Failed => text3(),
             _ => accent(),
         };
         let bar = Rect::from_min_size(
-            egui::pos2(progress.min, y - 3.0),
+            egui::pos2(progress.min, level - 3.0),
             vec2(progress.span() - 50.0, 6.0),
         );
         let bed = if selected { track_selected() } else { track() };
         progress_bar_in(p, bar, fmt::progress_fraction(t), fill, bed);
         let percent = fmt::percent_text(t);
-        let end = egui::pos2(progress.max, y);
+        let end = egui::pos2(progress.max, level);
         p.text(end, Align2::RIGHT_CENTER, percent, plain(12.0), text2());
     }
     let cell = |i: usize, value: String, color: Color32| {
@@ -1303,6 +1441,13 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         cell(3, fmt::fmt_eta(lang, t.eta_secs), text2());
     }
     cell(4, fmt::size_text(t), text2());
+    if !over && !selected {
+        // Where the buttons will be: there is more to do here.
+        let at = egui::pos2(columns.0[5].max - 18.5, y);
+        let color = text2().gamma_multiply(0.4 * (1.0 - fade));
+        let font = FontId::new(17.0, icons());
+        p.text(at, Align2::CENTER_CENTER, I_MORE, font, color);
+    }
 
     // The popup owns the pointer once it opens. Keep its anchor alive even on an unselected row.
     let anchor = Id::new("task-menu-anchor");
@@ -1326,8 +1471,10 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
             }
             let quick = if model::can_pause(&t.state) {
                 Some((I_PAUSE, lang.act_pause(), Act::Pause(vec![t.id])))
-            } else if model::needs_relink(&t.state) {
-                Some((I_LINK, lang.act_relink(), Act::Relink(t.id)))
+            } else if let Some(step) = model::next_step(&t.state) {
+                step_button(lang, step, t.id)
+            } else if t.state == TaskState::AwaitingConfirm {
+                Some((I_PLAY, lang.act_download(), Act::Resume(vec![t.id])))
             } else if model::can_resume(&t.state) {
                 Some((I_PLAY, lang.act_resume(), Act::Resume(vec![t.id])))
             } else if t.state == TaskState::Done {
@@ -1343,6 +1490,23 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         });
     }
     resp
+}
+
+/// The button that helps a failed task on; none when nothing would.
+fn step_button(
+    lang: Lang,
+    step: model::RecoveryStep,
+    id: TaskId,
+) -> Option<(char, &'static str, Act)> {
+    use model::RecoveryStep::*;
+    Some(match step {
+        Retry => (I_PLAY, lang.act_retry(), Act::Resume(vec![id])),
+        SignIn | FetchNewLink => (I_LINK, lang.act_relink(), Act::Relink(id)),
+        SaveAsNew => (I_REFRESH, lang.act_again(), Act::Again(vec![id])),
+        OpenFolder => (I_FOLDER, lang.act_open_folder(), Act::OpenFolder(id)),
+        OpenProxySettings => (I_PROXY, lang.recover_proxy(), Act::ProxySettings),
+        ExplainLimits => return None,
+    })
 }
 
 /// The text of a task that waits for the network, counting down.
@@ -1363,6 +1527,7 @@ fn task_menu(
 ) {
     menu_space(ui);
     let one = ids.len() == 1;
+    let copy_all = format!("{} ({})", lang.act_copy_links(), ids.len());
     let done = t.state == TaskState::Done;
     let stopped = model::can_resume(&t.state);
     let mut item = |ui: &mut Ui, icon, label, act: Act| {
@@ -1374,6 +1539,9 @@ fn task_menu(
     if one && done {
         item(ui, I_OPEN, lang.act_open(), Act::Open(t.id));
     }
+    if one && t.state == TaskState::AwaitingConfirm {
+        item(ui, I_PLAY, lang.act_download(), Act::Resume(ids.clone()));
+    }
     if one && t.retry.is_some() {
         item(ui, I_PLAY, lang.act_retry_now(), Act::Resume(ids.clone()));
     }
@@ -1381,7 +1549,13 @@ fn task_menu(
         item(ui, I_PAUSE, lang.act_pause(), Act::Pause(ids.clone()));
     }
     if !one || stopped {
-        item(ui, I_PLAY, lang.act_resume(), Act::Resume(ids.clone()));
+        let failed = one && matches!(t.state, TaskState::Failed { .. });
+        let label = if failed {
+            lang.act_retry()
+        } else {
+            lang.act_resume()
+        };
+        item(ui, I_PLAY, label, Act::Resume(ids.clone()));
     }
     use sluice_core::protocol::QueueTier;
     let (mut normal, mut priority) = (false, false);
@@ -1407,10 +1581,12 @@ fn task_menu(
     }
     if one {
         item(ui, I_FOLDER, lang.act_open_folder(), Act::OpenFolder(t.id));
-        item(ui, I_COPY, lang.act_copy_link(), Act::CopyLink(t.id));
+        item(ui, I_COPY, lang.act_copy_link(), Act::CopyLinks(vec![t.id]));
         if stopped {
             item(ui, I_LINK, lang.act_relink(), Act::Relink(t.id));
         }
+    } else {
+        item(ui, I_COPY, &copy_all, Act::CopyLinks(ids.clone()));
     }
     if t.state.is_finished() || !one {
         item(ui, I_REFRESH, lang.act_again(), Act::Again(ids.clone()));
@@ -1424,8 +1600,8 @@ fn task_menu(
 pub fn paint_pieces(p: &egui::Painter, rect: Rect, t: &TaskView) {
     let fill = match model::status_of(&t.state) {
         Status::Done => success(),
-        Status::Failed => danger(),
-        Status::Paused | Status::Queued => text3(),
+        // What is there is not what is wrong: the symbol and the words are red.
+        Status::Paused | Status::Queued | Status::Failed => text3(),
         _ => accent(),
     };
     if t.pieces.is_empty() || t.state == TaskState::Done {
@@ -1479,6 +1655,15 @@ mod tests {
     }
 
     #[test]
+    fn the_unfinished_count_shows_what_needs_the_user_first() {
+        use TaskState::*;
+        let tone = |states: &[TaskState]| active_tone(states.iter());
+        assert_eq!(tone(&[Paused, Queued, Done]), Tone::Gray);
+        assert_eq!(tone(&[Paused, Running, Queued]), Tone::Accent);
+        assert_eq!(tone(&[Running, AwaitingConfirm, Running]), Tone::Yellow);
+    }
+
+    #[test]
     fn columns_do_not_overlap_in_a_small_window() {
         for width in [560.0, 700.0, 1400.0] {
             let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, ROW_H));
@@ -1508,7 +1693,8 @@ mod tests {
                 theme: Some("dark".into()),
                 size: None,
                 lang: Some("en".into()),
-                updated: false,
+                updated: None,
+                saved: None,
             };
             let cc = eframe::CreationContext::_new_kittest(ctx.clone());
             let mut app = App::new(&cc, options);
@@ -1780,6 +1966,36 @@ mod tests {
         assert!(!categories_open(Some(false), 740.));
     }
     #[test]
+    fn a_narrow_row_shows_the_whole_reason_and_no_empty_bar() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, Some(false));
+        let tasks = crate::demo::demo_tasks("temp");
+        let gone = tasks.iter().find(|t| t.id == TaskId(1011)).unwrap();
+        let TaskState::Failed { error } = &gone.state else {
+            panic!("{gone:?}");
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560., 500.))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            row(ui, gone, Look::default(), Lang::En, &mut vec![]);
+        });
+        let said: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        let why = model::failure_text(Lang::En, error);
+        assert!(said.contains(&why.as_str()), "{said:?}");
+        assert!(said.contains(&"—") && !said.contains(&"0%"), "{said:?}");
+    }
+
+    #[test]
     fn mouse_can_reach_completed_row_menu() {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
@@ -1821,6 +2037,6 @@ mod tests {
         );
         frame(item, Some(true));
         frame(item, Some(false));
-        assert!(matches!(acts.as_slice(), [Act::CopyLink(TaskId(7))]));
+        assert!(matches!(acts.as_slice(), [Act::CopyLinks(ids)] if *ids == [TaskId(7)]));
     }
 }

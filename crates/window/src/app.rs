@@ -13,8 +13,10 @@ use sluice_core::{
 };
 
 use crate::backend::{Backend, Incoming, ReplyError, Sequencer, WorkerMsg};
+use crate::batch::ProbeResult;
 use crate::i18n::Lang;
 use crate::model::{self, Filter, Op, ProxyForm, Selection, Sort};
+use crate::place::Saved;
 use crate::play::Play;
 use crate::shot::Shots;
 use crate::theme::Tone;
@@ -31,7 +33,7 @@ pub enum Mode {
     Done(TaskId),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     pub mode: Mode,
     pub play: Option<String>,
@@ -40,7 +42,9 @@ pub struct Options {
     pub theme: Option<String>,
     pub size: Option<String>,
     pub lang: Option<String>,
-    pub updated: bool,
+    pub updated: Option<String>,
+    /// How the main window was left; `None` when that is not to be touched.
+    pub saved: Option<Saved>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,6 +72,8 @@ pub enum Intent {
     Plugin,
     /// What a plugin makes of the link in the new-download dialog.
     Resolve,
+    /// How large a link of the batch dialog is.
+    Size,
     /// Sites a plugin asked for were approved; its link is tried again.
     Allow,
     /// Something the small window does before it closes.
@@ -80,7 +86,8 @@ pub enum Act {
     Priority(Vec<TaskId>, bool),
     Open(TaskId),
     OpenFolder(TaskId),
-    CopyLink(TaskId),
+    CopyLinks(Vec<TaskId>),
+    ProxySettings,
     Relink(TaskId),
     Again(Vec<TaskId>),
     Pause(Vec<TaskId>),
@@ -237,8 +244,15 @@ pub struct Small {
     pub follow: bool,
     /// "Cancel download" was clicked once and asks again.
     pub cancelling: bool,
+    /// Since when the keyboard is the question's, and whether its keys count by now.
+    pub asked_since: Option<f64>,
+    pub keys_count: bool,
+    /// The height its content was last given.
+    pub fitted: f32,
     /// The title last given to the window.
     pub title: String,
+    /// Where the window was before it got another size: it keeps its lower right corner.
+    pub resized: Option<crate::place::Area>,
     /// Since when a finished progress window has been left alone.
     pub idle_since: Option<f64>,
 }
@@ -260,7 +274,11 @@ impl Small {
             closing: false,
             follow: false,
             cancelling: false,
+            asked_since: None,
+            keys_count: false,
+            fitted: 0.0,
             title: String::new(),
+            resized: None,
             idle_since: None,
         }
     }
@@ -346,8 +364,10 @@ pub struct App {
     pub update_at: f64,
     /// Since when the service is away to be replaced.
     pub updating: Option<f64>,
-    /// This window is the new version's, so it need not make way for another.
-    pub updated: bool,
+    /// The place of this window is to be written down when it closes.
+    keeps_place: bool,
+    /// The version of the service that the window before this one closed for.
+    pub updated: Option<String>,
     pub backend: Option<Backend>,
     pub connected: bool,
     pub priorities: Option<crate::priority_ui::Priorities>,
@@ -363,14 +383,22 @@ pub struct App {
     pub filter: Filter,
     pub search: String,
     pub sort: Sort,
+    pub reverse: bool,
+    /// Rows the list has room for: how far a page key goes.
+    pub page: usize,
     pub selection: Selection,
     /// The box being pulled over the list.
     pub pull: Option<Pull>,
     pub details_open: bool,
     pub details_height: f32,
     pub scroll_to: Option<TaskId>,
+    /// The row that has the keyboard focus.
+    pub row_focus: Option<egui::Id>,
+    /// That row stays in view while the details open.
+    pub keep_shown: bool,
     pub tuning: Option<Tuning>,
     pub new_panel: Option<NewPanel>,
+    clipboard: Clipboard,
     pub relink: Option<RelinkDialog>,
     pub confirm_delete: Option<Vec<TaskId>>,
     pub toasts: Vec<Toast>,
@@ -382,6 +410,14 @@ pub struct App {
     title_dark: Option<bool>,
     pub logo: Option<TextureHandle>,
     pub now: f64,
+}
+
+/// Whether the new download dialog waits to see a copied link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clipboard {
+    Left,
+    Wanted,
+    Asked,
 }
 
 /// A box pulled over the list with the mouse to select tasks.
@@ -410,6 +446,11 @@ impl App {
         } else {
             Settings::default()
         };
+        let keeps_place = opt.saved.is_some();
+        let saved = opt.saved.unwrap_or_default();
+        if saved.maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
         let mut app = App {
             mode: opt.mode,
             demo,
@@ -430,6 +471,7 @@ impl App {
             update: None,
             update_at: 0.0,
             updating: None,
+            keeps_place,
             updated: opt.updated,
             backend: None,
             connected: demo,
@@ -439,18 +481,23 @@ impl App {
             pending: HashMap::new(),
             view: View::List,
             section: 0,
-            categories: None,
+            categories: saved.categories,
             plugins: crate::plugins::Plugins::new(demo || opt.mode != Mode::Main),
             filter: Filter::All,
             search: String::new(),
-            sort: Sort::default(),
+            sort: saved.sort,
+            reverse: saved.reverse,
+            page: 1,
             selection: Selection::default(),
             pull: None,
-            details_open: true,
+            details_open: !saved.details_closed,
             details_height: 0.0,
             scroll_to: None,
+            row_focus: None,
+            keep_shown: false,
             tuning: None,
             new_panel: None,
+            clipboard: Clipboard::Left,
             relink: None,
             confirm_delete: None,
             toasts: Vec::new(),
@@ -474,7 +521,7 @@ impl App {
             app.backend = Some(backend);
             app.load_small();
         }
-        if opt.updated {
+        if app.updated.is_some() {
             let text = app.lang.updated(env!("CARGO_PKG_VERSION"));
             app.toast(text, Tone::Green);
         }
@@ -609,7 +656,8 @@ impl App {
     }
 
     fn refresh_visible(&mut self) {
-        self.visible = model::arrange(&self.tasks, self.filter, &self.search, self.sort);
+        let (sort, reverse) = (self.sort, self.reverse);
+        self.visible = model::arrange(&self.tasks, self.filter, &self.search, sort, reverse);
         if !self.hidden.is_empty() {
             let hidden = &self.hidden;
             self.visible.retain(|id| !hidden.contains(id));
@@ -653,15 +701,18 @@ impl App {
                     self.request(Command::Plugins, Intent::Plugin);
                 }
             }
-            Incoming::Disconnected { reason } => {
+            Incoming::Disconnected(reason) => {
                 self.connected = false;
                 self.priorities = None;
-                self.offline_reason = Some(reason);
+                self.offline_reason = Some(reason.text(self.lang));
                 // Their answers will not come any more.
                 self.pending.clear();
                 if let Some(p) = &mut self.new_panel {
                     p.probe_seq = None;
                     p.probed.clear();
+                    if let Some(batch) = &mut p.batch {
+                        batch.forget_sizes();
+                    }
                 }
                 self.plugins.scripts.on_error(None);
                 if let Some(r) = &mut self.relink {
@@ -760,6 +811,15 @@ impl App {
 
     fn on_probe(&mut self, seq: u64, result: Result<ProbeInfo, String>) {
         self.pending.remove(&seq);
+        let size = match &result {
+            Ok(ProbeInfo { total, .. }) => total.map_or(ProbeResult::Unknown, ProbeResult::Size),
+            Err(_) => ProbeResult::Failed,
+        };
+        if let Some(batch) = self.new_panel.as_mut().and_then(|p| p.batch.as_mut())
+            && batch.on_size(seq, size)
+        {
+            return;
+        }
         let Some(p) = self.new_panel.as_mut().filter(|p| p.probe_seq == Some(seq)) else {
             return;
         };
@@ -769,7 +829,8 @@ impl App {
                 if !p.name_edited {
                     p.file_name = info.file_name.clone();
                 }
-                p.variant = info.variants.first().map(|v| v.id.clone());
+                // The quality stays open unless the user picks one: its id may be gone by
+                // the time the download starts, and the best one is taken anyway.
                 p.probe = Some(info);
             }
             Err(e) => p.probe_error = Some(e),
@@ -782,13 +843,14 @@ impl App {
         };
         match result {
             result if matches!(intent, Intent::Resolve) => self.on_resolved(seq, result),
+            Err(_) if intent == Intent::Size => self.on_probe(seq, Err(String::new())),
             Err(e) if self.probing(seq) => {
                 // A site that turns us away may only want a sign-in, so offer the fields.
                 let refused = e.kind == ErrorKind::LinkExpired;
                 let reason = if refused {
                     self.lang.err_refused().to_string()
                 } else {
-                    e.ui_text(self.lang)
+                    model::failure_text(self.lang, &e.to_error())
                 };
                 if let Some(p) = &mut self.new_panel {
                     p.more |= refused;
@@ -868,7 +930,7 @@ impl App {
             Intent::Small => {
                 if let Some(s) = &mut self.small {
                     s.waiting = s.waiting.saturating_sub(1);
-                    s.error = Some(format!("{}：{reason}", self.lang.err_confirm()));
+                    s.error = Some(self.lang.because(self.lang.err_confirm(), &reason));
                 }
                 return;
             }
@@ -893,14 +955,14 @@ impl App {
             Intent::Add => self.lang.err_add(),
             Intent::Settings => self.lang.err_save(),
             Intent::Tune => self.lang.err_tune(),
-            Intent::Bridge | Intent::Update | Intent::Resolve => return,
+            Intent::Bridge | Intent::Update | Intent::Resolve | Intent::Size => return,
             Intent::Plugin | Intent::Allow => "",
             Intent::Other => "",
         };
         let text = if what.is_empty() {
             reason
         } else {
-            format!("{what}：{reason}")
+            self.lang.because(what, &reason)
         };
         self.toast(text, Tone::Red);
     }
@@ -933,11 +995,20 @@ impl App {
                     }
                 }
             }
-            Act::CopyLink(id) => {
-                if let Some(url) = self.task(id).map(|t| t.url.clone()) {
-                    ctx.copy_text(url);
-                    self.toast(self.lang.link_copied(), Tone::Gray);
+            Act::CopyLinks(ids) => {
+                // In the order they are listed.
+                let listed = self.visible.iter().filter(|id| ids.contains(id));
+                let urls: Vec<&str> = listed
+                    .filter_map(|id| Some(self.task(*id)?.url.as_str()))
+                    .collect();
+                if !urls.is_empty() {
+                    ctx.copy_text(urls.join("\n"));
+                    self.toast(self.lang.links_copied(urls.len()), Tone::Gray);
                 }
+            }
+            Act::ProxySettings => {
+                self.open_settings();
+                self.section = crate::settings::NETWORK;
             }
             Act::Relink(id) => {
                 self.relink = Some(RelinkDialog {
@@ -973,6 +1044,18 @@ impl App {
                     model::can_pause(&state),
                     Command::Pause { id },
                     TaskState::Paused,
+                ),
+                // Everything as the browser gave it, like the question's own button.
+                Op::Resume if state == TaskState::AwaitingConfirm => (
+                    true,
+                    Command::Confirm {
+                        id,
+                        dir: None,
+                        file_name: None,
+                        connections: None,
+                        variant: None,
+                    },
+                    TaskState::Queued,
                 ),
                 Op::Resume => (
                     waits || model::can_resume(&state),
@@ -1013,7 +1096,7 @@ impl App {
             if !file.exists() || !crate::win::shell_open(&file) {
                 self.toast(self.lang.err_open(), Tone::Red);
             }
-        } else if model::can_resume(&t.state) {
+        } else if model::can_start(&t.state) {
             self.pause_or_resume(&[id], Op::Resume);
         } else {
             self.details_open = true;
@@ -1060,6 +1143,9 @@ impl App {
 
     pub fn open_new(&mut self, text: &str) {
         let links = text.trim().to_string();
+        if links.is_empty() && !self.demo {
+            self.clipboard = Clipboard::Wanted;
+        }
         self.new_panel = Some(NewPanel {
             probe_at: Some(self.now),
             focus: true,
@@ -1067,6 +1153,28 @@ impl App {
             connections: self.settings.connections,
             ..Default::default()
         });
+    }
+
+    /// Puts copied links into the empty dialog, selected so that typing replaces them.
+    /// Nothing else that was copied, and no link that is in the list already.
+    fn offer_links(&mut self, ctx: &egui::Context, copied: &str) {
+        let Some(p) = self.new_panel.as_mut().filter(|p| p.links.is_empty()) else {
+            return;
+        };
+        let Some(links) = model::links_in(copied).filter(|l| l.len() <= 100) else {
+            return;
+        };
+        if self.tasks.iter().any(|t| links.contains(&t.url)) {
+            return;
+        }
+        p.links = links.join("\n");
+        p.probe_at = Some(self.now);
+        let id = egui::Id::new(crate::dialogs::LINK_ID);
+        let end = egui::text::CCursor::new(p.links.chars().count());
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::default(), end);
+        state.cursor.set_char_range(Some(all));
+        state.store(ctx, id);
     }
 
     /// Asks the server about the link once typing has paused.
@@ -1078,7 +1186,7 @@ impl App {
             p.dir = Some(folder);
         }
         if p.batch.is_some() {
-            return;
+            return self.tick_sizes();
         }
         let Some(at) = p.probe_at else {
             return;
@@ -1119,6 +1227,28 @@ impl App {
                 seq,
                 Ok(crate::demo::demo_probe("lecture-08-networking.mp4")),
             );
+        }
+    }
+
+    /// Asks how large the links of the batch dialog are.
+    fn tick_sizes(&mut self) {
+        let Some(p) = self.new_panel.as_mut().filter(|_| self.connected) else {
+            return;
+        };
+        let wanted = p.batch.as_mut().map(|b| b.wanted()).unwrap_or_default();
+        for (number, link) in wanted {
+            let Some(request) = self.new_panel.as_ref().map(|p| p.request(&link)) else {
+                return;
+            };
+            let seq = self.request(Command::Probe { request }, Intent::Size);
+            if let Some(batch) = self.new_panel.as_mut().and_then(|p| p.batch.as_mut()) {
+                batch.asked(seq, number);
+            }
+            if self.demo {
+                let mut info = crate::demo::demo_probe("");
+                info.total = Some(number as u64 * 37_000_000);
+                self.on_probe(seq, Ok(info));
+            }
         }
     }
 
@@ -1435,7 +1565,9 @@ impl App {
             ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(SEARCH_ID)));
             return;
         }
-        if focused.is_some() {
+        // A row with the focus is the list's; anything else needs its keys itself.
+        let in_list = focused.is_some() && focused == self.row_focus;
+        if focused.is_some() && !in_list {
             return;
         }
         if self.view != View::List {
@@ -1455,6 +1587,9 @@ impl App {
             return;
         }
         let chosen: Vec<TaskId> = self.selection.ids().collect();
+        if ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
+            self.act(ctx, Act::CopyLinks(chosen.clone()));
+        }
         if self.priorities.is_some() {
             if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp) {
                 self.act(ctx, Act::Priority(chosen.clone(), true));
@@ -1462,7 +1597,8 @@ impl App {
                 self.act(ctx, Act::Priority(chosen.clone(), false));
             }
         }
-        if hit(Modifiers::NONE, Key::Space) {
+        // With nothing chosen they are left for the row with the focus: they choose it.
+        if !chosen.is_empty() && hit(Modifiers::NONE, Key::Space) {
             let states: Vec<(TaskId, TaskState)> = chosen
                 .iter()
                 .filter_map(|id| Some((*id, self.task(*id)?.state.clone())))
@@ -1477,23 +1613,43 @@ impl App {
         } else if hit(Modifiers::NONE, Key::Delete) {
             self.remove(chosen);
         }
-        if hit(Modifiers::NONE, Key::Enter)
-            && let Some(id) = self.selection.primary()
+        if let Some(id) = self.selection.primary()
+            && hit(Modifiers::NONE, Key::Enter)
         {
             self.open(id);
         }
         if hit(Modifiers::COMMAND, Key::A) {
             self.selection.select_all(&self.visible);
         }
-        for (key, by) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
-            // Shift first: a plain arrow also matches with Shift held.
-            for (mods, extend) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
-                if hit(mods, key)
-                    && let Some(id) = self.selection.step(&self.visible, by, extend)
-                {
-                    self.scroll_to = Some(id);
+        let page = self.page.max(1) as isize;
+        // Shift first: a plain arrow also matches with Shift held.
+        for (mods, extend) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
+            let moves = [
+                (Key::ArrowDown, 1),
+                (Key::ArrowUp, -1),
+                (Key::PageDown, page),
+                (Key::PageUp, -page),
+            ];
+            for (key, by) in moves {
+                if hit(mods, key) {
+                    let to = self.selection.step(&self.visible, by, extend);
+                    self.scroll_to = to.or(self.scroll_to);
                 }
             }
+            for (key, at) in [(Key::Home, 0), (Key::End, self.visible.len().max(1) - 1)] {
+                if hit(mods, key) {
+                    let to = self.selection.reach(&self.visible, at, extend);
+                    self.scroll_to = to.or(self.scroll_to);
+                }
+            }
+        }
+        self.keep_shown |= self.scroll_to.is_some();
+        if let Some(id) = self.scroll_to.filter(|_| in_list) {
+            ctx.memory_mut(|m| {
+                m.request_focus(crate::views::row_id(id));
+                // The arrow is used up: a row that got the focus just now does not hold it yet.
+                m.move_focus(egui::FocusDirection::None);
+            });
         }
         if hit(Modifiers::NONE, Key::Escape) {
             if let Some(pull) = self.pull.take() {
@@ -1527,6 +1683,15 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.clipboard == Clipboard::Asked {
+            self.clipboard = Clipboard::Left;
+            let paste = |e: &egui::Event| matches!(e, egui::Event::Paste(_));
+            if let Some(at) = raw.events.iter().position(paste)
+                && let egui::Event::Paste(copied) = raw.events.remove(at)
+            {
+                self.offer_links(ctx, &copied);
+            }
+        }
         if let (Some(p), Some(s)) = (self.play.as_mut(), self.shots.as_mut()) {
             p.feed(ctx, raw, s);
         }
@@ -1534,6 +1699,12 @@ impl eframe::App for App {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.now = ctx.input(|i| i.time);
+        if self.clipboard == Clipboard::Wanted {
+            // The answer is a paste in the next frame.
+            self.clipboard = Clipboard::Asked;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ctx.request_repaint();
+        }
         self.drain_incoming(ctx);
         if self.dirty_list {
             self.refresh_visible();
@@ -1586,6 +1757,18 @@ impl eframe::App for App {
 
     /// What was only waiting for an undo or for typing to pause is done now.
     fn on_exit(&mut self) {
+        if self.keeps_place {
+            let (area, maximized) = crate::win::area_to_keep();
+            let saved = Saved {
+                area,
+                maximized,
+                sort: self.sort,
+                reverse: self.reverse,
+                categories: self.categories,
+                details_closed: !self.details_open,
+            };
+            saved.save();
+        }
         if self.demo || !self.connected {
             return;
         }
@@ -1610,8 +1793,191 @@ impl eframe::App for App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The main window with these tasks and no service, and what it asks of one.
+    pub(crate) fn main_window(tasks: Vec<TaskView>) -> (egui::Context, App, Receiver<WorkerMsg>) {
+        let ctx = egui::Context::default();
+        let options = Options {
+            play: Some(String::new()),
+            lang: Some("zh-CN".into()),
+            ..Default::default()
+        };
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options);
+        let (backend, asked) = crate::backend::silent();
+        (app.backend, app.demo) = (Some(backend), false);
+        app.replace_tasks(tasks);
+        app.refresh_visible();
+        (ctx, app, asked)
+    }
+
+    pub(crate) fn commands(asked: &Receiver<WorkerMsg>) -> Vec<Command> {
+        let sent = asked.try_iter().filter_map(|msg| match msg {
+            WorkerMsg::Request(request) => Some(request.command),
+            WorkerMsg::StartDaemon => None,
+        });
+        sent.collect()
+    }
+
+    pub(crate) fn press(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_task_that_waits_for_an_answer_starts_from_the_main_window() {
+        let confirmed = |commands: Vec<Command>| -> Vec<u64> {
+            let id = |c: &Command| match c {
+                Command::Confirm { id, .. } => id.0,
+                other => panic!("{other:?}"),
+            };
+            commands.iter().map(id).collect()
+        };
+        let dir = r"C:\Downloads";
+        let asks = |id| crate::demo::demo_confirm_task(TaskId(id), dir);
+        let (ctx, mut app, asked) = main_window(vec![asks(1), asks(2)]);
+        for key in [Key::Space, Key::Enter] {
+            app.selection.select_only(TaskId(1));
+            ctx.input_mut(|i| i.events = vec![press(key)]);
+            app.handle_keys(&ctx);
+            assert_eq!(confirmed(commands(&asked)), [1], "{key:?}");
+        }
+        app.act(&ctx, Act::Resume(vec![TaskId(1), TaskId(2)]));
+        assert_eq!(confirmed(commands(&asked)), [1, 2]);
+        // "Resume all" does not answer questions nobody looked at.
+        assert!(app.every(model::can_resume).is_empty());
+    }
+
+    #[test]
+    fn the_list_goes_by_page_and_to_its_ends_and_copies_links() {
+        let mut tasks = crate::demo::demo_many("temp");
+        tasks.truncate(30);
+        let (ctx, mut app, _asked) = main_window(tasks);
+        app.page = 8;
+        let mut keys = |events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut at = None;
+            let out = ctx.run_ui(input, |ui| {
+                app.handle_keys(ui.ctx());
+                let focus = app.selection.focus();
+                at = app.visible.iter().position(|id| Some(*id) == focus);
+            });
+            let copied = out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.lines().count()),
+                _ => None,
+            });
+            (at, app.selection.len(), copied)
+        };
+        assert_eq!(keys(vec![press(Key::End)]).0, Some(29));
+        assert_eq!(keys(vec![press(Key::PageUp)]).0, Some(21));
+        assert_eq!(keys(vec![press(Key::Home)]).0, Some(0));
+        let mut far = press(Key::PageDown);
+        if let egui::Event::Key { modifiers, .. } = &mut far {
+            *modifiers = Modifiers::SHIFT;
+        }
+        assert_eq!(keys(vec![far]), (Some(8), 9, None));
+        assert_eq!(keys(vec![egui::Event::Copy]).2, Some(9));
+    }
+
+    #[test]
+    fn the_list_keys_work_while_a_row_has_the_focus() {
+        let mut tasks = crate::demo::demo_many("temp");
+        tasks.truncate(6);
+        let (ctx, mut app, _asked) = main_window(tasks);
+        let mut keys = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                app.handle_keys(ui.ctx());
+                app.main_ui(ui);
+            });
+            let at = |id| app.visible.iter().position(|x| *x == id);
+            let focused = ctx.memory(|m| m.focused());
+            let row = app
+                .visible
+                .iter()
+                .position(|id| Some(crate::views::row_id(*id)) == focused);
+            (row, app.selection.ids().filter_map(at).collect::<Vec<_>>())
+        };
+        keys(vec![]);
+        let mut row = None;
+        for _ in 0..40 {
+            row = keys(vec![press(Key::Tab)]).0;
+            if row.is_some() {
+                break;
+            }
+        }
+        assert_eq!(row, Some(0), "Tab reaches the list");
+        assert_eq!(keys(vec![press(Key::Space)]).1, [0], "it is chosen");
+        assert_eq!(keys(vec![press(Key::ArrowDown)]), (Some(1), vec![1]));
+        assert_eq!(keys(vec![press(Key::ArrowDown)]), (Some(2), vec![2]));
+        assert_eq!(keys(vec![press(Key::End)]), (Some(5), vec![5]));
+        assert_eq!(keys(vec![press(Key::ArrowUp)]), (Some(4), vec![4]));
+        // One stop for the list: the next is not another row.
+        let (row, chosen) = keys(vec![press(Key::Tab)]);
+        assert_eq!((row, chosen), (None, vec![4]));
+    }
+
+    #[test]
+    fn a_copied_link_is_offered_and_nothing_else_is() {
+        let known = crate::demo::demo_done_task(TaskId(1), "temp");
+        let old = known.url.clone();
+        for (copied, offered) in [
+            ("https://a.test/b.zip", "https://a.test/b.zip"),
+            ("my secret note", ""),
+            (old.as_str(), ""),
+        ] {
+            let (ctx, mut app, _asked) = main_window(vec![known.clone()]);
+            app.play = None;
+            app.open_new("");
+            assert!(app.clipboard == Clipboard::Wanted);
+            app.clipboard = Clipboard::Asked;
+            let paste = egui::Event::Paste(copied.into());
+            let mut raw = egui::RawInput {
+                events: vec![paste.clone()],
+                ..Default::default()
+            };
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            assert!(raw.events.is_empty(), "the field must not get it too");
+            assert_eq!(app.new_panel.as_ref().unwrap().links, offered);
+            // What is pasted later is the user's own doing.
+            raw.events.push(paste);
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            assert_eq!(raw.events.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_quality_is_sent_only_when_it_was_picked() {
+        let (_, mut app, asked) = main_window(vec![]);
+        for picked in [None, Some("v2".to_string())] {
+            app.open_new("https://a.test/master.m3u8");
+            let p = app.new_panel.as_mut().unwrap();
+            p.probe_seq = Some(1);
+            app.on_probe(1, Ok(crate::demo::demo_probe("a.mp4")));
+            let p = app.new_panel.as_mut().unwrap();
+            if picked.is_some() {
+                p.variant = picked.clone();
+            }
+            app.submit_new(false);
+            let sent = commands(&asked);
+            let [Command::Add { task }] = sent.as_slice() else {
+                panic!("{sent:?}");
+            };
+            assert_eq!(task.variant, picked);
+        }
+    }
 
     #[test]
     fn the_sign_in_and_page_of_the_dialog_reach_the_request() {

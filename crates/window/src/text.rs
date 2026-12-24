@@ -17,7 +17,7 @@ texts! {
     tagline: "下载管理器", "Download manager";
     // Pages and filters
     all: "全部", "All";
-    active: "下载中", "Downloading";
+    active: "未完成", "Unfinished";
     done: "已完成", "Completed";
     failed: "失败", "Failed";
     kinds: "类型", "Types";
@@ -36,7 +36,7 @@ texts! {
     batch_paste: "粘贴链接，每行一条", "Paste one link per line";
     batch_split_input: "请把输入拆成较小的批次", "Split the input into smaller batches";
     batch_preview: "预览", "Preview";
-    batch_edit_links: "替换链接", "Replace links";
+    batch_edit_links: "修改链接", "Edit links";
     batch_name_template: "名称模板 {name} {index} {ext}", "Name template {name} {index} {ext}";
     batch_template_invalid: "无法应用此模板", "Couldn't apply this template";
     batch_scan: "正在检查已有名称", "Checking existing names";
@@ -54,6 +54,16 @@ texts! {
     batch_probe_failed: "无法探测", "Probe failed";
     batch_ready: "可下载", "Ready";
     batch_path_too_long: "目标路径过长", "Target path too long";
+    sizes_probing: "正在获取大小…", "Getting sizes…";
+    ask_title: "确认下载", "New download";
+    progress_title: "下载中", "Downloading";
+    err_service_lost: "无法继续：和后台的连接断开了", "Couldn't go on: the connection to the service was lost";
+    err_service_thread: "无法启动连接线程", "Couldn't start the connection thread";
+    err_service_pipe: "无法读取管道名", "Couldn't read the pipe name";
+    err_service_connect: "无法连接后台", "Couldn't connect to the service";
+    err_service_load: "无法从后台获取列表", "Couldn't get the list from the service";
+    act_view: "查看", "View";
+    font_license: "Google Sans 字体许可", "Google Sans font license";
     act_download: "下载", "Download";
     act_later: "稍后下载", "Download later";
     act_cancel: "取消", "Cancel";
@@ -71,6 +81,7 @@ texts! {
     act_open: "打开", "Open";
     act_open_folder: "打开文件夹", "Show in folder";
     act_copy_link: "复制链接", "Copy link";
+    act_copy_links: "复制链接", "Copy links";
     act_relink: "更换链接…", "Replace link…";
     act_replace: "更换", "Replace";
     act_start: "启动", "Start";
@@ -94,6 +105,7 @@ texts! {
     sort_size: "按大小", "Size";
     sort_status: "按状态", "Status";
     sort_tip: "排序方式", "Sort by";
+    sort_reverse: "反向排列", "Reverse order";
     // List
     col_name: "名称", "Name";
     col_progress: "进度", "Progress";
@@ -102,7 +114,7 @@ texts! {
     col_size: "大小", "Size";
     empty_all: "没有下载任务", "No downloads yet";
     empty_all_body: "复制链接后按 Ctrl+V，或者新建下载。", "Copy a link and press Ctrl+V, or add one with New download.";
-    empty_active: "没有正在进行的任务", "Nothing is downloading";
+    empty_active: "没有未完成的任务", "Nothing unfinished";
     empty_active_body: "新的下载会出现在这里。", "New downloads appear here.";
     empty_done: "还没有完成的下载", "No completed downloads yet";
     empty_done_body: "下载完成的文件会出现在这里。", "Finished files appear here.";
@@ -163,11 +175,7 @@ texts! {
     relink_browser: "在浏览器里重新点一次下载，新链接会自动用到这个任务上。", "Click the download in your browser again. Its new link goes to this task.";
     relink_waiting: "正在等待浏览器，请在网页上重新点击下载…", "Waiting for the browser. Click the download on the page again…";
     relink_checking: "正在检查新链接…", "Checking the new link…";
-    recover_open_folder: "打开目录", "Open folder";
     recover_proxy: "代理设置", "Proxy settings";
-    recover_sign_in: "返回原站登录", "Sign in on site";
-    recover_save_new: "另存为新任务", "Save as new";
-    recover_explain: "查看说明", "Details";
     new_link: "新链接", "New link";
     // Delete
     delete_title: "删除文件？", "Delete the file?";
@@ -175,7 +183,6 @@ texts! {
     added: "已添加下载", "Download added";
     added_later: "已添加，等你开始", "Added. Start it whenever you like";
     link_replaced: "已更换链接，继续下载", "Link replaced. Download continues";
-    link_copied: "已复制链接", "Link copied";
     nothing_to_clear: "没有已完成的任务", "No completed downloads";
     // Errors of the window itself
     err_save: "无法保存设置", "Couldn't save the settings";
@@ -310,6 +317,30 @@ impl Lang {
         match self {
             Lang::Zh => format!("下载 {n} 个文件"),
             Lang::En => format!("Download {n} files"),
+        }
+    }
+
+    pub fn sizes_total(self, size: &str) -> String {
+        match self {
+            Lang::Zh => format!("共 {size}"),
+            Lang::En => format!("{size} in all"),
+        }
+    }
+
+    pub fn links_copied(self, n: usize) -> String {
+        match (self, n) {
+            (Lang::Zh, 1) => "已复制链接".into(),
+            (Lang::En, 1) => "Link copied".into(),
+            (Lang::Zh, n) => format!("已复制 {n} 个链接"),
+            (Lang::En, n) => format!("{n} links copied"),
+        }
+    }
+
+    /// What went wrong, then why.
+    pub fn because(self, what: &str, why: &str) -> String {
+        match self {
+            Lang::Zh => format!("{what}：{why}"),
+            Lang::En => format!("{what}: {why}"),
         }
     }
 

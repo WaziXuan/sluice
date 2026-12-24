@@ -83,8 +83,42 @@ fn found(view: &TaskView, words: &[String]) -> bool {
     words.iter().all(|word| text.contains(word))
 }
 
-/// The tasks shown, in order; equal ones newest first.
-pub fn arrange(tasks: &[TaskView], filter: Filter, search: &str, sort: Sort) -> Vec<TaskId> {
+/// A name as people order names: "file 2" before "file 10".
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    /// How many digits without leading zeros, then the digits.
+    Number(usize, String),
+    Text(String),
+}
+
+fn natural(name: &str) -> Vec<Part> {
+    let name = name.to_lowercase();
+    let digits = |c: &char| c.is_ascii_digit();
+    let mut parts = Vec::new();
+    let mut rest = name.as_str();
+    while let Some(first) = rest.chars().next() {
+        let number = digits(&first);
+        let end = rest.find(|c| digits(&c) != number).unwrap_or(rest.len());
+        let (part, tail) = rest.split_at(end);
+        parts.push(if number {
+            let part = part.trim_start_matches('0');
+            Part::Number(part.len(), part.into())
+        } else {
+            Part::Text(part.into())
+        });
+        rest = tail;
+    }
+    parts
+}
+
+/// The tasks shown, in order; equal ones newest first. `reverse`: the other way round.
+pub fn arrange(
+    tasks: &[TaskView],
+    filter: Filter,
+    search: &str,
+    sort: Sort,
+    reverse: bool,
+) -> Vec<TaskId> {
     let words: Vec<String> = search
         .to_lowercase()
         .split_whitespace()
@@ -94,12 +128,23 @@ pub fn arrange(tasks: &[TaskView], filter: Filter, search: &str, sort: Sort) -> 
         .iter()
         .filter(|t| filter.matches(t) && found(t, &words))
         .collect();
-    out.sort_by_key(|t| std::cmp::Reverse((t.created_unix, t.id)));
+    // Sorting keeps equal ones as they are, so that reversing before and after it turns
+    // round everything but them.
+    let newest = |out: &mut Vec<&TaskView>| {
+        out.sort_by_key(|t| std::cmp::Reverse((t.created_unix, t.id)));
+        if reverse {
+            out.reverse();
+        }
+    };
+    newest(&mut out);
     match sort {
         Sort::Added => {}
-        Sort::Name => out.sort_by_cached_key(|t| t.file_name.to_lowercase()),
+        Sort::Name => out.sort_by_cached_key(|t| natural(&t.file_name)),
         Sort::Size => out.sort_by_key(|t| std::cmp::Reverse(t.total.unwrap_or(t.done))),
         Sort::Status => out.sort_by_key(|t| status_of(&t.state) as u8),
+    }
+    if reverse && sort != Sort::Added {
+        out.reverse();
     }
     out.iter().map(|t| t.id).collect()
 }
@@ -205,7 +250,13 @@ impl Selection {
         let last = visible.len().checked_sub(1)?;
         let from = self.focus.or(self.primary());
         let at = from.and_then(|id| visible.iter().position(|x| *x == id));
-        let to = visible[at.map_or(0, |i| i.saturating_add_signed(by).min(last))];
+        let to = at.map_or(0, |i| i.saturating_add_signed(by).min(last));
+        self.reach(visible, to, extend)
+    }
+
+    /// The row at this place alone, or with Shift everything from the anchor to it.
+    pub fn reach(&mut self, visible: &[TaskId], at: usize, extend: bool) -> Option<TaskId> {
+        let to = *visible.get(at)?;
         let mods = Mods {
             ctrl: false,
             shift: extend,
@@ -336,10 +387,15 @@ pub fn can_resume(state: &TaskState) -> bool {
     matches!(state, TaskState::Paused | TaskState::Failed { .. })
 }
 
+/// Also what waits for the user's answer: starting it is the answer.
+pub fn can_start(state: &TaskState) -> bool {
+    can_resume(state) || *state == TaskState::AwaitingConfirm
+}
+
 /// Why a task waits for the network and how long still.
 pub fn retry_text(lang: Lang, t: &TaskView, now_unix: u64) -> Option<String> {
     let retry = t.retry.as_ref()?;
-    let why = error_text(lang, &retry.error);
+    let why = failure_text(lang, &retry.error);
     let why = why.trim_end_matches('.');
     let secs = retry.at_unix.saturating_sub(now_unix);
     Some(match lang {
@@ -348,17 +404,18 @@ pub fn retry_text(lang: Lang, t: &TaskView, now_unix: u64) -> Option<String> {
     })
 }
 
-pub fn link_expired(state: &TaskState) -> bool {
-    matches!(state, TaskState::Failed { error } if error.kind == ErrorKind::LinkExpired)
+/// What helps a failed task on, as one button.
+pub fn next_step(state: &TaskState) -> Option<RecoveryStep> {
+    match state {
+        TaskState::Failed { error } => Some(recovery_hint(Lang::En, error).primary),
+        _ => None,
+    }
 }
 
-/// True when a failed task should offer replacing its link from the row.
+/// True when trying the same link again would only fail again.
 pub fn needs_relink(state: &TaskState) -> bool {
-    matches!(
-        state,
-        TaskState::Failed { error }
-            if matches!(error.kind, ErrorKind::LinkExpired | ErrorKind::NotFound | ErrorKind::RemoteChanged)
-    )
+    use RecoveryStep::*;
+    matches!(next_step(state), Some(SignIn | FetchNewLink | SaveAsNew))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -382,7 +439,7 @@ pub struct RecoveryHint {
 /// Maps a task error to a safe, redacted next-step hint for the desktop UI.
 /// Never exposes raw backend messages, URLs, query strings or tokens.
 pub fn recovery_hint(lang: Lang, err: &Error) -> RecoveryHint {
-    let base = error_text(lang, err);
+    let base = failure_text(lang, err);
     let lower = err.message.to_ascii_lowercase();
     let is_proxy = err.message.starts_with("无法连接代理")
         || err.message.contains("FTP 不能经过代理")
@@ -406,7 +463,6 @@ pub fn recovery_hint(lang: Lang, err: &Error) -> RecoveryHint {
         }
         ErrorKind::RemoteChanged => RecoveryStep::SaveAsNew,
         ErrorKind::Protected => RecoveryStep::ExplainLimits,
-        ErrorKind::Internal if lower.contains("ffmpeg") => RecoveryStep::ExplainLimits,
         ErrorKind::LinkExpired => {
             let status = err
                 .message
@@ -434,7 +490,7 @@ pub enum Op {
     Resume,
 }
 
-/// Space key: pause everything that can be paused if anything can; otherwise resume.
+/// Space key: pause everything that can be paused if anything can; otherwise start.
 pub fn space_ops(selected: &[(TaskId, &TaskState)]) -> Vec<(TaskId, Op)> {
     let any_pause = selected.iter().any(|(_, s)| can_pause(s));
     selected
@@ -443,15 +499,40 @@ pub fn space_ops(selected: &[(TaskId, &TaskState)]) -> Vec<(TaskId, Op)> {
             if any_pause {
                 can_pause(s).then_some((*id, Op::Pause))
             } else {
-                can_resume(s).then_some((*id, Op::Resume))
+                can_start(s).then_some((*id, Op::Resume))
             }
         })
         .collect()
 }
 
+/// ffmpeg is needed and not there. The engine says so in words of its own; this is the one
+/// place that knows them.
+fn ffmpeg_missing(err: &Error) -> bool {
+    err.message.contains("需要 ffmpeg") || err.message.contains("无法启动 ffmpeg")
+}
+
+/// Why a task failed. Unlike an answer of the service, "not found" is about its file.
+pub fn failure_text(lang: Lang, err: &Error) -> String {
+    let gone = err.kind == ErrorKind::NotFound && err.status.is_none();
+    let err = if gone {
+        &err.clone().with_status(404)
+    } else {
+        err
+    };
+    error_text(lang, err)
+}
+
 /// User-facing error sentence, after the window's own wording rules (Chinese starts with 无法).
 pub fn error_text(lang: Lang, err: &Error) -> String {
     let (zh, en) = match err.kind {
+        _ if ffmpeg_missing(err) => (
+            "无法完成：需要 ffmpeg，请安装后重试",
+            "Couldn't finish: this needs ffmpeg. Install it, then try again.",
+        ),
+        ErrorKind::Internal if err.message.contains("ffmpeg") => (
+            "无法完成：ffmpeg 处理不了这个文件",
+            "Couldn't finish: ffmpeg can't handle this file",
+        ),
         ErrorKind::Network | ErrorKind::Timeout if err.message.starts_with("无法连接代理") => {
             (
                 "无法连接代理：请确认代理程序已启动",
@@ -684,7 +765,7 @@ mod tests {
     }
 
     fn ids(tasks: &[TaskView], filter: Filter, search: &str, sort: Sort) -> Vec<u64> {
-        arrange(tasks, filter, search, sort)
+        arrange(tasks, filter, search, sort, false)
             .iter()
             .map(|id| id.0)
             .collect()
@@ -706,6 +787,35 @@ mod tests {
             retry_text(Lang::En, &t, 200).unwrap(),
             "Couldn't connect: network error · trying again in 0 s"
         );
+    }
+
+    #[test]
+    fn names_are_ordered_as_people_do_and_every_order_can_be_reversed() {
+        let names = [
+            "file 10.zip",
+            "File 2.zip",
+            "a.zip",
+            "file 2.zip",
+            "file 002b",
+        ];
+        let tasks: Vec<_> = (1..)
+            .zip(names)
+            .map(|(id, name)| {
+                let mut t = task(id, id, TaskState::Paused);
+                (t.file_name, t.total) = (name.into(), Some(id / 2));
+                t
+            })
+            .collect();
+        let show = |sort, reverse| -> Vec<u64> {
+            let ids = arrange(&tasks, Filter::All, "", sort, reverse);
+            ids.iter().map(|id| id.0).collect()
+        };
+        // Equal ones stay newest first in both directions.
+        assert_eq!(show(Sort::Name, false), [3, 4, 2, 5, 1]);
+        assert_eq!(show(Sort::Name, true), [1, 5, 4, 2, 3]);
+        assert_eq!(show(Sort::Size, false), [5, 4, 3, 2, 1]);
+        assert_eq!(show(Sort::Size, true), [1, 3, 2, 5, 4]);
+        assert_eq!(show(Sort::Added, true), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -992,7 +1102,8 @@ mod tests {
         assert_eq!(ops, vec![(TaskId(1), Op::Resume), (TaskId(2), Op::Resume)]);
 
         let ops = space_ops(&[(TaskId(1), &TaskState::AwaitingConfirm), (TaskId(2), &done)]);
-        assert!(ops.is_empty());
+        assert_eq!(ops, vec![(TaskId(1), Op::Resume)]);
+        assert!(space_ops(&[(TaskId(2), &done)]).is_empty());
     }
 
     #[test]
@@ -1023,6 +1134,68 @@ mod tests {
             text(ErrorKind::HttpStatus, 418),
             "无法下载：服务器返回了错误"
         );
+    }
+
+    #[test]
+    fn every_failure_says_why_and_offers_the_next_step() {
+        use RecoveryStep::*;
+        let e = Error::new;
+        let cases = [
+            (
+                e(ErrorKind::NotFound, "x").with_status(404),
+                "服务器上没有",
+                FetchNewLink,
+            ),
+            (e(ErrorKind::NotFound, "ftp"), "服务器上没有", FetchNewLink),
+            (
+                e(ErrorKind::HttpStatus, "x").with_status(429),
+                "请求太多",
+                Retry,
+            ),
+            (
+                e(ErrorKind::HttpStatus, "x").with_status(503),
+                "暂时出错",
+                Retry,
+            ),
+            (e(ErrorKind::RemoteChanged, "x"), "已经变了", SaveAsNew),
+            (e(ErrorKind::DiskFull, "x"), "磁盘空间", OpenFolder),
+            (
+                e(ErrorKind::Network, "无法连接代理：请确认代理程序已启动"),
+                "代理",
+                OpenProxySettings,
+            ),
+            // As crates/hls says it when ffmpeg is missing, or does not start.
+            (
+                e(
+                    ErrorKind::InvalidInput,
+                    "无法合并：有独立音轨，需要 ffmpeg 才能合并",
+                ),
+                "需要 ffmpeg",
+                Retry,
+            ),
+            (
+                e(
+                    ErrorKind::InvalidInput,
+                    "无法处理声音：这需要 ffmpeg，但电脑上没有找到",
+                ),
+                "需要 ffmpeg",
+                Retry,
+            ),
+            (
+                e(ErrorKind::Internal, "无法启动 ffmpeg：x"),
+                "需要 ffmpeg",
+                Retry,
+            ),
+        ];
+        for (error, says, step) in cases {
+            assert!(failure_text(Lang::Zh, &error).contains(says), "{error}");
+            assert!(failure_text(Lang::En, &error).is_ascii(), "{error}");
+            assert_eq!(next_step(&TaskState::Failed { error }), Some(step));
+        }
+        // An answer of the service about an unknown task stays what it is.
+        let unknown = e(ErrorKind::NotFound, "x");
+        assert_eq!(error_text(Lang::Zh, &unknown), "无法找到任务");
+        assert_eq!(next_step(&TaskState::Paused), None);
     }
 
     #[test]
@@ -1061,8 +1234,8 @@ mod tests {
         let other = TaskState::Failed {
             error: Error::new(ErrorKind::Network, "x"),
         };
-        assert!(link_expired(&expired));
-        assert!(!link_expired(&other));
+        assert!(needs_relink(&expired));
+        assert!(!needs_relink(&other));
         assert!(can_resume(&expired));
         assert!(!can_pause(&expired));
         assert!(can_pause(&TaskState::Queued));
@@ -1071,7 +1244,7 @@ mod tests {
         assert_eq!(status_of(&expired), Status::Failed);
         assert_eq!(Status::Failed.label(Lang::Zh), "失败");
         assert_eq!(Status::Awaiting.label(Lang::En), "Waiting for you");
-        assert_eq!(Filter::Active.label(Lang::Zh), "下载中");
+        assert_eq!(Filter::Active.label(Lang::Zh), "未完成");
     }
 
     #[test]

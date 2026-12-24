@@ -9,9 +9,11 @@ mod demo;
 mod dialogs;
 mod fmt;
 mod glyphs;
+mod gpu;
 mod i18n;
 mod model;
 mod motion;
+mod place;
 mod play;
 mod plugins;
 mod png;
@@ -56,8 +58,13 @@ fn parse_args(args: &[String]) -> Options {
             }
             // The script of --play acts on the real service instead of made-up data.
             "--live" => opt.live = true,
-            // Started by the window of the version before.
-            "--updated" => opt.updated = true,
+            // Started by the window of the version before, for this version of the service.
+            // Up to 0.3.1 that was not said.
+            "--updated" => {
+                let version = args.get(i + 1).filter(|v| !v.starts_with("--"));
+                i += usize::from(version.is_some());
+                opt.updated = Some(version.cloned().unwrap_or_default());
+            }
             "--shot" => {
                 opt.shot = args.get(i + 1).map(PathBuf::from);
                 i += 1;
@@ -105,34 +112,63 @@ fn main() {
         None
     };
 
+    let glass = win::mica_available() && !headless;
+    let mut res = run(opt.clone(), headless, glass, false);
+    if res.is_err() {
+        // DirectX 12 has no card to draw with, so whatever else this PC has.
+        res = run(opt, headless, false, true);
+    }
+    if let Err(e) = res {
+        // No console window here; leave a note in the temp folder for diagnosis.
+        let _ = std::fs::write(
+            std::env::temp_dir().join("sluice-window-error.txt"),
+            format!("window failed: {e}\n"),
+        );
+    }
+    drop(lock);
+    update::start_new_window();
+}
+
+/// Always with the name of the program; the main window is found by exactly that.
+fn title(mode: Mode, lang: i18n::Lang) -> String {
+    let what = match mode {
+        Mode::Confirm(_) => lang.ask_title(),
+        Mode::Progress(_) => lang.progress_title(),
+        Mode::Done(_) => lang.done_title(),
+        Mode::Main => return "Sluice".into(),
+    };
+    format!("Sluice - {what}")
+}
+
+/// Shows the window until it is closed. `any_gpu`: not only with DirectX 12.
+fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::Result {
+    let acts = !headless || opt.live;
+    if acts && opt.mode == Mode::Main {
+        opt.saved = Some(place::Saved::load());
+    }
     let size = parse_size(
         opt.size.as_deref(),
         match opt.mode {
-            Mode::Confirm(_) => [520.0, 330.0],
+            // Without a choice of qualities; it grows with what there is.
+            Mode::Confirm(_) => [520.0, 228.0],
             Mode::Progress(_) => PROGRESS_SIZE,
             Mode::Done(_) => [460.0, 200.0],
             Mode::Main => [1120.0, 740.0],
         },
     );
 
-    let glass = win::mica_available() && !headless;
     theme::set_glass(glass);
-    let title = match opt.mode {
-        Mode::Confirm(_) => "Sluice - 确认下载",
-        Mode::Progress(_) => "Sluice - 下载中",
-        Mode::Done(_) => "Sluice - 下载完成",
-        Mode::Main => "Sluice",
-    };
-
-    let mut gpu = eframe::WgpuConfiguration::default();
-    if glass && let eframe::egui_wgpu::WgpuSetup::CreateNew(s) = &mut gpu.wgpu_setup {
-        // The one way to a see-through window that every Windows 11 driver has.
-        s.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
-        s.instance_descriptor
-            .backend_options
-            .dx12
-            .presentation_system = eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual;
-    }
+    let given = opt.lang.as_deref().and_then(i18n::Lang::from_code);
+    let lang = given.unwrap_or_else(|| {
+        let chosen = if acts {
+            place::chosen_language()
+        } else {
+            String::new()
+        };
+        i18n::Lang::pick(&chosen, win::system_lang_zh())
+    });
+    opt.lang = Some(lang.code().into());
+    let title = title(opt.mode, lang);
 
     let icon_data = egui::IconData {
         rgba: sluice_core::logo::render(64, false, false),
@@ -140,12 +176,12 @@ fn main() {
         height: 64,
     };
     let native = eframe::NativeOptions {
-        wgpu_options: gpu,
+        wgpu_options: gpu::setup(glass, any_gpu),
         viewport: egui::ViewportBuilder::default()
-            .with_title(title)
+            .with_title(&title)
             .with_inner_size(size)
             .with_min_inner_size(match opt.mode {
-                Mode::Confirm(_) => [460.0, 310.0],
+                Mode::Confirm(_) => [460.0, 200.0],
                 Mode::Progress(_) | Mode::Done(_) => [400.0, 190.0],
                 Mode::Main => [820.0, 640.0],
             })
@@ -162,10 +198,13 @@ fn main() {
         ..Default::default()
     };
 
-    let res = eframe::run_native(
-        title,
+    eframe::run_native(
+        &title,
         native,
         Box::new(move |cc| {
+            if !any_gpu && gpu::only_software() {
+                return Err("no graphics card for DirectX 12".into());
+            }
             // Record the native window handle for the DWM calls (mica, dark title bar).
             if let Some(w) = cc.winit_window() {
                 use eframe::egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
@@ -178,16 +217,13 @@ fn main() {
             if glass {
                 win::set_mica();
             }
+            // Before the first frame, while the window is still hidden.
+            if let Some(area) = opt.saved.as_ref().and_then(|s| s.area) {
+                win::move_back(area);
+            } else if acts && opt.mode != Mode::Main {
+                win::move_to_corner();
+            }
             Ok(Box::new(App::new(cc, opt)))
         }),
-    );
-    if let Err(e) = res {
-        // No console window here; leave a note in the temp folder for diagnosis.
-        let _ = std::fs::write(
-            std::env::temp_dir().join("sluice-window-error.txt"),
-            format!("window failed: {e}\n"),
-        );
-    }
-    drop(lock);
-    update::start_new_window();
+    )
 }

@@ -23,6 +23,9 @@ pub fn group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(16.0);
 }
 
+/// Place of "Network" among the sections.
+pub const NETWORK: usize = 2;
+
 /// Width of the list of sections; a narrow page has them in a row above instead.
 const RAIL: f32 = 148.0;
 
@@ -61,7 +64,7 @@ impl App {
         }
     }
 
-    fn sections(&self) -> [(char, &'static str); 8] {
+    fn sections(&self) -> [(char, &'static str); 7] {
         let lang = self.lang;
         [
             (I_SET_DOWNLOADS, lang.sec_downloads()),
@@ -70,7 +73,6 @@ impl App {
             (I_SET_FINISH, lang.sec_done()),
             (I_SET_LOOK, lang.sec_look()),
             (I_REFRESH, lang.sec_update()),
-            (I_LINK, lang.t("插件", "Plugins")),
             (I_COPY, "MCP"),
         ]
     }
@@ -118,7 +120,9 @@ impl App {
                 let size = vec2(g.size().x + 34.0, 36.0);
                 let (r, resp) = ui.allocate_exact_size(size, Sense::click());
                 let p = ui.painter();
-                if resp.hovered() || resp.has_focus() {
+                if resp.has_focus() {
+                    focus_ring(p, r.shrink(1.0), 6);
+                } else if resp.hovered() {
                     p.rect_filled(r.shrink2(vec2(0.0, 3.0)), 6, hover());
                 }
                 let tint = if on { accent() } else { text2() };
@@ -160,13 +164,6 @@ impl App {
                     3 => self.set_finish(ui),
                     4 => self.set_look(ui),
                     5 => self.set_update(ui),
-                    6 => {
-                        if ico_button(ui, I_EXTENSION, self.lang.t("打开插件中心", "Open plugins"))
-                            .clicked()
-                        {
-                            self.open_plugins();
-                        }
-                    }
                     _ => crate::plugins::mcp_ui(ui, self.lang),
                 }
             });
@@ -454,18 +451,28 @@ impl App {
                     d.language = codes[i].into();
                 }
             });
+            divider(ui);
+            let id = Id::new("font-license");
+            let mut open = ui.data(|d| d.get_temp(id).unwrap_or(false));
+            setting_row(ui, I_INFO, lang.font_license(), "", Tone::Gray, |ui| {
+                let label = if open {
+                    lang.act_hide()
+                } else {
+                    lang.act_view()
+                };
+                if button(ui, label).clicked() {
+                    open = !open;
+                    ui.data_mut(|d| d.insert_temp(id, open));
+                }
+            });
+            if open {
+                divider(ui);
+                egui::Frame::new().inner_margin(16).show(ui, |ui| {
+                    let license = include_str!("../fonts/GoogleSans-OFL.txt");
+                    wrap_label(ui, license, 12.0, text2());
+                });
+            }
         });
-        ui.collapsing(
-            lang.t("Google Sans 字体许可", "Google Sans font license"),
-            |ui| {
-                wrap_label(
-                    ui,
-                    include_str!("../fonts/GoogleSans-OFL.txt"),
-                    12.,
-                    text2(),
-                );
-            },
-        );
     }
 }
 

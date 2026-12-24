@@ -1,7 +1,7 @@
 //! Updates as the user sees them: their settings section, and this window making way for
 //! the one of the new version.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use eframe::egui::{self, Ui};
 use sluice_core::protocol::{Command, UpdatePhase, UpdateProblem, UpdateStatus};
@@ -18,14 +18,15 @@ const PAGE: &str = "https://github.com/WaziXuan/sluice/releases";
 /// The service is back much sooner, whether the update worked or not.
 const AWAY: f64 = 90.0;
 
-static MAKE_WAY: AtomicBool = AtomicBool::new(false);
+/// The version of the service this window closes for.
+static MAKE_WAY: Mutex<Option<String>> = Mutex::new(None);
 
 /// Opens the window of the new version when this one has closed for it.
 pub fn start_new_window() {
-    if MAKE_WAY.load(Ordering::SeqCst)
-        && let Ok(exe) = std::env::current_exe()
-    {
-        let _ = std::process::Command::new(exe).arg("--updated").spawn();
+    let version = MAKE_WAY.lock().ok().and_then(|mut v| v.take());
+    if let (Some(version), Ok(exe)) = (version, std::env::current_exe()) {
+        let args = ["--updated", &version];
+        let _ = std::process::Command::new(exe).args(args).spawn();
     }
 }
 
@@ -86,6 +87,21 @@ impl App {
         self.update = Some(status);
     }
 
+    /// The service has another version than this window. If that was so before and a new
+    /// window did not help, another one would not either.
+    fn is_outdated(&self, service: &str) -> bool {
+        service != env!("CARGO_PKG_VERSION") && self.updated.as_deref() != Some(service)
+    }
+
+    /// Something would be lost if the window closed now.
+    fn in_the_middle(&self) -> bool {
+        self.new_panel.is_some()
+            || self.relink.is_some()
+            || self.confirm_delete.is_some()
+            || self.view == View::Plugins
+            || self.toasts.iter().any(|t| t.undo.is_some())
+    }
+
     pub fn tick_update(&mut self, ctx: &egui::Context) {
         if self.demo {
             return;
@@ -103,9 +119,10 @@ impl App {
         // Files of both versions are in place by now; the window of this one is the last
         // thing left of it. It closes only while the user looks at it, so that nothing
         // comes up over what they are doing.
-        let other = status.version != env!("CARGO_PKG_VERSION");
-        if other && !self.updated && ctx.input(|i| i.focused) {
-            MAKE_WAY.store(true, Ordering::SeqCst);
+        if self.is_outdated(&status.version) && ctx.input(|i| i.focused) && !self.in_the_middle() {
+            if let Ok(mut version) = MAKE_WAY.lock() {
+                *version = Some(status.version.clone());
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -207,6 +224,30 @@ impl App {
 mod tests {
     use super::*;
     use sluice_core::protocol::UpdateOffer;
+
+    #[test]
+    fn a_window_makes_way_for_each_new_version_once_and_loses_nothing() {
+        let (ctx, mut app, _asked) = crate::app::tests::main_window(vec![]);
+        app.connected = true;
+        let closes = |app: &mut App, service: &str| {
+            app.update = Some(UpdateStatus {
+                version: service.into(),
+                ..Default::default()
+            });
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| app.tick_update(ui.ctx()));
+            let mut sent = out.viewport_output.values().flat_map(|v| &v.commands);
+            sent.any(|c| *c == egui::ViewportCommand::Close)
+        };
+        assert!(!closes(&mut app, env!("CARGO_PKG_VERSION")));
+        app.open_new("https://a.test/x");
+        assert!(!closes(&mut app, "9.0.0"), "a dialog is open");
+        app.new_panel = None;
+        assert!(closes(&mut app, "9.0.0"));
+        app.updated = Some("9.0.0".into());
+        assert!(!closes(&mut app, "9.0.0"), "not again and again");
+        assert!(closes(&mut app, "9.0.1"), "the update after that");
+        MAKE_WAY.lock().unwrap().take();
+    }
 
     #[test]
     fn the_line_says_what_matters_most() {

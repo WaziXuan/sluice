@@ -13,7 +13,7 @@ use crate::motion;
 use crate::theme::*;
 use crate::widgets::*;
 
-fn title(ui: &mut Ui, text_: &str) {
+pub fn title(ui: &mut Ui, text_: &str) {
     ui.label(sbt(text_, 17.0, text()));
     ui.add_space(10.0);
 }
@@ -86,16 +86,12 @@ impl App {
         let one = links.as_ref().is_none_or(|l| l.len() == 1);
         let nothing = p.plugin.found.is_some() && !p.plugin.picked.contains(&true);
         let ready = links.is_some() && online && !(one && nothing);
-        let link_id = Id::new("new-link");
+        let link_id = Id::new(LINK_ID);
         let mut applied = false;
         let mut batch = false;
 
         let resp = dialog("new-download", ctx, 520.0, |ui| {
             title(ui, lang.act_new());
-            if button(ui, lang.batch_add()).clicked() {
-                batch = true;
-                return;
-            }
             let before = (p.links.clone(), p.user.clone(), p.password.clone());
             // One line for one short link, up to four for a long one or for several.
             ScrollArea::vertical()
@@ -217,10 +213,13 @@ impl App {
                 if button(ui, lang.act_cancel()).clicked() {
                     close = true;
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    batch = quiet_button(ui, lang.batch_add()).clicked();
+                });
             });
         });
         if batch {
-            p.batch = Some(crate::batch::Dialog::open());
+            p.batch = Some(crate::batch::Dialog::open(&p.links));
             ctx.request_repaint();
             return;
         }
@@ -236,18 +235,17 @@ impl App {
 
     pub fn relink_dialog(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
-        let task_meta: Option<(String, u64, Option<crate::model::RecoveryHint>)> =
-            self.relink.as_ref().and_then(|r| {
-                self.tasks.iter().find(|t| t.id == r.id).map(|t| {
-                    let hint = match &t.state {
-                        sluice_core::TaskState::Failed { error } => {
-                            Some(crate::model::recovery_hint(lang, error))
-                        }
-                        _ => None,
-                    };
-                    (t.file_name.clone(), t.done, hint)
-                })
-            });
+        let task_meta: Option<(String, u64, Option<String>)> = self.relink.as_ref().and_then(|r| {
+            self.tasks.iter().find(|t| t.id == r.id).map(|t| {
+                let why = match &t.state {
+                    sluice_core::TaskState::Failed { error } => {
+                        Some(model::failure_text(lang, error))
+                    }
+                    _ => None,
+                };
+                (t.file_name.clone(), t.done, why)
+            })
+        });
         let Some(r) = &mut self.relink else {
             return;
         };
@@ -255,7 +253,7 @@ impl App {
         let (mut close, mut wait) = (false, None);
         let resp = dialog("replace-link", ctx, 500.0, |ui| {
             title(ui, lang.relink_title());
-            if let Some((name, saved, hint)) = &task_meta
+            if let Some((name, saved, why)) = &task_meta
                 && (!name.is_empty() || *saved > 0)
             {
                 let summary = if name.is_empty() {
@@ -264,17 +262,8 @@ impl App {
                     format!("{name} · {}", crate::fmt::fmt_size(*saved))
                 };
                 wrap_label(ui, &summary, 12.0, text2());
-                if let Some(hint) = hint {
-                    let step = match hint.primary {
-                        crate::model::RecoveryStep::Retry => lang.act_retry(),
-                        crate::model::RecoveryStep::SignIn => lang.recover_sign_in(),
-                        crate::model::RecoveryStep::FetchNewLink => lang.act_relink(),
-                        crate::model::RecoveryStep::SaveAsNew => lang.recover_save_new(),
-                        crate::model::RecoveryStep::OpenFolder => lang.recover_open_folder(),
-                        crate::model::RecoveryStep::OpenProxySettings => lang.recover_proxy(),
-                        crate::model::RecoveryStep::ExplainLimits => lang.recover_explain(),
-                    };
-                    wrap_label(ui, &format!("{} · {step}", hint.message), 12.0, text3());
+                if let Some(why) = why {
+                    wrap_label(ui, why, 12.0, text3());
                 }
                 ui.add_space(4.0);
             }
@@ -373,8 +362,11 @@ impl App {
     }
 }
 
+/// The link field of a new download.
+pub const LINK_ID: &str = "new-link";
+
 /// Puts the cursor into a field once; a dialog's first frame is too early for that.
-fn take_focus(wanted: &mut bool, field: &egui::Response) {
+pub fn take_focus(wanted: &mut bool, field: &egui::Response) {
     if *wanted {
         if field.has_focus() {
             *wanted = false;

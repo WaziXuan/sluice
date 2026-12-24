@@ -40,3 +40,11 @@ debug = 1
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# For the released window only: a quarter smaller, but slow to build. A panic ends it at
+# once; the service keeps the downloads and must go on unwinding, so it is not built so.
+[profile.window]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

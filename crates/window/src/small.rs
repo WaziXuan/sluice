@@ -47,16 +47,26 @@ fn file_head(ui: &mut Ui, task: Option<&TaskView>, name: &str, note: &str) {
 }
 
 impl App {
-    fn small_frame(&self, ui: &mut Ui, foot: impl FnOnce(&mut Ui), body: impl FnOnce(&mut Ui)) {
+    /// Returns the height that all of it needs.
+    fn small_frame(
+        &self,
+        ui: &mut Ui,
+        foot: impl FnOnce(&mut Ui),
+        body: impl FnOnce(&mut Ui),
+    ) -> f32 {
         let frame = Frame::new().fill(bg());
-        Panel::bottom("buttons")
+        let foot = Panel::bottom("buttons")
             .resizable(false)
             .show_separator_line(false)
             .frame(frame.inner_margin(SPACE))
             .show(ui, foot);
-        egui::CentralPanel::default()
+        let body = egui::CentralPanel::default()
             .frame(frame.inner_margin(SPACE))
-            .show(ui, body);
+            .show(ui, |ui| {
+                body(ui);
+                ui.cursor().top() - ui.max_rect().top()
+            });
+        foot.response.rect.height() + body.inner + f32::from(SPACE.top)
     }
 
     /// What the window shows when there is nothing to ask or tell any more.
@@ -126,7 +136,10 @@ impl App {
         let busy = s.waiting > 0 || s.closing;
         let hit = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let (mut go, mut later, mut cancel) = (hit(Key::Enter), false, hit(Key::Escape));
-        self.small_frame(
+        if !keys_count(&mut s, &ctx) {
+            (go, cancel) = (false, false);
+        }
+        let height = self.small_frame(
             ui,
             |ui| {
                 ui.horizontal(|ui| {
@@ -186,6 +199,8 @@ impl App {
         );
         let always = s.always;
         let id = s.id;
+        // Another file, a choice of qualities or an error takes more or less room.
+        let fitted = std::mem::replace(&mut s.fitted, height.ceil());
         let confirm = Command::Confirm {
             id,
             dir: s.dir.clone(),
@@ -194,6 +209,10 @@ impl App {
             variant: s.variant.clone(),
         };
         self.small = Some(s);
+        let window = ctx.content_rect().size();
+        if fitted != height.ceil() && (window.y - height).abs() > 1.0 {
+            self.resize_small(&ctx, [window.x, height.ceil()]);
+        }
         if busy {
             return;
         }
@@ -236,7 +255,13 @@ impl App {
         if let Some(s) = &mut self.small {
             s.always = false;
         }
-        let [w, h] = PROGRESS_SIZE;
+        self.resize_small(ctx, PROGRESS_SIZE);
+    }
+
+    fn resize_small(&mut self, ctx: &egui::Context, [w, h]: [f32; 2]) {
+        if let Some(s) = &mut self.small {
+            s.resized = crate::win::area();
+        }
         let min = egui::ViewportCommand::MinInnerSize(vec2(400.0, 190.0));
         ctx.send_viewport_cmd(min);
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
@@ -249,6 +274,12 @@ impl App {
         let Some(s) = &mut self.small else { return };
         if self.demo {
             return;
+        }
+        if let (Some(before), Some(now)) = (s.resized, crate::win::area())
+            && before != now
+        {
+            s.resized = None;
+            crate::win::keep_corner(before);
         }
         if s.title.is_empty() && ctx.cumulative_frame_nr() > 2 {
             s.title = " ".into();
@@ -290,7 +321,7 @@ impl App {
         }
         let id = s.id;
         let failed = matches!(task.state, TaskState::Failed { .. });
-        let expired = model::link_expired(&task.state);
+        let expired = model::needs_relink(&task.state);
         let mut hide = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let (mut main, mut cancel, mut send) = (false, false, None);
         self.small_frame(
@@ -352,7 +383,7 @@ impl App {
                 crate::views::paint_pieces(ui.painter(), bar, &task);
                 ui.add_space(6.0);
                 if let TaskState::Failed { error } = &task.state {
-                    one_line(ui, &model::error_text(lang, error), 12.0, danger());
+                    one_line(ui, &model::failure_text(lang, error), 12.0, danger());
                 } else if let Some(text) = crate::views::waiting_retry(ui.ctx(), lang, &task) {
                     one_line(ui, &text, 12.0, text2());
                 } else if let Some(e) = &s.error {
@@ -451,6 +482,29 @@ impl App {
     }
 }
 
+/// The question comes up while the user may be typing elsewhere: a key meant for that
+/// must not answer it. So Enter and Esc count only after a moment, once both are up.
+fn keys_count(s: &mut crate::app::Small, ctx: &egui::Context) -> bool {
+    const MOMENT: f64 = 0.5;
+    if s.keys_count {
+        return true;
+    }
+    let (focused, now, held) = ctx.input(|i| {
+        let held = i.key_down(Key::Enter) || i.key_down(Key::Escape);
+        (i.focused, i.time, held)
+    });
+    if focused {
+        let left = MOMENT - (now - *s.asked_since.get_or_insert(now));
+        if left > 0.0 {
+            // So that this has been looked at before the first key that counts.
+            crate::app::wake(ctx, left);
+        } else {
+            s.keys_count = !held;
+        }
+    }
+    false
+}
+
 /// Seconds a finished progress window is shown once nobody is using it.
 const DONE_STAYS: f64 = 8.0;
 
@@ -482,6 +536,44 @@ mod tests {
         assert_eq!(host("https://me:x@a.test:81/b@c?d"), Some("a.test:81"));
         assert_eq!(host("nonsense"), None);
     }
+    #[test]
+    fn a_key_meant_for_another_window_does_not_answer_the_question() {
+        use crate::app::Options;
+        let up = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let down = crate::app::tests::press;
+        for key in [Key::Enter, Key::Escape] {
+            let ctx = egui::Context::default();
+            let options = Options {
+                mode: Mode::Confirm(sluice_core::TaskId(1)),
+                shot: Some(".".into()),
+                ..Default::default()
+            };
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = App::new(&cc, options);
+            let mut answered = |now: f64, events| {
+                let input = egui::RawInput {
+                    time: Some(now),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| app.confirm_ui(ui));
+                app.small.as_ref().unwrap().closing
+            };
+            assert!(!answered(10.0, vec![]));
+            assert!(!answered(10.2, vec![down(key), up(key)]), "too early");
+            assert!(!answered(10.4, vec![down(key)]));
+            assert!(!answered(10.9, vec![down(key)]), "still held");
+            assert!(!answered(11.0, vec![up(key)]));
+            assert!(answered(11.1, vec![down(key)]), "{key:?}");
+        }
+    }
+
     #[test]
     fn a_finished_progress_window_closes_once_it_is_left_alone() {
         use crate::app::{Options, Small};
