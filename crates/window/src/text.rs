@@ -55,6 +55,8 @@ texts! {
     batch_ready: "可下载", "Ready";
     batch_path_too_long: "目标路径过长", "Target path too long";
     sizes_probing: "正在获取大小…", "Getting sizes…";
+    act_view: "查看", "View";
+    font_license: "Google Sans 字体许可", "Google Sans font license";
     act_download: "下载", "Download";
     act_later: "稍后下载", "Download later";
     act_cancel: "取消", "Cancel";

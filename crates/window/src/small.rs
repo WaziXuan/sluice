@@ -47,16 +47,26 @@ fn file_head(ui: &mut Ui, task: Option<&TaskView>, name: &str, note: &str) {
 }
 
 impl App {
-    fn small_frame(&self, ui: &mut Ui, foot: impl FnOnce(&mut Ui), body: impl FnOnce(&mut Ui)) {
+    /// Returns the height that all of it needs.
+    fn small_frame(
+        &self,
+        ui: &mut Ui,
+        foot: impl FnOnce(&mut Ui),
+        body: impl FnOnce(&mut Ui),
+    ) -> f32 {
         let frame = Frame::new().fill(bg());
-        Panel::bottom("buttons")
+        let foot = Panel::bottom("buttons")
             .resizable(false)
             .show_separator_line(false)
             .frame(frame.inner_margin(SPACE))
             .show(ui, foot);
-        egui::CentralPanel::default()
+        let body = egui::CentralPanel::default()
             .frame(frame.inner_margin(SPACE))
-            .show(ui, body);
+            .show(ui, |ui| {
+                body(ui);
+                ui.cursor().top() - ui.max_rect().top()
+            });
+        foot.response.rect.height() + body.inner + f32::from(SPACE.top)
     }
 
     /// What the window shows when there is nothing to ask or tell any more.
@@ -129,7 +139,7 @@ impl App {
         if !keys_count(&mut s, &ctx) {
             (go, cancel) = (false, false);
         }
-        self.small_frame(
+        let height = self.small_frame(
             ui,
             |ui| {
                 ui.horizontal(|ui| {
@@ -189,6 +199,8 @@ impl App {
         );
         let always = s.always;
         let id = s.id;
+        // Another file, a choice of qualities or an error takes more or less room.
+        let fitted = std::mem::replace(&mut s.fitted, height.ceil());
         let confirm = Command::Confirm {
             id,
             dir: s.dir.clone(),
@@ -197,6 +209,10 @@ impl App {
             variant: s.variant.clone(),
         };
         self.small = Some(s);
+        let window = ctx.content_rect().size();
+        if fitted != height.ceil() && (window.y - height).abs() > 1.0 {
+            self.resize_small(&ctx, [window.x, height.ceil()]);
+        }
         if busy {
             return;
         }

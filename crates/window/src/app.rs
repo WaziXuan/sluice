@@ -247,6 +247,8 @@ pub struct Small {
     /// Since when the keyboard is the question's, and whether its keys count by now.
     pub asked_since: Option<f64>,
     pub keys_count: bool,
+    /// The height its content was last given.
+    pub fitted: f32,
     /// The title last given to the window.
     pub title: String,
     /// Where the window was before it got another size: it keeps its lower right corner.
@@ -274,6 +276,7 @@ impl Small {
             cancelling: false,
             asked_since: None,
             keys_count: false,
+            fitted: 0.0,
             title: String::new(),
             resized: None,
             idle_since: None,

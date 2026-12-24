@@ -133,7 +133,8 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
     let size = parse_size(
         opt.size.as_deref(),
         match opt.mode {
-            Mode::Confirm(_) => [520.0, 330.0],
+            // Without a choice of qualities; it grows with what there is.
+            Mode::Confirm(_) => [520.0, 228.0],
             Mode::Progress(_) => PROGRESS_SIZE,
             Mode::Done(_) => [460.0, 200.0],
             Mode::Main => [1120.0, 740.0],
@@ -159,7 +160,7 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
             .with_title(title)
             .with_inner_size(size)
             .with_min_inner_size(match opt.mode {
-                Mode::Confirm(_) => [460.0, 310.0],
+                Mode::Confirm(_) => [460.0, 200.0],
                 Mode::Progress(_) | Mode::Done(_) => [400.0, 190.0],
                 Mode::Main => [820.0, 640.0],
             })

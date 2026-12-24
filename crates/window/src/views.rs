@@ -1019,7 +1019,8 @@ impl App {
         paint_pieces(ui.painter(), bar, t);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.set_min_height(28.0);
+            // As high as the fields from the start, or the first words sit higher.
+            ui.set_min_height(if done { 28.0 } else { CONTROL_H });
             ui.spacing_mut().item_spacing.x = 6.0;
             if done {
                 ui.label(ico(I_CLOCK, 15.0, text3()));
@@ -1343,7 +1344,19 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     let font = FontId::new(15.0, icons());
     let icon = state_icon(&t.state);
     p.text(at, Align2::CENTER_CENTER, icon, font, tone.solid());
-    let g = cut(p, &state, plain(12.0), color, room - 20.0);
+    let mut g = cut(p, &state, plain(12.0), color, room - 20.0);
+    // A reason too long for its column goes on below the bar, which then stands beside
+    // the name. No speed or time is in the way.
+    let long = g.elided && (tone == Tone::Red || t.retry.is_some());
+    if long {
+        let room = columns.0[4].min - GAP - left - 20.0;
+        g = cut(p, &state, plain(12.0), color, room);
+    }
+    let resp = if g.elided {
+        resp.on_hover_text(&state)
+    } else {
+        resp
+    };
     p.galley(
         egui::pos2(left + 20.0, y + 10.5 - g.size().y / 2.0),
         g,
@@ -1351,24 +1364,30 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     );
 
     let progress = columns.0[1];
+    let level = if long { y - 10.0 } else { y };
+    let moving = matches!(t.state, TaskState::Running | TaskState::Merging);
+    let nothing = !moving && fmt::progress_fraction(t) == 0.0;
     if t.state == TaskState::Done {
         let at = lang.moment(t.finished_unix.unwrap_or(t.created_unix));
         let at_left = egui::pos2(progress.min, y);
         p.text(at_left, Align2::LEFT_CENTER, at, plain(12.0), text3());
+    } else if nothing {
+        // An empty bar would look like a download that hangs.
+        let end = egui::pos2(progress.max, level);
+        p.text(end, Align2::RIGHT_CENTER, "—", plain(12.0), text3());
     } else {
         let fill = match model::status_of(&t.state) {
-            Status::Failed => danger(),
-            Status::Paused | Status::Queued => text3(),
+            Status::Paused | Status::Queued | Status::Failed => text3(),
             _ => accent(),
         };
         let bar = Rect::from_min_size(
-            egui::pos2(progress.min, y - 3.0),
+            egui::pos2(progress.min, level - 3.0),
             vec2(progress.span() - 50.0, 6.0),
         );
         let bed = if selected { track_selected() } else { track() };
         progress_bar_in(p, bar, fmt::progress_fraction(t), fill, bed);
         let percent = fmt::percent_text(t);
-        let end = egui::pos2(progress.max, y);
+        let end = egui::pos2(progress.max, level);
         p.text(end, Align2::RIGHT_CENTER, percent, plain(12.0), text2());
     }
     let cell = |i: usize, value: String, color: Color32| {
@@ -1384,6 +1403,13 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         cell(3, fmt::fmt_eta(lang, t.eta_secs), text2());
     }
     cell(4, fmt::size_text(t), text2());
+    if !over && !selected {
+        // Where the buttons will be: there is more to do here.
+        let at = egui::pos2(columns.0[5].max - 18.5, y);
+        let color = text2().gamma_multiply(0.4 * (1.0 - fade));
+        let font = FontId::new(17.0, icons());
+        p.text(at, Align2::CENTER_CENTER, I_MORE, font, color);
+    }
 
     // The popup owns the pointer once it opens. Keep its anchor alive even on an unselected row.
     let anchor = Id::new("task-menu-anchor");
@@ -1536,8 +1562,8 @@ fn task_menu(
 pub fn paint_pieces(p: &egui::Painter, rect: Rect, t: &TaskView) {
     let fill = match model::status_of(&t.state) {
         Status::Done => success(),
-        Status::Failed => danger(),
-        Status::Paused | Status::Queued => text3(),
+        // What is there is not what is wrong: the symbol and the words are red.
+        Status::Paused | Status::Queued | Status::Failed => text3(),
         _ => accent(),
     };
     if t.pieces.is_empty() || t.state == TaskState::Done {
@@ -1901,6 +1927,36 @@ mod tests {
         assert!(categories_open(Some(true), 640.));
         assert!(!categories_open(Some(false), 740.));
     }
+    #[test]
+    fn a_narrow_row_shows_the_whole_reason_and_no_empty_bar() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, Some(false));
+        let tasks = crate::demo::demo_tasks("temp");
+        let gone = tasks.iter().find(|t| t.id == TaskId(1011)).unwrap();
+        let TaskState::Failed { error } = &gone.state else {
+            panic!("{gone:?}");
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560., 500.))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            row(ui, gone, Look::default(), Lang::En, &mut vec![]);
+        });
+        let said: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        let why = model::failure_text(Lang::En, error);
+        assert!(said.contains(&why.as_str()), "{said:?}");
+        assert!(said.contains(&"—") && !said.contains(&"0%"), "{said:?}");
+    }
+
     #[test]
     fn mouse_can_reach_completed_row_menu() {
         let ctx = egui::Context::default();
