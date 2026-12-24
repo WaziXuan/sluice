@@ -723,6 +723,7 @@
     resizeObserver.observe(document.documentElement);
     if (!embedded || document.querySelector('video, audio')) observeDom();
     if (embedded) window.addEventListener('pagehide', () => { if (players.size) { players.clear(); reportPlayers(); } });
+    window.addEventListener('pageshow', (event) => { if (event.persisted) refreshState(); });
     window.addEventListener('scroll', schedulePlacement, { capture: true, passive: true });
     window.addEventListener('resize', schedulePlacement, { passive: true });
     document.addEventListener('fullscreenchange', schedulePlacement);

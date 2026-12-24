@@ -128,6 +128,23 @@ try {
     await until('entry', () => b.run(worker, `chrome.storage.session.get(null).then((v) => JSON.stringify(v).includes('list.m3u8'))`));
   });
 
+  await step('the list stays when the page changes its own address, and goes with the page', async () => {
+    const listed = () => b.run(worker, `chrome.tabs.query({}).then(async (tabs) => {
+      const tab = tabs.find((t) => t.url?.startsWith('${site}/watch') || t.url?.startsWith('${site}/next'));
+      return ((await chrome.storage.session.get('tabs:' + tab.id))['tabs:' + tab.id] ?? []).length;
+    })`);
+    await b.run(page, `history.replaceState(null, '', '/watch?t=30')`);
+    await wait(300);
+    await b.run(page, `history.pushState(null, '', '/watch/2'); location.hash = 'comments'`);
+    await wait(500);
+    assert.equal(await listed(), 1);
+    await b.run(page, `void (location.href = '/next')`);
+    await until('empty list', async () => (await listed()) === 0);
+    await b.run(page, `history.back()`).catch(() => {});
+    await wait(500);
+    page = await open(`${site}/watch`);
+  });
+
   await step('a video in an embedded page gets its button, which downloads that video', async () => {
     await b.run(worker, `chrome.storage.local.set({ floating: true })`);
     assert.ok(clip.length > 1 << 20, 'clip');

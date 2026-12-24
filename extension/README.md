@@ -89,11 +89,13 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 - 忽略分片：`.ts`、`.m4s`、`.m2ts`、`.m4f` 与 `video/mp2t`、`video/iso.segment` 等类型。
 - 小于 512 KB 的媒体忽略（`content-length`；206 用 `content-range` 的总长）。
 - 每页列表存在 `chrome.storage.session`（key `tabs:<tabId>`），按 URL 去重，最多 50 条，
-  新的在前。导航及原址刷新（`tabs.onUpdated` 的 `url` 变化或 `status` 变为 `loading`）、关闭（`tabs.onRemoved`）、替换
+  新的在前。打开新页面或刷新、关闭（`tabs.onRemoved`）、替换
   （`tabs.onReplaced`）时清除；浏览器启动时清掉已不存在的标签页。
+- 网页只改自己的地址（`history.pushState`、`#`）时列表保留；路径变了，之前发现的排到后面，不计入角标。
+  Chrome 对两种情况发同样的 `loading`，所以用“有没有 main_frame 请求”和页面脚本的 `documentId` 区分。
 - 工具栏角标显示当前标签页的条目数。弹窗标题旁显示已加载的扩展版本。
 - 按完整 URL 去重，保留同页不同清晰度或不同资源参数。页面切换会隔离播放列表缓存，并忽略已跟踪的旧页面子请求。请求归属只在当前工作线程内有效。
-- 运行 `z3 extension/test/reload.smt2` 检查事件模型，预期两个 sat（旧行为反例）和六个 unsat。模型假定收到导航事件、能关联请求并且存储操作成功。实际 JS 的异步交错由 `test/consent.test.js` 测试。
+- 运行 `z3 extension/test/reload.smt2` 检查事件模型，预期两个 sat（旧行为反例）和七个 unsat。模型假定收到导航事件、能关联请求并且存储操作成功。实际 JS 的异步交错由 `test/consent.test.js` 测试。
 - m3u8 额外抓取一次（`credentials: 'include'`，内存中只去重不落盘）解析可选清晰度。默认“自动”发送主列表，手选时按条目 ID 和选项 ID 查找同源子列表。独立音轨保留主列表以免丢失声音；发现 DRM / 非 identity KEYFORMAT / 非 AES-128 加密时标记受保护。
 
 ### 受保护（EME）

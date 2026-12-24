@@ -295,9 +295,66 @@ test('clear is ordered after an arrival even when storage reads have not finishe
   await ask({ type: 'setConsent', allowed: true }, welcome);
   t.after(() => ask({ type: 'setConsent', allowed: false }, welcome));
   listeners.received(video);
-  listeners.updated(7, { url: page.url });
+  listeners.updated(7, { status: 'loading' });
   await settle();
   assert.equal((await ask({ type: 'getState' }, script)).entries.length, 0);
+});
+
+test('a page that changes its own address keeps its list; what was found before another path counts as old', async (t) => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  t.after(() => ask({ type: 'setConsent', allowed: false }, welcome));
+  const names = async () => (await ask({ type: 'popupState', tabId: 7 }, welcome)).entries.map((e) => e.name);
+  const stored = () => chrome.storage.session.all()['tabs:7'];
+  const load = async (url) => {
+    listeners.before({ ...video, url, type: 'main_frame', requestId: url });
+    listeners.updated(7, { status: 'loading', url });
+    await settle();
+  };
+  const see = async (name) => { listeners.received({ ...video, url: `https://cdn.test/${name}` }); await settle(); };
+  await load('https://site.test/a');
+  await see('one.mp4');
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/a?t=30' });
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/a?t=30#comments' });
+  await settle();
+  assert.deepEqual(await names(), ['one.mp4']);
+  assert.equal(stored()[0].old, undefined);
+  // Found long before the address changed.
+  const list = stored();
+  list[0].ts -= 60_000;
+  await chrome.storage.session.set({ 'tabs:7': list });
+  await see('two.mp4');
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/b' });
+  await settle();
+  assert.deepEqual(stored().map((e) => [e.name, !!e.old]), [['two.mp4', false], ['one.mp4', true]]);
+  await see('one.mp4');
+  assert.deepEqual(stored().map((e) => [e.name, !!e.old]), [['one.mp4', false], ['two.mp4', false]]);
+  // A link that became a download is no new page.
+  const file = { ...download(330), url: 'https://site.test/x.zip' };
+  listeners.before({ ...video, url: file.url, type: 'main_frame', requestId: 'file' });
+  listeners.download(file);
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/b?t=1' });
+  await settle();
+  assert.equal((await names()).length, 2);
+  await load('https://site.test/b');
+  assert.deepEqual(await names(), []);
+});
+
+test('a page that came without a visible request is noticed by its document', async (t) => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  t.after(() => ask({ type: 'setConsent', allowed: false }, welcome));
+  const from = (documentId) => ({ ...script, frameId: 0, documentId });
+  const state = async (documentId) => (await ask({ type: 'getState' }, from(documentId))).entries.map((e) => e.name);
+  listeners.updated(7, { status: 'loading' });
+  await state('first');
+  listeners.received(video);
+  await settle();
+  assert.deepEqual(await state('first'), ['v.mp4']);
+  await new Promise((done) => { setTimeout(done, 5); });
+  listeners.updated(7, { status: 'loading', url: 'https://site.test/next' });
+  listeners.received({ ...video, url: 'https://cdn.test/early.mp4' });
+  await settle();
+  assert.deepEqual(await state('second'), ['early.mp4']);
+  assert.deepEqual(await state('second'), ['early.mp4']);
 });
 
 test('old HLS inspection cannot overwrite a fresh master at the same address', async (t) => {

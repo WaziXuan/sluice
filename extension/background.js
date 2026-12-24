@@ -3,7 +3,7 @@
 // context menu and the native messaging conversation with sluice-host.
 
 import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, quietWindow, buildCapture, createHandovers, decideCapture, runCapture } from './lib/capture.js';
-import { findEntry, isDownloadable, newEntryId, publicEntry, soundEntries } from './lib/entries.js';
+import { countNew, findEntry, isDownloadable, newEntryId, publicEntry, soundEntries } from './lib/entries.js';
 import { buildGroups, matchPlayerToEntry, safeTitle } from './lib/groups.js';
 import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
 import { attachTrackOptions, isRestrictedChild, readPlaylistText, trackCatalog, visibleTrackOptions } from './lib/tracks.js';
@@ -23,9 +23,12 @@ import {
   i18n as msg,
   isAltSkip,
   markTabProtected,
+  noteAddress,
   noteAltClick,
+  noteDocument,
   recentAltClick,
   readActivePlayerId,
+  readDocument,
   readEntries,
   readHiddenSites,
   readPageTitle,
@@ -103,7 +106,7 @@ isAllowed().then((yes) => { if (yes) quiet.restore(); });
 
 async function applyBadge(tabId, summaries) {
   const entries = typeof tabId === 'number' && tabId >= 0 ? await readEntries(tabId) : [];
-  const badge = computeBadge(badgeCounts(summaries, entries.length));
+  const badge = computeBadge(badgeCounts(summaries, countNew(entries)));
   const target = typeof tabId === 'number' && tabId >= 0 ? { tabId } : {};
   try {
     chrome.action.setBadgeBackgroundColor?.({ ...target, color: badge.color })?.catch?.(() => {});
@@ -364,17 +367,42 @@ function clearClicksForTab(tabId) {
   }
 }
 
-function resetPage(tabId) {
-  pages.get(tabId)?.playlists.clear();
-  pages.delete(tabId);
+// Tabs for which Chrome asked for a new page, and its address.
+const navigating = new Map();
+
+/** Forgets a tab's page. What was found at `since` or later already belongs to the next one. */
+function resetPage(tabId, since = 0) {
+  if (!since) {
+    pages.get(tabId)?.playlists.clear();
+    pages.delete(tabId);
+  }
   lastCounts.delete(tabId);
   clearClicksForTab(tabId);
   feedback.onTabReset(tabId);
-  const cleared = clearTab(tabId);
-  return cleared.then(() => {
+  const cleared = clearTab(tabId, since);
+  return cleared.then((kept) => {
+    for (const { kind, url } of kept) {
+      if (kind === 'hls') inspectPlaylist(tabId, url, pageFor(tabId)).catch(() => {});
+    }
     notifyTab(tabId);
     return syncBadge(tabId).catch(() => {});
   });
+}
+
+/**
+ * A page answered by its own service worker, or taken back from Chrome's memory, loads
+ * without a request that could be seen here. Its script tells which document it is in.
+ */
+async function sawDocument({ tab, frameId, documentId, documentLifecycle, url }) {
+  if (!tab || !(tab.id >= 0) || frameId !== 0 || !documentId
+    || (documentLifecycle && documentLifecycle !== 'active')) return;
+  const page = pageFor(tab.id);
+  if (page.document === documentId) return;
+  const known = page.document || await readDocument(tab.id);
+  if (pages.get(tab.id) !== page || page.document === documentId) return;
+  if (known && known !== documentId) resetPage(tab.id, page.since).catch(() => {});
+  pageFor(tab.id).document = documentId;
+  await noteDocument(tab.id, documentId, url);
 }
 
 async function applyPlaylistInfo(tabId, url, info, expectedGen = '') {
@@ -611,6 +639,7 @@ async function startupCleanup() {
 /** Drops everything noted about pages so far. */
 async function forgetAll() {
   pages.clear();
+  navigating.clear();
   owners.clear();
   lastCounts.clear();
   recentExplicitClicks.clear();
@@ -642,8 +671,17 @@ async function forgetAll() {
 
 // --- listeners ---------------------------------------------------------------
 
-chrome.tabs.onUpdated.addListener(whenAllowed((tabId, changeInfo) => {
-  if (changeInfo.status === 'loading' || changeInfo.url) resetPage(tabId).catch(() => {});
+chrome.tabs.onUpdated.addListener(whenAllowed((tabId, { status, url }) => {
+  if (status !== 'loading' && !url) return;
+  // Chrome reports a page that only writes to its own address in the same words as a new one.
+  if (navigating.delete(tabId) || !/^https?:/i.test(url || '')) resetPage(tabId).catch(() => {});
+  pageFor(tabId).since = Date.now();
+  if (url) {
+    noteAddress(tabId, url).then(() => {
+      notifyTab(tabId);
+      return syncBadge(tabId);
+    }).catch(() => {});
+  }
 }));
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -652,6 +690,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     boundRelink = null;
     recoveryManager.cancel(sessionRef, Date.now()).catch(() => {});
   }
+  navigating.delete(tabId);
   resetPage(tabId).catch(() => {});
 });
 
@@ -662,6 +701,8 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
 
 chrome.downloads.onCreated.addListener(whenAllowed((item) => {
   const finish = quiet.claim(resolvedDownloadUrl(item));
+  // This request became a file; the page stays.
+  for (const [tabId, url] of navigating) if (url === resolvedDownloadUrl(item)) navigating.delete(tabId);
   handovers.begin(item.id, handleDownload(item).catch(() => {}).finally(() => finish?.()));
 }));
 
@@ -679,6 +720,10 @@ chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
 
 function releaseRequest(details) {
   owners.delete(details.requestId);
+  // No page came of it.
+  if (details.type === 'main_frame' && (details.error || [204, 205].includes(details.statusCode))) {
+    navigating.delete(details.tabId);
+  }
 }
 const requestFilter = { urls: ['<all_urls>'], types: REQUEST_TYPES };
 const ownRequest = (details) => typeof chrome.runtime.id === 'string'
@@ -689,6 +734,7 @@ chrome.webRequest.onErrorOccurred.addListener(whenAllowed(releaseRequest), reque
 chrome.webRequest.onBeforeRequest.addListener(
   whenAllowed((details) => {
     if (ownRequest(details)) return;
+    if (details.tabId >= 0 && details.type === 'main_frame') navigating.set(details.tabId, details.url);
     // Redirect hops keep the initial owner. Main-frame navigation starts before
     // the new page is loaded, so only bind subresources to their initiating page.
     if (details.tabId >= 0 && details.type !== 'main_frame' && details.requestId
@@ -896,6 +942,7 @@ async function handleMessage(message, sender) {
   if (!(await isAllowed())) {
     return { entries: [], hidden: false, host: '', error: '', needsConsent: true, ok: false };
   }
+  await sawDocument(sender ?? {});
 
   switch (message.type) {
     case 'reportPlayers': {

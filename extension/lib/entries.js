@@ -13,8 +13,8 @@ export function newEntryId(now = Date.now(), rand = Math.random) {
   return `${a}-${b}`;
 }
 
-function mergeEntry(existing, entry) {
-  if (!existing) {
+function mergeEntry(known, entry) {
+  if (!known) {
     return {
       ...entry,
       id: entry.id || newEntryId(),
@@ -22,6 +22,8 @@ function mergeEntry(existing, entry) {
       quality: entry.quality ?? null,
     };
   }
+  // Asked for again, so it belongs to what the page shows now.
+  const { old, ...existing } = known;
   const pick = (key) => (entry[key] !== undefined && entry[key] !== null && entry[key] !== ''
     ? entry[key]
     : existing[key]);
@@ -53,6 +55,11 @@ export function addEntry(entries, entry, { limit = MAX_ENTRIES_PER_TAB } = {}) {
   const out = [merged, ...rest];
   if (Number.isFinite(limit) && limit > 0 && out.length > limit) out.length = limit;
   return out;
+}
+
+/** How many belong to what the page shows now. */
+export function countNew(entries) {
+  return Array.isArray(entries) ? entries.filter((e) => e && !e.old).length : 0;
 }
 
 export function findEntry(entries, id) {
