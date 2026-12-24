@@ -49,6 +49,6 @@ near = fit + [window2 > window, window2 <= window + 1, Or(window2 < 960, window 
               (window2 - If(window2 < 960, 192, 208) - 56) * RealVal("0.06") < ToReal(k2) + 1]
 prove("one point more window moves a column by 4 at most", near, And(name_at(window2, k2) - name_at(window, k) <= 4, name_at(window2, k2) - name_at(window, k) >= -4))
 # The panel: 12 above, head 32, facts 4 + 16, bar 8 + 8, then 8 and three lines.
-closed, full = map(RealVal, re.search(r"DETAILS_H: \(f32, f32\) = \(([\d.]+), ([\d.]+)\)", src).groups())
+closed, full = const("DETAILS_BAR_H"), const("DETAILS_H")
 prove("everything in the details fits", [], And(12 + 32 + 12 <= closed, 12 + 32 + 4 + 16 + 8 + 8 + 8 + 3 * const("FACT_H") + 8 <= full))
 raise SystemExit(bad != 0)

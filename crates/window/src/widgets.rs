@@ -51,28 +51,30 @@ pub fn cut(
     p.layout_job(job)
 }
 
-/// Text whose digits all take the same room, so that a number that changes does not move
-/// itself or what stands beside it. Units and words keep their own widths.
+/// Text whose numbers take the same room whatever their digits are, so that one that changes
+/// does not move what stands beside it. The spare room goes before a number, or behind it
+/// after a point; between its digits it would look like a gap.
 pub fn tabular(p: &egui::Painter, text: &str, font: FontId, color: Color32) -> LayoutJob {
-    let widths: [f32; 10] = p.fonts_mut(|fonts| {
-        std::array::from_fn(|n| fonts.glyph_width(&font, char::from(b'0' + n as u8)))
+    let slot = p.fonts_mut(|fonts| {
+        let width = |c| fonts.glyph_width(&font, c);
+        ('0'..='9').map(width).fold(0.0, f32::max)
     });
-    let slot = widths.iter().copied().fold(0.0, f32::max);
-    let format = egui::TextFormat::simple(font, color);
+    let format = egui::TextFormat::simple(font.clone(), color);
     let mut job = LayoutJob::default();
-    // Half of the spare room goes before a digit, the other half before what follows it.
-    let (mut spare, mut from) = (0.0, 0);
-    for (i, c) in text.char_indices().filter(|(_, c)| c.is_ascii_digit()) {
-        if from < i {
-            job.append(&text[from..i], spare, format.clone());
-            spare = 0.0;
+    let (mut rest, mut spare, mut fraction) = (text, 0.0, false);
+    while let Some(c) = rest.chars().next() {
+        let number = c.is_ascii_digit();
+        let end = rest.find(|c: char| c.is_ascii_digit() != number);
+        let (part, after) = rest.split_at(end.unwrap_or(rest.len()));
+        let mut before = std::mem::take(&mut spare);
+        if number {
+            let g = p.layout_no_wrap(part.to_owned(), font.clone(), color);
+            let room = (slot * part.len() as f32 - g.size().x).max(0.0);
+            *(if fraction { &mut spare } else { &mut before }) += room;
         }
-        let half = (slot - widths[c as usize - '0' as usize]) / 2.0;
-        job.append(&text[i..i + 1], spare + half, format.clone());
-        (spare, from) = (half, i + 1);
-    }
-    if from < text.len() {
-        job.append(&text[from..], spare, format);
+        job.append(part, before, format.clone());
+        fraction = part.ends_with('.');
+        rest = after;
     }
     job
 }

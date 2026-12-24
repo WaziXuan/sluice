@@ -84,6 +84,15 @@ pub fn field_bg() -> Color32 {
     layer((0xFFFFFF, 0x121614), (0xFFFFFF, 200), (0x000000, 70))
 }
 
+/// A button at rest: it must stand out from a panel as well.
+pub fn btn() -> Color32 {
+    layer((0xFFFFFF, 0x28302C), (0xFFFFFF, 215), (0xE6F0EB, 24))
+}
+
+pub fn btn_line() -> Color32 {
+    layer((0xC2CAC4, 0x404B46), (0x10241E, 46), (0xE6F0EB, 42))
+}
+
 pub fn btn_hover() -> Color32 {
     layer((0xDAE0DB, 0x343D39), (0x10241E, 30), (0xE6F0EB, 35))
 }
@@ -375,16 +384,11 @@ fn style_for(ctx: &egui::Context, dark: bool) {
             Stroke::new(1.0, border()),
             text(),
         );
-        set(
-            &mut w.inactive,
-            surface(),
-            Stroke::new(1.0, border()),
-            text(),
-        );
+        set(&mut w.inactive, btn(), Stroke::new(1.0, btn_line()), text());
         set(
             &mut w.hovered,
             btn_hover(),
-            Stroke::new(1.0, border()),
+            Stroke::new(1.0, btn_line()),
             text(),
         );
         set(
@@ -393,7 +397,12 @@ fn style_for(ctx: &egui::Context, dark: bool) {
             Stroke::new(1.0, accent()),
             text(),
         );
-        set(&mut w.open, btn_hover(), Stroke::new(1.0, border()), text());
+        set(
+            &mut w.open,
+            btn_hover(),
+            Stroke::new(1.0, btn_line()),
+            text(),
+        );
     });
 }
 

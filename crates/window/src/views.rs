@@ -23,10 +23,17 @@ const PAD: f32 = 12.0;
 const GAP: f32 = 16.0;
 /// From the start of a row to its text: the symbol of the file stands in between.
 const TEXT_AT: f32 = 36.0;
+/// The details: with everything, and only their first line.
+const DETAILS_H: f32 = 180.0;
+const DETAILS_BAR_H: f32 = 56.0;
+/// One line of facts in them.
+const FACT_H: f32 = 28.0;
 /// What the percentage takes of the progress column.
 const PERCENT_W: f32 = 44.0;
 /// Two buttons with a gap.
 const BUTTONS_W: f32 = 2.0 * ICON_BUTTON.x + 4.0;
+/// Room right of the rows for the scroll bar.
+const SCROLL_W: f32 = 14.0;
 /// The two lines of a row, from its middle.
 const LINE: f32 = 10.0;
 
@@ -48,11 +55,6 @@ impl Columns {
         Columns(columns)
     }
 }
-
-/// Height of the panel below the list: only the head, and all of it.
-const DETAILS_H: (f32, f32) = (56.0, 180.0);
-/// One line of facts in it.
-const FACT_H: f32 = 28.0;
 
 fn categories_open(choice: Option<bool>, height: f32) -> bool {
     choice.unwrap_or(height >= 700.)
@@ -138,6 +140,12 @@ impl App {
                 self.brand(ui);
                 ui.add_space(16.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
+                let height = ctx.content_rect().height();
+                let open = categories_open(self.categories, height);
+                if open && height < 700.0 {
+                    // A low window has less air between the items, but all of them.
+                    ui.spacing_mut().interact_size.y = 28.0;
+                }
                 let (mut bar, mut pushed) = (None, 0.0f32);
                 let mut item = |ui: &mut Ui, icon, label, n: usize, tone, on, tip: &str| {
                     let (r, down) = nav_item(ui, icon, label, n, tone, on);
@@ -169,7 +177,6 @@ impl App {
                 }
                 ui.add_space(12.0);
 
-                let open = categories_open(self.categories, ctx.content_rect().height());
                 if kinds_head(ui, lang.kinds(), open)
                     .on_hover_text(lang.t("展开或收起文件分类", "Expand or collapse file types"))
                     .clicked()
@@ -539,7 +546,13 @@ impl App {
         self.page = (list.height() / ROW_H) as usize;
         let zone = list.expand2(vec2(24.0, 0.0));
         let ground = ui.interact(zone, Id::new("list-ground"), Sense::click_and_drag());
-        let scroll_id = ui.make_persistent_id(egui::IdSalt::new("tasks"));
+        // The scroll bar stands in the margin, not on the rows.
+        let mut wide = ui.new_child(egui::UiBuilder::new().max_rect(Rect {
+            max: list.max + vec2(SCROLL_W, 0.0),
+            ..list
+        }));
+        wide.set_clip_rect(wide.max_rect());
+        let scroll_id = wide.make_persistent_id(egui::IdSalt::new("tasks"));
         let offset = |ctx: &egui::Context| {
             egui::scroll_area::State::load(ctx, scroll_id).map_or(0.0, |s| s.offset.y)
         };
@@ -576,7 +589,8 @@ impl App {
         let at = self.selection.focus().or(self.selection.primary());
         let focus = self.selection.focus().filter(|_| !sole);
         let mut focused = None;
-        let out = area.show_rows(ui, ROW_H, visible.len(), |ui, range| {
+        let out = area.show_rows(&mut wide, ROW_H, visible.len(), |ui, range| {
+            ui.set_max_width(list.width());
             // Tab stops at the list once, at the row the keys go on from.
             let first = visible.get(range.start).copied();
             let stop = at
@@ -816,7 +830,7 @@ impl App {
         };
         let full = motion::opening(&ctx, Id::new("details-full"), large && self.details_open);
         let shown = motion::opening(&ctx, Id::new("details"), open);
-        let height = shown * egui::lerp(DETAILS_H.0..=DETAILS_H.1, full);
+        let height = shown * egui::lerp(DETAILS_BAR_H..=DETAILS_H, full);
         self.details_height = height;
         if self.keep_shown {
             // The panel that opens must not cover the row the keys went to. A clicked row
@@ -1264,12 +1278,7 @@ pub fn nav_item(
 ) -> (Response, f32) {
     let paint = |ui: &mut Ui| {
         let w = ui.available_width();
-        // A low window has less air between the items, but all of them.
-        let h = if ui.ctx().content_rect().height() < 700.0 {
-            26.0
-        } else {
-            32.0
-        };
+        let h = ui.spacing().interact_size.y;
         let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
         let (p, id) = (ui.painter(), resp.id.with("hover"));
         let over = ui
@@ -1539,7 +1548,11 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         let bed = if selected { track_selected() } else { track() };
         progress_bar_in(p, bar, fmt::progress_fraction(t), fill, bed);
         let end = egui::pos2(progress.max, upper);
-        paint_tabular(p, end, Align2::RIGHT_CENTER, &percent, plain(12.0), color);
+        if moving {
+            paint_tabular(p, end, Align2::RIGHT_CENTER, &percent, plain(12.0), color);
+        } else {
+            p.text(end, Align2::RIGHT_CENTER, percent, plain(12.0), color);
+        }
     }
     if status == Status::Running {
         let mut from = progress.min;
