@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $ok = $true
-foreach ($f in @('install.ps1', 'uninstall.ps1', 'release.ps1', 'package-update.ps1', 'build-local-test.ps1')) {
+foreach ($f in @('install.ps1', 'uninstall.ps1', 'build.ps1', 'release.ps1', 'package-update.ps1', 'build-local-test.ps1')) {
     $path = Join-Path $PSScriptRoot $f
     $tokens = $null
     $errors = $null

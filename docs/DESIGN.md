@@ -156,3 +156,9 @@ node --test "extension/test/*.test.js"
 ```
 
 测试只访问 127.0.0.1，文件只写临时目录，不在桌面上显示窗口，不写注册表。
+
+每次推送到 `master`，GitHub 都会跑上面这些检查，并从那次提交构建四个 exe（`.github/workflows/build.yml`）。发布时 `scripts/release.ps1` 只用这些 exe：先核对 GitHub 的来源证明，再在作者的电脑上打包并签名，因为更新用的私钥不放在 GitHub 上。0.3.5 和更早的版本是在作者的电脑上构建的。之后的版本，任何人都可以核对：
+
+```
+gh attestation verify sluice.exe --repo WaziXuan/sluice
+```
