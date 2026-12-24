@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use sluice_core::protocol::{Capture, Command, Reply};
+use sluice_core::protocol::{Capture, CaptureReason, Command, Reply};
 use sluice_core::{
     CaptureMode, ErrorKind, NewTask, ProbeInfo, RequestSpec, Settings, TaskId, TaskKind, TaskState,
 };
+use sluice_manager::identity::{CaptureIntent, CaptureOutcome, CaptureRequest};
 use tokio::sync::Notify;
 
 fn fast_settings() -> Settings {
@@ -423,7 +424,7 @@ async fn capture_ask_replies_without_waiting_for_probe() {
         ..fast_settings()
     })
     .await;
-    // Probe blocks until the gate opens; the reply must still arrive.
+    // Chosen by the user. Probe blocks until the gate opens; the reply must still arrive.
     let gate = Arc::new(Notify::new());
     h.http()
         .set_probe(ProbeScript::Gate(gate.clone(), probe_info(TaskKind::Http)));
@@ -445,7 +446,7 @@ async fn capture_ask_replies_without_waiting_for_probe() {
                 save_anyway: false,
                 variant: None,
                 track: None,
-                explicit: false,
+                explicit: true,
             },
         }),
     )
@@ -741,7 +742,7 @@ async fn confirm_while_probe_in_flight_does_not_wait_for_it() {
                 save_anyway: false,
                 variant: None,
                 track: None,
-                explicit: false,
+                explicit: true,
             },
         })
         .await
@@ -1190,4 +1191,177 @@ async fn resume_with_progress_reprobes_and_rejects_remote_changed() {
         1,
         "engine must not restart on changed remote"
     );
+}
+
+fn taken_from_the_browser(file: &str, correlation: &str) -> CaptureRequest {
+    let capture = serde_json::json!({
+        "request": { "url": format!("https://a.test/{file}") },
+        "file_name": file,
+        "size": 5_000_000,
+    });
+    CaptureRequest {
+        capture: serde_json::from_value(capture).unwrap(),
+        correlation: Some(correlation.into()),
+        intent: CaptureIntent::Normal,
+        probe: None,
+        variant: None,
+        track: None,
+        playlist_digest: None,
+    }
+}
+
+fn left_to_the_browser(out: &CaptureOutcome) {
+    assert!(out.declined && out.task.is_none() && out.error.is_none());
+    assert_eq!(out.reason, Some(CaptureReason::NotFetchable));
+}
+
+/// The browser gives up its download when a task exists, so there is none before Sluice
+/// knows that it can get the file.
+#[tokio::test(start_paused = true)]
+async fn a_file_sluice_cannot_get_is_left_to_the_browser() {
+    for mode in [CaptureMode::Direct, CaptureMode::Ask] {
+        let mut h = Harness::new(Settings {
+            capture: mode,
+            ..fast_settings()
+        })
+        .await;
+        let page = ProbeInfo {
+            content_type: Some("text/html; charset=utf-8".into()),
+            ..probe_info(TaskKind::Http)
+        };
+        for (n, look) in [
+            ProbeScript::Fail(ErrorKind::LinkExpired),
+            ProbeScript::Info(page.clone()),
+            ProbeScript::Panic,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.http().set_probe(look);
+            let ask = || {
+                let request = taken_from_the_browser("a.zip", &format!("c{n}"));
+                h.manager.capture_checked(request)
+            };
+            left_to_the_browser(&ask().await);
+            // Asked again, because the first answer got lost.
+            left_to_the_browser(&ask().await);
+            assert_eq!(h.http().probe_calls().len(), n + 1);
+        }
+        assert!(h.list().await.is_empty());
+        assert!(h.store.load_tasks().unwrap().is_empty());
+        assert!(h.drain_events().is_empty(), "nothing was shown");
+
+        // A web page is what the browser wanted here.
+        h.http().set_probe(ProbeScript::Info(page));
+        let out = h
+            .manager
+            .capture_checked(taken_from_the_browser("a.html", "page"));
+        assert!(out.await.task.is_some());
+
+        // The user chose it, so it is their task, whatever the server says.
+        h.http()
+            .set_probe(ProbeScript::Fail(ErrorKind::LinkExpired));
+        let mut chosen = taken_from_the_browser("b.zip", "chosen");
+        chosen.capture.explicit = true;
+        assert!(h.manager.capture_checked(chosen).await.task.is_some());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_look_is_given_up_before_the_browser_stops_waiting() {
+    let h = Harness::new(Settings {
+        capture: CaptureMode::Direct,
+        ..fast_settings()
+    })
+    .await;
+    let gate = Arc::new(Notify::new());
+    h.http()
+        .set_probe(ProbeScript::Gate(gate.clone(), probe_info(TaskKind::Http)));
+    let start = tokio::time::Instant::now();
+    let ask = |c| {
+        h.manager
+            .capture_checked(taken_from_the_browser("slow.zip", c))
+    };
+    let (first, again) = tokio::join!(ask("slow"), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ask("slow").await
+    });
+    left_to_the_browser(&first);
+    left_to_the_browser(&again);
+    assert!(start.elapsed() <= Duration::from_millis(2600));
+    assert_eq!(h.http().probe_calls().len(), 1, "looked once for both");
+    // The answer comes after all: too late.
+    gate.notify_waiters();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(h.list().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_look_found_is_used() {
+    let h = Harness::new(Settings {
+        capture: CaptureMode::Direct,
+        ..fast_settings()
+    })
+    .await;
+    let ask = |c| {
+        h.manager
+            .capture_checked(taken_from_the_browser("a.zip", c))
+    };
+    // Two tabs at once: one download.
+    let (one, two) = tokio::join!(ask("one"), ask("two"));
+    let id = one.task.unwrap().id;
+    assert_eq!(two.task.unwrap().id, id);
+    let done = h.wait_state(id, |s| *s == TaskState::Done).await;
+    assert_eq!(done.file_name, "a.zip");
+    assert_eq!(h.http().probe_calls().len(), 2, "one look each, no more");
+    assert_eq!(h.list().await.len(), 1);
+
+    h.set_settings(Settings {
+        capture: CaptureMode::Ask,
+        ..h.store.load_settings().unwrap()
+    })
+    .await;
+    let task = h
+        .manager
+        .capture_checked(taken_from_the_browser("b.zip", "ask"))
+        .await
+        .task
+        .unwrap();
+    assert_eq!(task.state, TaskState::AwaitingConfirm);
+    assert_eq!((task.file_name.as_str(), task.total), ("b.zip", Some(1000)));
+}
+
+/// Whatever happens during the look, the request and its repetition get an answer.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_is_interrupted_still_answers() {
+    for stop in [true, false] {
+        let h = Harness::new(Settings {
+            capture: CaptureMode::Direct,
+            ..fast_settings()
+        })
+        .await;
+        let never = Arc::new(Notify::new());
+        h.http()
+            .set_probe(ProbeScript::Gate(never, probe_info(TaskKind::Http)));
+        let ask = || {
+            h.manager
+                .capture_checked(taken_from_the_browser("a.zip", "same"))
+        };
+        let interrupt = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if stop {
+                h.manager.shutdown().await;
+            } else {
+                let mut settings = h.store.load_settings().unwrap();
+                settings.proxy = sluice_core::ProxySetting::System;
+                h.set_settings(settings).await;
+            }
+        };
+        let all = async { tokio::join!(ask(), ask(), interrupt) };
+        let (first, second, ()) = within(Duration::from_secs(3), all).await;
+        for out in [first, second] {
+            assert!(out.task.is_none() && (out.declined || out.error.is_some()));
+        }
+        assert!(h.store.load_tasks().unwrap().is_empty());
+    }
 }

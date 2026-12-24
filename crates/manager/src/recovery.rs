@@ -1896,20 +1896,20 @@ mod wiring_tests {
     async fn capture_site_context_preserves_legacy_shape_and_applies_automatic_filters() {
         let home = tempfile::TempDir::new().unwrap();
         let mut actor = actor(home.path(), Box::<HashMap<TaskId, u64>>::default());
+        let (tx, mut looks) = mpsc::unbounded_channel();
+        actor.tx = tx;
         let mut legacy = capture();
         legacy.explicit = false;
-        assert!(matches!(
-            send(
-                &mut actor,
-                Command::Capture {
-                    capture: legacy.clone()
-                }
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-            Reply::Task { .. }
-        ));
+        let command = Command::Capture {
+            capture: legacy.clone(),
+        };
+        let reply = send(&mut actor, command);
+        let Some(crate::actor::Msg::CaptureLooked { pending, .. }) = looks.recv().await else {
+            panic!("the file is looked at first");
+        };
+        let info = Some(found());
+        actor.handle_msg(crate::actor::Msg::CaptureLooked { pending, info });
+        assert!(matches!(reply.await.unwrap().unwrap(), Reply::Task { .. }));
 
         let mut new = legacy;
         new.site = Some("127.0.0.1".into());
@@ -1926,18 +1926,13 @@ mod wiring_tests {
             Reply::Declined
         ));
         new.size = Some(4 * 1024 * 1024);
-        assert!(matches!(
-            send(
-                &mut actor,
-                Command::Capture {
-                    capture: new.clone()
-                }
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-            Reply::Task { .. }
-        ));
+        let command = Command::Capture {
+            capture: new.clone(),
+        };
+        // The same link a moment later belongs to the first task: no second look.
+        let mut reply = send(&mut actor, command);
+        assert!(matches!(reply.try_recv(), Ok(Ok(Reply::Task { .. }))));
+        assert!(looks.try_recv().is_err());
         new.site = Some("127.0.0.1/page".into());
         assert!(matches!(
             send(&mut actor, Command::Capture { capture: new })
@@ -1946,6 +1941,19 @@ mod wiring_tests {
                 .unwrap(),
             Reply::Declined
         ));
+    }
+
+    fn found() -> ProbeInfo {
+        ProbeInfo {
+            kind: sluice_core::TaskKind::Http,
+            file_name: "renewed.bin".into(),
+            total: Some(4 * 1024 * 1024),
+            resumable: true,
+            content_type: None,
+            etag: None,
+            last_modified: None,
+            variants: Vec::new(),
+        }
     }
 
     fn bound_capture(session: String) -> Capture {

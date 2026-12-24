@@ -39,6 +39,9 @@ pub(crate) const CORRELATION_TTL: Duration = Duration::from_secs(600);
 pub(crate) const MAX_CORRELATIONS: usize = 512;
 /// Maximum number of async disk-check retries when candidate revisions race.
 pub(crate) const MAX_DISK_CHECK_ROUNDS: u8 = 4;
+/// How long the first look at a captured file may take, counted from the request. The
+/// extension waits 3 s.
+pub(crate) const LOOK_LIMIT: Duration = Duration::from_millis(2500);
 /// How long `AwaitLink` waits for the browser.
 pub(crate) const AWAIT_LINK: Duration = Duration::from_secs(600);
 /// How often the actor samples engine progress.
@@ -66,6 +69,10 @@ pub(crate) struct PendingDupCheck {
     /// `(task_id, rev, target_exists, target_size, part_exists)`.
     pub(crate) checked: Vec<(TaskId, u64, bool, Option<u64>, bool)>,
     pub(crate) round: u8,
+    /// When the request came in: the browser waits only so long.
+    pub(crate) since: Instant,
+    /// What the first look at the file found.
+    pub(crate) looked: Option<ProbeInfo>,
     pub(crate) reply: PendingDupReply,
 }
 
@@ -106,6 +113,11 @@ pub(crate) enum Msg {
         target_size: Option<u64>,
         part_exists: bool,
         check_error: Option<Error>,
+    },
+    /// `None`: Sluice cannot get the file, or not in time.
+    CaptureLooked {
+        pending: Box<PendingDupCheck>,
+        info: Option<ProbeInfo>,
     },
     DupDiskCheckFailed {
         pending: Box<PendingDupCheck>,

@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sluice_core::protocol::{Capture, Command, Event, QueuePriorityEntry, QueueTier, Reply};
+use sluice_core::protocol::{
+    Capture, CaptureReason, Command, Event, QueuePriorityEntry, QueueTier, Reply,
+};
 use sluice_core::{
     Error, ErrorKind, NewTask, ProbeInfo, ProxySetting, RequestSpec, Result, Settings, Sound,
     TaskId, TaskKind, TaskRecord, TaskState, TaskView, Wish,
@@ -14,8 +16,8 @@ use tokio::time::Instant;
 
 use crate::actor::{
     Actor, CAPTURE_DEDUPE_WINDOW, CORRELATION_TTL, CorrelationEntry, InFlightCorrelation,
-    MAX_CORRELATIONS, MAX_DISK_CHECK_ROUNDS, Msg, PendingDupCheck, PendingDupReply, ProbeSlot,
-    Task, not_found, now_unix,
+    LOOK_LIMIT, MAX_CORRELATIONS, MAX_DISK_CHECK_ROUNDS, Msg, PendingDupCheck, PendingDupReply,
+    ProbeSlot, Task, not_found, now_unix,
 };
 use crate::capture::{self, Decision};
 use crate::cleanup::CleanupPlan;
@@ -43,6 +45,8 @@ pub(crate) struct NewSpec {
     pub(crate) total_hint: Option<u64>,
     pub(crate) speed_limit: u64,
     pub(crate) probe_in_background: bool,
+    /// What the first look at the file already found.
+    pub(crate) looked: Option<ProbeInfo>,
 }
 
 /// The task fields; kept here so `actor.rs` stays the owner of state storage.
@@ -123,6 +127,7 @@ impl Actor {
                     check_error,
                 );
             }
+            Msg::CaptureLooked { pending, info } => self.on_capture_looked(*pending, info),
             Msg::DupDiskCheckFailed { pending, error } => {
                 let corr = pending.request.correlation.clone();
                 let decision = Self::empty_decision(DuplicateOutcome::Declined);
@@ -418,6 +423,13 @@ impl Actor {
         // (crucial for browser capture, which cancels Chrome's download on Task reply).
         self.persist_task_checked(&task)?;
         self.insert_task(task);
+        if let Some(info) = spec.looked
+            && let Err(error) = self.apply_probe_result(id, info)
+            && let Some(task) = self.tasks.get_mut(&id)
+        {
+            // A queued task finds out again when it starts.
+            task.last_probe_error = Some(error);
+        }
         self.force_view(id);
         if spec.state == TaskState::Queued {
             self.dispatch();
@@ -451,6 +463,7 @@ impl Actor {
             speed_limit: new.speed_limit.unwrap_or(0),
             // A task that waits should still show its name and size.
             probe_in_background: new.paused,
+            looked: None,
         })
     }
 
@@ -471,6 +484,7 @@ impl Actor {
             total_hint: view.total,
             speed_limit: view.speed_limit,
             probe_in_background: false,
+            looked: None,
         })
     }
 
@@ -738,6 +752,8 @@ impl Actor {
             request: req,
             checked: Vec::new(),
             round: 0,
+            since: Instant::now(),
+            looked: None,
             reply,
         };
         self.evaluate_dup_check(pending);
@@ -1069,7 +1085,28 @@ impl Actor {
             return;
         }
 
-        // Step 6: create the new task atomically (persist BEFORE inserting or caching).
+        // Step 6: the browser gives up its own download when a task exists, so first see
+        // whether the file can be had. The user's own choice always makes a task.
+        if !pending.request.capture.explicit
+            && pending.request.probe.is_none()
+            && pending.looked.is_none()
+        {
+            if let Some(corr) = corr_owned {
+                self.in_flight_correlations
+                    .entry(corr)
+                    .or_insert_with(|| InFlightCorrelation {
+                        request_digest: req_digest,
+                        waiters: Vec::new(),
+                    });
+            }
+            let request = self.with_user_agent(pending.request.capture.request.clone());
+            let limit = LOOK_LIMIT.saturating_sub(now - pending.since);
+            let (tx, engines) = (self.tx.clone(), self.engines.clone());
+            runner::spawn_look(tx, engines, Box::new(pending), request, limit);
+            return;
+        }
+
+        // Step 7: create the new task atomically (persist BEFORE inserting or caching).
         let cap = pending.request.capture;
         let name_is_title = cap.file_name.is_some() && cap.file_name == cap.page_title;
         let created = self.create_task_with_identity(
@@ -1084,7 +1121,8 @@ impl Actor {
                 state,
                 total_hint: cap.size,
                 speed_limit: 0,
-                probe_in_background,
+                probe_in_background: probe_in_background && pending.looked.is_none(),
+                looked: pending.looked,
             },
             pending.request.probe,
             pending.request.track,
@@ -1133,6 +1171,42 @@ impl Actor {
                 );
             }
         }
+    }
+
+    /// The first look at a captured file is over. No task exists yet, so without a good
+    /// answer nothing is left behind and the browser goes on with its own download.
+    fn on_capture_looked(&mut self, mut pending: PendingDupCheck, info: Option<ProbeInfo>) {
+        let corr = pending.request.correlation.clone();
+        if self.shutting_down {
+            let outcome = CaptureOutcome::error(
+                Self::empty_decision(DuplicateOutcome::Declined),
+                Error::new(ErrorKind::Internal, "无法下载：后台正在关闭，请稍后重试"),
+            );
+            return self.finish_dup_reply(corr.as_deref(), pending.reply, outcome);
+        }
+        let name = pending.request.capture.file_name.as_deref();
+        if let Some(info) = info.filter(|info| !capture::unexpected_page(name, info)) {
+            pending.looked = Some(info);
+            // Settings and tasks may have changed in the meantime.
+            return self.evaluate_dup_check(pending);
+        }
+        let reason = Some(CaptureReason::NotFetchable);
+        if let Some(corr) = corr.as_deref() {
+            let digest = identity::request_fingerprint(
+                &Self::incoming_identity(&pending.request),
+                pending.request.intent,
+            );
+            let declined = DuplicateOutcome::Declined;
+            self.record_correlation(corr, digest, declined, None, reason, Instant::now());
+        }
+        let outcome = CaptureOutcome {
+            decision: Self::empty_decision(DuplicateOutcome::Declined),
+            task: None,
+            declined: true,
+            reason,
+            error: None,
+        };
+        self.finish_dup_reply(corr.as_deref(), pending.reply, outcome);
     }
 
     fn handle_revalidate(
@@ -1621,6 +1695,8 @@ mod tests {
             request: req.clone(),
             checked: Vec::new(),
             round: 1,
+            since: Instant::now(),
+            looked: None,
             reply: PendingDupReply::Checked(tx_p),
         };
         actor.on_dup_disk_check_done(
@@ -1652,6 +1728,8 @@ mod tests {
                 request: req,
                 checked: Vec::new(),
                 round: 1,
+                since: Instant::now(),
+                looked: None,
                 reply: PendingDupReply::Checked(tx_p2),
             }),
             error: Error::new(ErrorKind::Internal, "guard failed"),
@@ -1682,6 +1760,8 @@ mod tests {
                 request: req,
                 checked: Vec::new(),
                 round: 1,
+                since: Instant::now(),
+                looked: None,
                 reply: PendingDupReply::Checked(tx_p),
             },
             TaskId(42),

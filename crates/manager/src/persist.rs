@@ -69,7 +69,9 @@ impl Actor {
         let (request, record) = match &msg {
             Msg::CaptureChecked { request, .. } => (request.as_ref(), true),
             Msg::CheckDuplicate { request, .. } => (request.as_ref(), false),
-            Msg::DupDiskCheckDone { pending, .. } => (&pending.request, true),
+            Msg::DupDiskCheckDone { pending, .. } | Msg::CaptureLooked { pending, .. } => {
+                (&pending.request, true)
+            }
             _ => {
                 self.handle_msg(msg);
                 return;

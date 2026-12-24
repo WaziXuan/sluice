@@ -480,6 +480,7 @@ impl crate::actor::Actor {
             total_hint: None,
             speed_limit: 0,
             probe_in_background: false,
+            looked: None,
         });
         self.batch_write = None;
         match result {

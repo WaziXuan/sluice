@@ -316,6 +316,8 @@ pub enum CaptureReason {
     InvalidSite,
     SizeFilter,
     TypeFilter,
+    /// Sluice asked for the file and did not get it, so the browser goes on with its own.
+    NotFetchable,
     Explicit,
 }
 
