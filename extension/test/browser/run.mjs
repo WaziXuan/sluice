@@ -34,6 +34,10 @@ const server = createServer((req, res) => {
     res.setHeader('Content-Type', 'application/zip');
     return res.end(Buffer.alloc(3 << 20, 8));
   }
+  if (req.url.startsWith('/get.php')) {
+    res.setHeader('Content-Disposition', 'attachment; filename="thesis.zip"');
+    return res.end(Buffer.alloc(2 << 20, 6));
+  }
   if (req.url.startsWith('/many')) {
     res.setHeader('Content-Disposition', `attachment; filename="many${req.url.slice(6)}.zip"`);
     return res.end(Buffer.alloc(2 << 20, 9));
@@ -180,12 +184,19 @@ try {
     await until('file', () => existsSync(join(app ? join(home, 'dl') : downloads, 'ref.zip')));
   });
 
+  if (app) await step('the file keeps the name its site gives it', async () => {
+    page = await open(`${site}/`);
+    await b.run(page, `document.getElementById('get').href = '/get.php?id=1'`);
+    await click(page, '#get');
+    await until('named file', () => existsSync(join(home, 'dl', 'thesis.zip')));
+  });
+
   if (app) await step('ten files at once all go to Sluice, and none of them twice', async () => {
     page = await open(`${site}/`);
     await b.run(page, `for (let i = 1; i <= 10; i += 1) document.body.append(Object.assign(document.createElement('a'), { href: '/many?' + i, download: '', className: 'many' }));
       document.getElementById('get').addEventListener('click', (e) => { e.preventDefault(); document.querySelectorAll('.many').forEach((a) => a.click()); })`);
     await click(page, '#get');
-    const got = (place) => (existsSync(place) ? readdirSync(place).filter((name) => /^many.*\.zip$/.test(name)) : []);
+    const got = (place) => (existsSync(place) ? readdirSync(place).filter((name) => /^many\d+\.zip$/.test(name)) : []);
     await until('ten files', () => got(join(home, 'dl')).length + got(downloads).length >= 10, 15000).catch(() => {});
     await wait(500);
     assert.deepEqual([got(join(home, 'dl')).length, got(downloads)], [10, []]);

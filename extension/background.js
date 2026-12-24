@@ -7,7 +7,7 @@ import { findEntry, isDownloadable, newEntryId, publicEntry, soundEntries } from
 import { buildGroups, matchPlayerToEntry, safeTitle } from './lib/groups.js';
 import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
 import { attachTrackOptions, isRestrictedChild, readPlaylistText, trackCatalog, visibleTrackOptions } from './lib/tracks.js';
-import { sniffResponse } from './lib/sniff.js';
+import { contentDispositionName, normalizeHeaders, sniffResponse } from './lib/sniff.js';
 import { checkHost, hello, sendCapture } from './host.js';
 import { FEEDBACK_TTL_MS, createFeedbackRouter } from './sw/feedback.js';
 import { createRecoveryManager, isTrustedRecoverySender } from './sw/recovery.js';
@@ -505,6 +505,7 @@ async function handleDownload(item) {
         referrer,
         userAgent: (reqInfo && reqInfo.ua) || navigator.userAgent,
         size,
+        fileName: reqInfo?.name,
         pageTitle: tab && typeof tab.title === 'string' && tab.title !== '' ? tab.title : null,
       };
     },
@@ -728,6 +729,9 @@ chrome.webRequest.onHeadersReceived.addListener(
       && attachment(details)) {
       quiet.prepare(details.url);
     }
+    // The site's own name for the file; the address often says something else.
+    const name = contentDispositionName(normalizeHeaders(details.responseHeaders)['content-disposition']);
+    if (name && !name.includes('\uFFFD')) recordRequest(details.url, { name });
     const owner = owners.get(details.requestId);
     if (owner && owner !== pages.get(tabId)?.token) return;
     const sniffed = sniffResponse({

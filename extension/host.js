@@ -66,7 +66,11 @@ function request(command, timeoutMs, signal, captureIntent) {
     let negotiating = !!captureIntent;
     let correlation;
     signal?.addEventListener('abort', abort, { once: true });
-    timer = setTimeout(() => finish({ outcome: 'timeout', correlation }), timeoutMs);
+    const startTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish({ outcome: 'timeout', correlation }), timeoutMs);
+    };
+    startTimer();
     port.onMessage.addListener((message) => {
       if (!message || typeof message !== 'object' || Array.isArray(message)) return;
       if ((negotiating || correlation || signal || command.cmd === 'diag' || message.seq !== undefined)
@@ -107,6 +111,8 @@ function request(command, timeoutMs, signal, captureIntent) {
         if (features.includes('quiet') && captureIntent.quiet) capture.quiet = true;
         if (captureIntent.relink) capture.relink = captureIntent.relink;
         seq = nextSeq();
+        // The app looks at the file before it answers. Starting the host must not use up that time.
+        startTimer();
         try {
           port.postMessage({ seq, cmd: 'capture', capture });
         } catch {

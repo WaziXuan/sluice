@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { sendCapture } from '../host.js';
 import { trackCatalog } from '../lib/tracks.js';
+import { captureReceiptFromResult } from '../sw/requests.js';
 
 function fakeHost(t, answer) {
   const previous = globalThis.chrome;
@@ -52,6 +53,30 @@ test('lost response retries with the original correlation and save anyway uses a
   assert.equal((await sendCapture(capture, 100, { saveAnyway: true })).outcome, 'accept');
   assert.equal(captures[2].save_anyway, true);
   assert.notEqual(captures[2].correlation, captures[1].correlation);
+});
+
+test('starting the host does not use up the time the app has to look at the file', async (t) => {
+  const { chrome: previous } = globalThis;
+  t.after(() => { globalThis.chrome = previous; });
+  let ports = 0;
+  globalThis.chrome = { runtime: { connectNative() {
+    ports += 1;
+    let receive;
+    return {
+      onMessage: { addListener(fn) { receive = fn; } },
+      onDisconnect: { addListener() {} },
+      disconnect() {},
+      postMessage({ seq, cmd, capture: sent }) {
+        const reply = cmd === 'hello' ? { reply: 'hello', features: ['corr'] }
+          : { reply: 'capture_result', correlation: sent.correlation, disposition: 'declined', reason: 'not-fetchable' };
+        setTimeout(() => receive({ seq, ...reply }), 120);
+      },
+    };
+  } } };
+  const result = await sendCapture({ ...capture, explicit: false }, 200);
+  assert.equal(result.outcome, 'decline');
+  assert.equal(ports, 1);
+  assert.equal(captureReceiptFromResult(result.correlation, result).reason, 'not-fetchable');
 });
 
 test('an ambiguous capture is never replayed through a host that lost corr', async (t) => {

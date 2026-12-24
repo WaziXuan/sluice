@@ -187,6 +187,20 @@ test('Chrome gets its answer about the file name after the handover, and at once
   }
 });
 
+test('Chrome keeps a file the app could not get, and a file goes by the name its site gives it', async () => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  const before = calls.cancelled.length;
+  calls.reply = 'declined';
+  listeners.received({ ...video, url: 'https://cdn.test/get.php?id=1', type: 'main_frame', responseHeaders: [
+    { name: 'Content-Disposition', value: 'attachment; filename="thesis.pdf"' }] });
+  listeners.download({ ...download(310), url: 'https://cdn.test/get.php?id=1' });
+  await settle();
+  calls.reply = 'ok';
+  assert.equal(calls.sent.at(-1).capture.file_name, 'thesis.pdf');
+  assert.equal(calls.cancelled.length, before);
+  await ask({ type: 'setConsent', allowed: false }, welcome);
+});
+
 test('HLS selection resolves only stored choices, including extensionless child playlists', async (t) => {
   await ask({ type: 'setConsent', allowed: true }, welcome);
   t.after(async () => { await ask({ type: 'setConsent', allowed: false }, welcome); });
