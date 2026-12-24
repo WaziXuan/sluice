@@ -88,7 +88,7 @@ base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由
 
 - `webRequest.onHeadersReceived` 只观察，不改请求。按 Content-Type 和扩展名识别：
   - m3u8：`application/vnd.apple.mpegurl`、`application/x-mpegurl`、`application/mpegurl`、
-    `audio/mpegurl`、`audio/x-mpegurl`，或扩展名 `.m3u8`；
+    `audio/mpegurl`、`audio/x-mpegurl`，或扩展名 `.m3u8`、`.m3u8.txt`；
   - 视频：`video/*` 或常见视频扩展名；音频：`audio/*` 或常见音频扩展名。
 - 忽略分片：`.ts`、`.m4s`、`.m2ts`、`.m4f` 与 `video/mp2t`、`video/iso.segment` 等类型。
 - 小于 512 KB 的媒体忽略（`content-length`；206 用 `content-range` 的总长）。
