@@ -362,6 +362,40 @@ test('diag: store install with a different desktop version suggests reloading th
   assert.equal(same.checks.find((c) => c.id === 'version_compare').code, 'VERSION_MATCH');
 });
 
+test('diag: the host says when the extension is too old, and what to do depends on where it came from', async () => {
+  const { buildDiagReport } = await loadDiag();
+  const run = (ext, { runtimeId = UNPACKED_ID, installType = 'development', expected = '0.3.2', old = false } = {}) => {
+    const checks = diagChecks().map((c) => (old && c.id === 'version_compare' ? { ...c, status: 'fail', code: 'EXT_OUTDATED' } : c));
+    return buildDiagReport({
+      consent: true, extensionVersion: ext, runtimeId, installType, now: 1,
+      native: nativeDiag({ app_version: '0.3.3', ext_version: ext, checks, ...(expected ? { ext_expected: expected } : {}) }),
+    });
+  };
+  const version = (report) => { const { status, code } = report.checks.find((c) => c.id === 'version_compare'); return [status, code]; };
+  const keys = (report) => report.repairs.map((r) => r.key);
+
+  const old = run('0.3.0', { old: true });
+  assert.deepEqual(version(old), ['fail', 'EXT_OUTDATED']);
+  assert.deepEqual(keys(old), ['diagRepairOutdatedUnpacked']);
+  assert.deepEqual(old.notes, []);
+  assert.equal(old.status, 'ready');
+  for (const installType of ['normal', null]) {
+    assert.deepEqual(keys(run('0.3.0', { old: true, runtimeId: STORE_ID, installType })), ['diagRepairOutdatedStore']);
+  }
+  // The one that belongs to the app, and a newer one, are no problem.
+  for (const ext of ['0.3.2', '0.4.0']) {
+    const fine = run(ext);
+    assert.deepEqual(version(fine), ['ok', 'VERSION_DIFF_COMPAT']);
+    assert.deepEqual(keys(fine), []);
+    assert.deepEqual(fine.notes, ['diagVersionCompatNote']);
+  }
+  assert.deepEqual([version(run('0.3.3')), run('0.3.3').notes], [['ok', 'VERSION_MATCH'], []]);
+  // A host from before that keeps its hints.
+  const before = run('0.3.0', { expected: null });
+  assert.deepEqual(keys(before), ['diagRepairReloadUnpacked']);
+  assert.deepEqual(before.notes, ['diagVersionCompatNote', 'diagNoteDesktopUpdate']);
+});
+
 test('diag: hostile strings, paths, pipe names, tokens and queries never leak into the report', async () => {
   const { buildDiagReport } = await loadDiag();
   const hostile = nativeDiag({

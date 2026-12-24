@@ -40,7 +40,8 @@ Chrome 应用店里的扩展 ID 是 `mjgnbhdfpodkooapecjkbahcgipidmpf`。两个 
 base64，Chrome 的清单格式）。加载未打包目录时，Chrome 直接由 `key` 算出扩展 ID，不需要
 私钥。私钥只用于把目录签名打包成 `.crx` 的少见场景，**不在仓库中**，也不得提交。
 
-手动验证：`chrome://extensions` 打开开发者模式 → “加载已解压的扩展程序” 选择本目录，
+手动验证：`chrome://extensions` 打开开发者模式 → “加载已解压的扩展程序” 选择本目录
+（用安装包装好的在 `%LOCALAPPDATA%\Programs\Sluice\extension`），
 详情页显示的 ID 应为上面的值。
 
 ## 权限与理由
