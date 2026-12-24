@@ -34,9 +34,13 @@ if (-not (Test-Path $openssl)) { throw '没有找到 Git 自带的 openssl.exe' 
 
 # 单独的目录；程序里不留下这台电脑的路径。
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$((Get-Location).Path)=sluice"
-cargo build --release --locked --target-dir target/publish -p sluice-daemon -p sluice-window -p sluice-cli
+cargo build --release --locked --target-dir target/publish -p sluice-daemon -p sluice-cli
 if ($LASTEXITCODE) { throw '构建失败' }
 $built = 'target\publish\release'
+# 窗口用自己的设置构建，小四分之一。
+cargo build --profile window --locked --target-dir target/publish -p sluice-window
+if ($LASTEXITCODE) { throw '构建失败' }
+Copy-Item target\publish\window\sluice-window.exe $built
 
 $out = "target\publish\v$version"
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
