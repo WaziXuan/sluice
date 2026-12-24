@@ -493,7 +493,14 @@ async fn capture_variant_and_track_reach_the_loopback_hls_engine() {
         );
     }
     let home = Home::new();
-    let mut daemon = Daemon::start(&home, &random_pipe("track-wire"), &[]);
+    // Picture and sound in separate files are refused without ffmpeg. What counts here is
+    // which files are fetched, so an empty one will do on a computer that has none.
+    let tools = home.path().join("tools");
+    fs::create_dir_all(&tools).expect("tools");
+    fs::write(tools.join("ffmpeg.exe"), b"").expect("ffmpeg");
+    let mut daemon = Daemon::start_with(&home, &random_pipe("track-wire"), &[], |command| {
+        command.env("PATH", &tools);
+    });
     let client = daemon.connect(Duration::from_secs(10)).await;
     assert!(client.supports("track") && client.supports("corr"));
     client
@@ -692,6 +699,15 @@ struct Daemon {
 
 impl Daemon {
     fn start(home: &Home, pipe: &str, extra: &[&str]) -> Self {
+        Self::start_with(home, pipe, extra, |_| {})
+    }
+
+    fn start_with(
+        home: &Home,
+        pipe: &str,
+        extra: &[&str],
+        change: impl FnOnce(&mut Command),
+    ) -> Self {
         let mut command = Command::new(EXE);
         command
             .args(["--no-tray", "--no-window"])
@@ -704,6 +720,7 @@ impl Daemon {
             .stderr(Stdio::null());
         // Do not inherit a test-only marker from the parent process.
         command.env_remove("SLUICE_FAKE_WINDOW_LOG");
+        change(&mut command);
         let child = command.spawn().expect("spawn sluice");
         Self {
             child,

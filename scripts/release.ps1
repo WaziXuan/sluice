@@ -48,7 +48,7 @@ if ($Local) {
     git fetch -q origin
     $commit = git rev-parse HEAD
     if ($commit -ne (git rev-parse origin/master)) { throw '先 push 到 master：发布的程序要和公开的源码一致' }
-    $run = gh run list -R $repo --workflow $workflow --commit $commit --branch master --event push --status success --limit 1 --json databaseId --jq '.[].databaseId'
+    $run = gh run list -R $repo --workflow $workflow --commit $commit --branch master --status success --limit 1 --json databaseId --jq '.[].databaseId'
     if ($LASTEXITCODE) { throw '查不到 GitHub 上的构建' }
     if (-not $run) { throw "GitHub 上这次提交还没有通过的构建：https://github.com/$repo/actions" }
     gh run download $run -R $repo --name programs --dir $out

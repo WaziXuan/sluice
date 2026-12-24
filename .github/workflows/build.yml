@@ -6,6 +6,7 @@ on:
   push:
     branches: [master]
   pull_request:
+  # 推送没有触发时：gh workflow run build.yml --ref master
   workflow_dispatch:
 
 permissions:
@@ -57,7 +58,7 @@ jobs:
 
   # 由 GitHub 证明这些文件是从哪次提交构建出来的。只有这一步能写证明，它不运行仓库里的代码。
   attest:
-    if: github.event_name == 'push'
+    if: github.ref == 'refs/heads/master'
     needs: programs
     runs-on: ubuntu-latest
     timeout-minutes: 10
