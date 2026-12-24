@@ -451,27 +451,31 @@ async function downloadNow(id) {
   }
 }
 
-async function handleDownload(item) {
+async function handleDownload(created) {
+  // The event leaves out which extension started the download; Chrome knows it already.
+  const current = await downloadNow(created.id);
+  if (current === undefined) return undefined;
+  const item = current ? { ...created, ...current } : created;
   diagService.noteDownload(item);
   const resolvedUrl = resolvedDownloadUrl(item);
   const workItem = resolvedUrl === item.url ? item : { ...item, url: resolvedUrl };
   const quick = decideCapture(workItem, {});
-  if (!quick.take) return;
+  if (!quick.take) return undefined;
 
   const reqInfo = await lookupRequest(resolvedUrl);
   const sourceTabId = typeof item.tabId === 'number' && item.tabId >= 0
     ? item.tabId
     : (reqInfo && typeof reqInfo.tabId === 'number' && reqInfo.tabId >= 0 ? reqInfo.tabId : -1);
   const tab = await getTab(sourceTabId);
-  if (tab && tab.incognito) return;
+  if (tab && tab.incognito) return undefined;
   // In an incognito window the extension runs in a split context; never capture there.
-  if (chrome.extension && chrome.extension.inIncognitoContext) return;
+  if (chrome.extension && chrome.extension.inIncognitoContext) return undefined;
 
   const initialCtx = {
     incognito: !!(tab && tab.incognito),
     altHeld: await isAltSkip(sourceTabId),
   };
-  if (initialCtx.incognito) return;
+  if (initialCtx.incognito) return undefined;
   // The top-level page decides the site; the file's own host (often a CDN) is
   // never used when a page is known.
   const observedReferrer = (typeof item.referrer === 'string' && /^https?:\/\//i.test(item.referrer))

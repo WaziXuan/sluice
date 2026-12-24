@@ -201,6 +201,28 @@ test('Chrome keeps a file the app could not get, and a file goes by the name its
   await ask({ type: 'setConsent', allowed: false }, welcome);
 });
 
+test('a download that an extension started is left alone, although the event does not say so', async () => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  const before = calls.sent.length;
+  let known = { byExtensionId: 'other', state: 'in_progress' };
+  chrome.downloads.search = async ({ id }) => (known ? [{ ...download(id), ...known }] : []);
+  try {
+    listeners.download(download(320));
+    await settle();
+    known = null; // removed meanwhile
+    listeners.download(download(321));
+    await settle();
+    assert.equal(calls.sent.length, before);
+    known = { state: 'in_progress' };
+    listeners.download(download(322));
+    await settle();
+    assert.equal(calls.sent.length, before + 1);
+  } finally {
+    delete chrome.downloads.search;
+    await ask({ type: 'setConsent', allowed: false }, welcome);
+  }
+});
+
 test('HLS selection resolves only stored choices, including extensionless child playlists', async (t) => {
   await ask({ type: 'setConsent', allowed: true }, welcome);
   t.after(async () => { await ask({ type: 'setConsent', allowed: false }, welcome); });
