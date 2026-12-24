@@ -164,7 +164,8 @@ async fn write_queue_stays_bounded_with_sixteen_connections() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_file_held_for_a_moment_does_not_stop_the_download() {
     let server = start_server().await;
-    let body = pattern(7 * MIB, 44);
+    // About 9 s: the save after the failing ones comes at 6 s.
+    let body = pattern(9 * MIB, 44);
     server.set(
         "/held",
         Route {

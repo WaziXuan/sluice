@@ -66,11 +66,12 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// `read_optional` that gives another program half a second to let go of the file.
+/// `read_optional` that gives another program half a second to let go of the file. Access
+/// is also denied for the moment in which a file is replaced.
 pub(crate) fn read_patiently(path: &Path) -> Result<Option<Vec<u8>>> {
     for _ in 0..10 {
         match fs::read(path) {
-            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) => {
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             _ => break,
