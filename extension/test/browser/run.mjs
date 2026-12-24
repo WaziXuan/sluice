@@ -23,6 +23,7 @@ async function until(what, check, ms = 8000) {
   throw new Error(`waited too long: ${what}`);
 }
 
+let onceAsked = 0;
 const server = createServer((req, res) => {
   if (req.url.startsWith('/file')) {
     res.setHeader('Content-Type', 'application/zip');
@@ -33,6 +34,13 @@ const server = createServer((req, res) => {
     if (req.headers.referer !== `${site}/`) { res.writeHead(403); return res.end(); }
     res.setHeader('Content-Type', 'application/zip');
     return res.end(Buffer.alloc(3 << 20, 8));
+  }
+  if (req.url.startsWith('/once.zip')) {
+    // A link that is good for one request only.
+    onceAsked += 1;
+    if (onceAsked > 1) { res.writeHead(403); return res.end(); }
+    res.setHeader('Content-Type', 'application/zip');
+    return res.end(Buffer.alloc(3 << 20, 5));
   }
   if (req.url.startsWith('/get.php')) {
     res.setHeader('Content-Disposition', 'attachment; filename="thesis.zip"');
@@ -249,6 +257,16 @@ try {
     await b.run(page, `document.getElementById('get').href = '/get.php?id=1'`);
     await click(page, '#get');
     await until('named file', () => existsSync(join(home, 'dl', 'thesis.zip')));
+  });
+
+  await step('a file that Sluice cannot get stays in Chrome', async () => {
+    page = await open(`${site}/`);
+    await b.run(page, `document.getElementById('get').href = '/once.zip'`);
+    await click(page, '#get');
+    const start = Date.now();
+    await until('file in Chrome', () => existsSync(join(downloads, 'once.zip')) && statSync(join(downloads, 'once.zip')).size === 3 << 20, 15000);
+    console.log(`     after ${Date.now() - start} ms, asked ${onceAsked} times`);
+    assert.equal(existsSync(join(home, 'dl', 'once.zip')), false);
   });
 
   if (app) await step('ten files at once all go to Sluice, and none of them twice', async () => {
