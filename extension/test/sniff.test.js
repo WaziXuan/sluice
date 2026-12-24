@@ -285,3 +285,37 @@ test('hls: DRM and unsupported encryption are marked protected; plain AES-128 is
   assert.equal(isProtectedPlaylist('#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"\n'), true);
   assert.equal(isProtectedPlaylist('#EXTM3U\n' + 'x'.repeat(100) + '\n#EXT-X-KEY:METHOD=SAMPLE-AES-CTR\n'), true);
 });
+
+test('a playlist is not pushed out by numbered .mp4 pieces, and only two of those are listed', () => {
+  const at = (name, more = {}) => ({ url: `https://cdn.test/v/${name}`, kind: 'video', size: 1_500_000, frameId: 0, ...more });
+  let list = addEntry([], at('master.m3u8', { kind: 'hls', size: null }));
+  for (let i = 0; i < 60; i += 1) list = addEntry(list, at(`seg-${i}.mp4`));
+  assert.deepEqual(list.map((e) => e.url.split('/').pop()), ['seg-1.mp4', 'seg-0.mp4', 'master.m3u8']);
+  // Whole episodes, another folder or another frame are no pieces of it.
+  for (let i = 0; i < 4; i += 1) list = addEntry(list, at(`episode-${i}.mp4`, { size: 200_000_000 }));
+  list = addEntry(list, at('sub/seg-9.mp4'));
+  list = addEntry(list, at('seg-8.mp4', { frameId: 3 }));
+  assert.equal(list.length, 9);
+  // Without a playlist nothing is folded.
+  let plain = [];
+  for (let i = 0; i < 5; i += 1) plain = addEntry(plain, at(`clip${i}.mp4`));
+  assert.equal(plain.length, 5);
+});
+
+test('a full list gives up old files first and playlists last', () => {
+  const names = (list) => list.map((e) => e.url.split('/').pop());
+  const item = (name, more = {}) => ({ url: `https://cdn.test/${name}`, kind: 'video', size: null, ...more });
+  let list = [item('new.webm'), item('was.webm', { old: true }), item('first.webm'), item('a.m3u8', { kind: 'hls' })];
+  list = addEntry(list, item('x.webm'), { limit: 4 });
+  assert.deepEqual(names(list), ['x.webm', 'new.webm', 'first.webm', 'a.m3u8']);
+  list = addEntry(list, item('y.webm'), { limit: 4 });
+  assert.deepEqual(names(list), ['y.webm', 'x.webm', 'new.webm', 'a.m3u8']);
+  list = addEntry([item('b.m3u8', { kind: 'hls' }), item('a.m3u8', { kind: 'hls' })], item('c.m3u8', { kind: 'hls' }), { limit: 2 });
+  assert.deepEqual(names(list), ['c.m3u8', 'b.m3u8']);
+});
+
+test('a playlist saved as .m3u8.txt is recognised', () => {
+  const headers = [{ name: 'content-type', value: 'text/plain' }];
+  assert.equal(sniffResponse({ url: 'https://cdn.test/a.m3u8.txt?x=1', responseHeaders: headers })?.kind, 'hls');
+  assert.equal(sniffResponse({ url: 'https://cdn.test/a.txt', responseHeaders: headers }), null);
+});
