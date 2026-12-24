@@ -2840,13 +2840,25 @@ async fn time_goes_on_where_a_playlist_has_a_discontinuity() {
         );
         server.set(&format!("/{kind}apart.m3u8"), route(master));
     }
-    for name in ["tboth", "fboth", "tapart", "fapart"] {
+    for (name, only_sound) in [
+        ("tboth", false),
+        ("fboth", false),
+        ("tapart", false),
+        ("fapart", false),
+        ("tboth", true),
+        ("fboth", true),
+        ("fapart", true),
+    ] {
         let dir = tempfile::tempdir().expect("dir");
         let url = server.url(&format!("/{name}.m3u8"));
-        let job = make_job(&url, vec![], dir.path(), "v.mp4", 4, true, None, None);
+        let mut job = make_job(&url, vec![], dir.path(), "v.mp4", 4, true, None, None);
+        job.request.sound = only_sound.then_some(sluice_core::Sound::Only);
         let outcome = run_job(&engine(Some(ffmpeg.clone())), job, job_context(None)).await;
         let file = outcome.expect(name).path;
         for (stream, packets, step) in [("v:0", 225, 0.04), ("a:0", 420, 1024.0 / 48000.0)] {
+            if only_sound && stream == "v:0" {
+                continue;
+            }
             let times = packet_times(&ffprobe, &file, stream);
             assert!(times.len() >= packets, "{name} {stream} {}", times.len());
             let widest = times

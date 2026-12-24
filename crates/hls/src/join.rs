@@ -46,7 +46,7 @@ impl StreamFiles {
     }
 
     /// The pieces, cut where the time or the format starts anew.
-    fn runs(&self) -> Vec<&[PieceFile]> {
+    pub(crate) fn runs(&self) -> Vec<&[PieceFile]> {
         self.pieces
             .chunk_by(|a, b| !b.discontinuity && a.map == b.map)
             .collect()
@@ -271,7 +271,6 @@ pub(crate) async fn join_audio_only(
     }
 
     let ffmpeg = ffmpeg.ok_or_else(Error::needs_ffmpeg)?;
-    let list = write_local_playlist(part_dir, "extract_audio.m3u8", &audio, None).await?;
     let file = part_dir.join("extract-audio.out");
     match tokio::fs::remove_file(&file).await {
         Ok(()) => {}
@@ -279,7 +278,14 @@ pub(crate) async fn join_audio_only(
         Err(_) => return Err(Error::new(ErrorKind::Io, "无法清理上次的仅音频临时文件")),
     }
     let mut args = quiet_args();
-    input(&mut args, PIECE_FORMATS, &list);
+    if audio.runs().len() > 1 {
+        args.push("-xerror".into());
+        let list = write_runs(part_dir, "runs_sound.txt", &audio, None, cancel).await?;
+        runs_input(&mut args, &list);
+    } else {
+        let list = write_local_playlist(part_dir, "extract_audio.m3u8", &audio, None).await?;
+        input(&mut args, PIECE_FORMATS, &list);
+    }
     args.extend(["-map", "0:a:0", "-vn", "-c:a", "copy", "-f", "matroska"].map(String::from));
     args.push(file.to_string_lossy().into_owned());
     run_ffmpeg(ffmpeg, &args, part_dir, cancel).await?;

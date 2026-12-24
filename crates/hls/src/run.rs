@@ -397,18 +397,15 @@ pub async fn run(
         Some(_) => Some(stream_files(&shared, true)?),
         None => None,
     };
+    // Bytes put together keep the times that start anew, and so would the sound from them.
+    let remux = match extract {
+        true => video_files.runs().len() > 1,
+        false => job.remux_mp4,
+    };
     let produced = if audio_only {
         join::join_audio_only(&part_dir, video_files, ffmpeg, &cancel).await?
     } else {
-        join::join(
-            &part_dir,
-            video_files,
-            audio_files,
-            ffmpeg,
-            job.remux_mp4 && !extract,
-            &cancel,
-        )
-        .await?
+        join::join(&part_dir, video_files, audio_files, ffmpeg, remux, &cancel).await?
     };
     let produced = match ffmpeg {
         Some(ffmpeg) if extract => {
