@@ -290,7 +290,7 @@ impl App {
         }
         let id = s.id;
         let failed = matches!(task.state, TaskState::Failed { .. });
-        let expired = model::link_expired(&task.state);
+        let expired = model::needs_relink(&task.state);
         let mut hide = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let (mut main, mut cancel, mut send) = (false, false, None);
         self.small_frame(
@@ -352,7 +352,7 @@ impl App {
                 crate::views::paint_pieces(ui.painter(), bar, &task);
                 ui.add_space(6.0);
                 if let TaskState::Failed { error } = &task.state {
-                    one_line(ui, &model::error_text(lang, error), 12.0, danger());
+                    one_line(ui, &model::failure_text(lang, error), 12.0, danger());
                 } else if let Some(text) = crate::views::waiting_retry(ui.ctx(), lang, &task) {
                     one_line(ui, &text, 12.0, text2());
                 } else if let Some(e) = &s.error {

@@ -23,6 +23,9 @@ pub fn group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(16.0);
 }
 
+/// Place of "Network" among the sections.
+pub const NETWORK: usize = 2;
+
 /// Width of the list of sections; a narrow page has them in a row above instead.
 const RAIL: f32 = 148.0;
 

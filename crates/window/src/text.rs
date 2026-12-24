@@ -163,11 +163,7 @@ texts! {
     relink_browser: "在浏览器里重新点一次下载，新链接会自动用到这个任务上。", "Click the download in your browser again. Its new link goes to this task.";
     relink_waiting: "正在等待浏览器，请在网页上重新点击下载…", "Waiting for the browser. Click the download on the page again…";
     relink_checking: "正在检查新链接…", "Checking the new link…";
-    recover_open_folder: "打开目录", "Open folder";
     recover_proxy: "代理设置", "Proxy settings";
-    recover_sign_in: "返回原站登录", "Sign in on site";
-    recover_save_new: "另存为新任务", "Save as new";
-    recover_explain: "查看说明", "Details";
     new_link: "新链接", "New link";
     // Delete
     delete_title: "删除文件？", "Delete the file?";

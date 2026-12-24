@@ -81,6 +81,7 @@ pub enum Act {
     Open(TaskId),
     OpenFolder(TaskId),
     CopyLink(TaskId),
+    ProxySettings,
     Relink(TaskId),
     Again(Vec<TaskId>),
     Pause(Vec<TaskId>),
@@ -788,7 +789,7 @@ impl App {
                 let reason = if refused {
                     self.lang.err_refused().to_string()
                 } else {
-                    e.ui_text(self.lang)
+                    model::failure_text(self.lang, &e.to_error())
                 };
                 if let Some(p) = &mut self.new_panel {
                     p.more |= refused;
@@ -938,6 +939,10 @@ impl App {
                     ctx.copy_text(url);
                     self.toast(self.lang.link_copied(), Tone::Gray);
                 }
+            }
+            Act::ProxySettings => {
+                self.open_settings();
+                self.section = crate::settings::NETWORK;
             }
             Act::Relink(id) => {
                 self.relink = Some(RelinkDialog {

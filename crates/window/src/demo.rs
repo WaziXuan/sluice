@@ -293,6 +293,33 @@ pub fn demo_tasks(dir: &str) -> Vec<TaskView> {
     t.url = "https://billing.example.test/invoices/2026-12.pdf".into();
     tasks.push(t);
 
+    // failed: no longer on the server, and the proxy is off
+    let gone = Error::new(ErrorKind::NotFound, "x").with_status(404);
+    let proxy = Error::new(ErrorKind::Network, "无法连接代理：请确认代理程序已启动");
+    for (id, name, error) in [
+        (1011, "nightly-build-0412.zip", gone),
+        (1012, "field-recordings.flac", proxy),
+    ] {
+        let state = TaskState::Failed { error };
+        tasks.push(http(id, name, dir, state, 640 * mb, 0));
+    }
+
+    // waits for the network and goes on by itself
+    let mut t = http(
+        1013,
+        "city-map-tiles.tar",
+        dir,
+        TaskState::Queued,
+        960 * mb,
+        380 * mb,
+    );
+    t.retry = Some(sluice_core::WaitingRetry {
+        error: Error::new(ErrorKind::HttpStatus, "x").with_status(503),
+        at_unix: crate::win::now_unix() + 15,
+    });
+    t.pieces = demo_pieces(t.done, t.total.unwrap_or(0));
+    tasks.push(t);
+
     tasks
 }
 

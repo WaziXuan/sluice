@@ -236,18 +236,17 @@ impl App {
 
     pub fn relink_dialog(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
-        let task_meta: Option<(String, u64, Option<crate::model::RecoveryHint>)> =
-            self.relink.as_ref().and_then(|r| {
-                self.tasks.iter().find(|t| t.id == r.id).map(|t| {
-                    let hint = match &t.state {
-                        sluice_core::TaskState::Failed { error } => {
-                            Some(crate::model::recovery_hint(lang, error))
-                        }
-                        _ => None,
-                    };
-                    (t.file_name.clone(), t.done, hint)
-                })
-            });
+        let task_meta: Option<(String, u64, Option<String>)> = self.relink.as_ref().and_then(|r| {
+            self.tasks.iter().find(|t| t.id == r.id).map(|t| {
+                let why = match &t.state {
+                    sluice_core::TaskState::Failed { error } => {
+                        Some(model::failure_text(lang, error))
+                    }
+                    _ => None,
+                };
+                (t.file_name.clone(), t.done, why)
+            })
+        });
         let Some(r) = &mut self.relink else {
             return;
         };
@@ -255,7 +254,7 @@ impl App {
         let (mut close, mut wait) = (false, None);
         let resp = dialog("replace-link", ctx, 500.0, |ui| {
             title(ui, lang.relink_title());
-            if let Some((name, saved, hint)) = &task_meta
+            if let Some((name, saved, why)) = &task_meta
                 && (!name.is_empty() || *saved > 0)
             {
                 let summary = if name.is_empty() {
@@ -264,17 +263,8 @@ impl App {
                     format!("{name} · {}", crate::fmt::fmt_size(*saved))
                 };
                 wrap_label(ui, &summary, 12.0, text2());
-                if let Some(hint) = hint {
-                    let step = match hint.primary {
-                        crate::model::RecoveryStep::Retry => lang.act_retry(),
-                        crate::model::RecoveryStep::SignIn => lang.recover_sign_in(),
-                        crate::model::RecoveryStep::FetchNewLink => lang.act_relink(),
-                        crate::model::RecoveryStep::SaveAsNew => lang.recover_save_new(),
-                        crate::model::RecoveryStep::OpenFolder => lang.recover_open_folder(),
-                        crate::model::RecoveryStep::OpenProxySettings => lang.recover_proxy(),
-                        crate::model::RecoveryStep::ExplainLimits => lang.recover_explain(),
-                    };
-                    wrap_label(ui, &format!("{} · {step}", hint.message), 12.0, text3());
+                if let Some(why) = why {
+                    wrap_label(ui, why, 12.0, text3());
                 }
                 ui.add_space(4.0);
             }

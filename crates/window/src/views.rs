@@ -809,16 +809,22 @@ impl App {
                 if !one && ico_button(ui, I_CLOSE, lang.act_remove()).clicked() {
                     acts.push(Act::Remove(ids.to_vec()));
                 }
-                if one && model::link_expired(&t.state) {
-                    if primary_ico_button(ui, I_LINK, lang.act_relink()).clicked() {
-                        acts.push(Act::Relink(t.id));
+                if one && let Some(step) = model::next_step(&t.state) {
+                    use model::RecoveryStep::{OpenFolder, OpenProxySettings};
+                    if let Some((icon, label, act)) = step_button(lang, step, t.id)
+                        && primary_ico_button(ui, icon, label).clicked()
+                    {
+                        acts.push(act);
+                    }
+                    // Trying again comes after these two, and nobody else would do it.
+                    if matches!(step, OpenFolder | OpenProxySettings)
+                        && ico_button(ui, I_PLAY, lang.act_retry()).clicked()
+                    {
+                        acts.push(Act::Resume(ids.to_vec()));
                     }
                 } else if resumable > 0 {
-                    let failed = one && matches!(t.state, TaskState::Failed { .. });
                     let asks = fitting(|s| *s == TaskState::AwaitingConfirm);
-                    let label = if failed {
-                        lang.act_retry()
-                    } else if asks == resumable {
+                    let label = if asks == resumable {
                         lang.act_download()
                     } else {
                         lang.act_resume()
@@ -915,7 +921,7 @@ impl App {
         let mut facts = Vec::new();
         match &t.state {
             TaskState::Failed { error } => {
-                let text = model::error_text(lang, error);
+                let text = model::failure_text(lang, error);
                 facts.push(text.trim_end_matches('.').to_string());
             }
             state => facts.push(
@@ -1254,7 +1260,7 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
             crate::priority_ui::waiting_text(lang, &t.state, look.priority).map(str::to_string)
         })
         .unwrap_or_else(|| match &t.state {
-            TaskState::Failed { error } => model::error_text(lang, error),
+            TaskState::Failed { error } => model::failure_text(lang, error),
             state => model::status_of(state).label(lang).to_string(),
         });
     let color = match tone {
@@ -1329,8 +1335,8 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
             }
             let quick = if model::can_pause(&t.state) {
                 Some((I_PAUSE, lang.act_pause(), Act::Pause(vec![t.id])))
-            } else if model::needs_relink(&t.state) {
-                Some((I_LINK, lang.act_relink(), Act::Relink(t.id)))
+            } else if let Some(step) = model::next_step(&t.state) {
+                step_button(lang, step, t.id)
             } else if t.state == TaskState::AwaitingConfirm {
                 Some((I_PLAY, lang.act_download(), Act::Resume(vec![t.id])))
             } else if model::can_resume(&t.state) {
@@ -1348,6 +1354,23 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         });
     }
     resp
+}
+
+/// The button that helps a failed task on; none when nothing would.
+fn step_button(
+    lang: Lang,
+    step: model::RecoveryStep,
+    id: TaskId,
+) -> Option<(char, &'static str, Act)> {
+    use model::RecoveryStep::*;
+    Some(match step {
+        Retry => (I_PLAY, lang.act_retry(), Act::Resume(vec![id])),
+        SignIn | FetchNewLink => (I_LINK, lang.act_relink(), Act::Relink(id)),
+        SaveAsNew => (I_REFRESH, lang.act_again(), Act::Again(vec![id])),
+        OpenFolder => (I_FOLDER, lang.act_open_folder(), Act::OpenFolder(id)),
+        OpenProxySettings => (I_PROXY, lang.recover_proxy(), Act::ProxySettings),
+        ExplainLimits => return None,
+    })
 }
 
 /// The text of a task that waits for the network, counting down.
@@ -1389,7 +1412,13 @@ fn task_menu(
         item(ui, I_PAUSE, lang.act_pause(), Act::Pause(ids.clone()));
     }
     if !one || stopped {
-        item(ui, I_PLAY, lang.act_resume(), Act::Resume(ids.clone()));
+        let failed = one && matches!(t.state, TaskState::Failed { .. });
+        let label = if failed {
+            lang.act_retry()
+        } else {
+            lang.act_resume()
+        };
+        item(ui, I_PLAY, label, Act::Resume(ids.clone()));
     }
     use sluice_core::protocol::QueueTier;
     let (mut normal, mut priority) = (false, false);

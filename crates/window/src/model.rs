@@ -344,7 +344,7 @@ pub fn can_start(state: &TaskState) -> bool {
 /// Why a task waits for the network and how long still.
 pub fn retry_text(lang: Lang, t: &TaskView, now_unix: u64) -> Option<String> {
     let retry = t.retry.as_ref()?;
-    let why = error_text(lang, &retry.error);
+    let why = failure_text(lang, &retry.error);
     let why = why.trim_end_matches('.');
     let secs = retry.at_unix.saturating_sub(now_unix);
     Some(match lang {
@@ -353,17 +353,18 @@ pub fn retry_text(lang: Lang, t: &TaskView, now_unix: u64) -> Option<String> {
     })
 }
 
-pub fn link_expired(state: &TaskState) -> bool {
-    matches!(state, TaskState::Failed { error } if error.kind == ErrorKind::LinkExpired)
+/// What helps a failed task on, as one button.
+pub fn next_step(state: &TaskState) -> Option<RecoveryStep> {
+    match state {
+        TaskState::Failed { error } => Some(recovery_hint(Lang::En, error).primary),
+        _ => None,
+    }
 }
 
-/// True when a failed task should offer replacing its link from the row.
+/// True when trying the same link again would only fail again.
 pub fn needs_relink(state: &TaskState) -> bool {
-    matches!(
-        state,
-        TaskState::Failed { error }
-            if matches!(error.kind, ErrorKind::LinkExpired | ErrorKind::NotFound | ErrorKind::RemoteChanged)
-    )
+    use RecoveryStep::*;
+    matches!(next_step(state), Some(SignIn | FetchNewLink | SaveAsNew))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -387,7 +388,7 @@ pub struct RecoveryHint {
 /// Maps a task error to a safe, redacted next-step hint for the desktop UI.
 /// Never exposes raw backend messages, URLs, query strings or tokens.
 pub fn recovery_hint(lang: Lang, err: &Error) -> RecoveryHint {
-    let base = error_text(lang, err);
+    let base = failure_text(lang, err);
     let lower = err.message.to_ascii_lowercase();
     let is_proxy = err.message.starts_with("无法连接代理")
         || err.message.contains("FTP 不能经过代理")
@@ -411,7 +412,6 @@ pub fn recovery_hint(lang: Lang, err: &Error) -> RecoveryHint {
         }
         ErrorKind::RemoteChanged => RecoveryStep::SaveAsNew,
         ErrorKind::Protected => RecoveryStep::ExplainLimits,
-        ErrorKind::Internal if lower.contains("ffmpeg") => RecoveryStep::ExplainLimits,
         ErrorKind::LinkExpired => {
             let status = err
                 .message
@@ -454,9 +454,34 @@ pub fn space_ops(selected: &[(TaskId, &TaskState)]) -> Vec<(TaskId, Op)> {
         .collect()
 }
 
+/// ffmpeg is needed and not there. The engine says so in words of its own; this is the one
+/// place that knows them.
+fn ffmpeg_missing(err: &Error) -> bool {
+    err.message.contains("需要 ffmpeg") || err.message.contains("无法启动 ffmpeg")
+}
+
+/// Why a task failed. Unlike an answer of the service, "not found" is about its file.
+pub fn failure_text(lang: Lang, err: &Error) -> String {
+    let gone = err.kind == ErrorKind::NotFound && err.status.is_none();
+    let err = if gone {
+        &err.clone().with_status(404)
+    } else {
+        err
+    };
+    error_text(lang, err)
+}
+
 /// User-facing error sentence, after the window's own wording rules (Chinese starts with 无法).
 pub fn error_text(lang: Lang, err: &Error) -> String {
     let (zh, en) = match err.kind {
+        _ if ffmpeg_missing(err) => (
+            "无法完成：需要 ffmpeg，请安装后重试",
+            "Couldn't finish: this needs ffmpeg. Install it, then try again.",
+        ),
+        ErrorKind::Internal if err.message.contains("ffmpeg") => (
+            "无法完成：ffmpeg 处理不了这个文件",
+            "Couldn't finish: ffmpeg can't handle this file",
+        ),
         ErrorKind::Network | ErrorKind::Timeout if err.message.starts_with("无法连接代理") => {
             (
                 "无法连接代理：请确认代理程序已启动",
@@ -1032,6 +1057,68 @@ mod tests {
     }
 
     #[test]
+    fn every_failure_says_why_and_offers_the_next_step() {
+        use RecoveryStep::*;
+        let e = Error::new;
+        let cases = [
+            (
+                e(ErrorKind::NotFound, "x").with_status(404),
+                "服务器上没有",
+                FetchNewLink,
+            ),
+            (e(ErrorKind::NotFound, "ftp"), "服务器上没有", FetchNewLink),
+            (
+                e(ErrorKind::HttpStatus, "x").with_status(429),
+                "请求太多",
+                Retry,
+            ),
+            (
+                e(ErrorKind::HttpStatus, "x").with_status(503),
+                "暂时出错",
+                Retry,
+            ),
+            (e(ErrorKind::RemoteChanged, "x"), "已经变了", SaveAsNew),
+            (e(ErrorKind::DiskFull, "x"), "磁盘空间", OpenFolder),
+            (
+                e(ErrorKind::Network, "无法连接代理：请确认代理程序已启动"),
+                "代理",
+                OpenProxySettings,
+            ),
+            // As crates/hls says it when ffmpeg is missing, or does not start.
+            (
+                e(
+                    ErrorKind::InvalidInput,
+                    "无法合并：有独立音轨，需要 ffmpeg 才能合并",
+                ),
+                "需要 ffmpeg",
+                Retry,
+            ),
+            (
+                e(
+                    ErrorKind::InvalidInput,
+                    "无法处理声音：这需要 ffmpeg，但电脑上没有找到",
+                ),
+                "需要 ffmpeg",
+                Retry,
+            ),
+            (
+                e(ErrorKind::Internal, "无法启动 ffmpeg：x"),
+                "需要 ffmpeg",
+                Retry,
+            ),
+        ];
+        for (error, says, step) in cases {
+            assert!(failure_text(Lang::Zh, &error).contains(says), "{error}");
+            assert!(failure_text(Lang::En, &error).is_ascii(), "{error}");
+            assert_eq!(next_step(&TaskState::Failed { error }), Some(step));
+        }
+        // An answer of the service about an unknown task stays what it is.
+        let unknown = e(ErrorKind::NotFound, "x");
+        assert_eq!(error_text(Lang::Zh, &unknown), "无法找到任务");
+        assert_eq!(next_step(&TaskState::Paused), None);
+    }
+
+    #[test]
     fn error_text_follows_wording_rules() {
         for kind in [
             ErrorKind::Network,
@@ -1067,8 +1154,8 @@ mod tests {
         let other = TaskState::Failed {
             error: Error::new(ErrorKind::Network, "x"),
         };
-        assert!(link_expired(&expired));
-        assert!(!link_expired(&other));
+        assert!(needs_relink(&expired));
+        assert!(!needs_relink(&other));
         assert!(can_resume(&expired));
         assert!(!can_pause(&expired));
         assert!(can_pause(&TaskState::Queued));
