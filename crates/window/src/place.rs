@@ -17,6 +17,7 @@ pub struct Saved {
     pub area: Option<Area>,
     pub maximized: bool,
     pub sort: Sort,
+    pub reverse: bool,
     pub categories: Option<bool>,
     pub details_closed: bool,
 }
@@ -40,6 +41,7 @@ impl Saved {
                 .iter()
                 .find(|(_, name)| sort == Some(name))
                 .map_or(Sort::default(), |(sort, _)| *sort),
+            reverse: yes("reverse").unwrap_or(false),
             categories: yes("categories"),
             details_closed: yes("details_closed").unwrap_or(false),
         }
@@ -50,6 +52,7 @@ impl Saved {
             "area": self.area,
             "maximized": self.maximized,
             "sort": SORTS.iter().find(|(s, _)| *s == self.sort).map(|(_, name)| name),
+            "reverse": self.reverse,
             "categories": self.categories,
             "details_closed": self.details_closed,
         })
@@ -194,6 +197,7 @@ mod tests {
             area: Some([-1200, 40, -80, 780]),
             maximized: true,
             sort: Sort::Size,
+            reverse: true,
             categories: Some(false),
             details_closed: true,
         };

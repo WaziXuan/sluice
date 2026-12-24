@@ -86,7 +86,7 @@ pub enum Act {
     Priority(Vec<TaskId>, bool),
     Open(TaskId),
     OpenFolder(TaskId),
-    CopyLink(TaskId),
+    CopyLinks(Vec<TaskId>),
     ProxySettings,
     Relink(TaskId),
     Again(Vec<TaskId>),
@@ -380,14 +380,20 @@ pub struct App {
     pub filter: Filter,
     pub search: String,
     pub sort: Sort,
+    pub reverse: bool,
+    /// Rows the list has room for: how far a page key goes.
+    pub page: usize,
     pub selection: Selection,
     /// The box being pulled over the list.
     pub pull: Option<Pull>,
     pub details_open: bool,
     pub details_height: f32,
     pub scroll_to: Option<TaskId>,
+    /// That row stays in view while the details open.
+    pub keep_shown: bool,
     pub tuning: Option<Tuning>,
     pub new_panel: Option<NewPanel>,
+    clipboard: Clipboard,
     pub relink: Option<RelinkDialog>,
     pub confirm_delete: Option<Vec<TaskId>>,
     pub toasts: Vec<Toast>,
@@ -399,6 +405,14 @@ pub struct App {
     title_dark: Option<bool>,
     pub logo: Option<TextureHandle>,
     pub now: f64,
+}
+
+/// Whether the new download dialog waits to see a copied link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clipboard {
+    Left,
+    Wanted,
+    Asked,
 }
 
 /// A box pulled over the list with the mouse to select tasks.
@@ -467,13 +481,17 @@ impl App {
             filter: Filter::All,
             search: String::new(),
             sort: saved.sort,
+            reverse: saved.reverse,
+            page: 1,
             selection: Selection::default(),
             pull: None,
             details_open: !saved.details_closed,
             details_height: 0.0,
             scroll_to: None,
+            keep_shown: false,
             tuning: None,
             new_panel: None,
+            clipboard: Clipboard::Left,
             relink: None,
             confirm_delete: None,
             toasts: Vec::new(),
@@ -632,7 +650,8 @@ impl App {
     }
 
     fn refresh_visible(&mut self) {
-        self.visible = model::arrange(&self.tasks, self.filter, &self.search, self.sort);
+        let (sort, reverse) = (self.sort, self.reverse);
+        self.visible = model::arrange(&self.tasks, self.filter, &self.search, sort, reverse);
         if !self.hidden.is_empty() {
             let hidden = &self.hidden;
             self.visible.retain(|id| !hidden.contains(id));
@@ -970,10 +989,15 @@ impl App {
                     }
                 }
             }
-            Act::CopyLink(id) => {
-                if let Some(url) = self.task(id).map(|t| t.url.clone()) {
-                    ctx.copy_text(url);
-                    self.toast(self.lang.link_copied(), Tone::Gray);
+            Act::CopyLinks(ids) => {
+                // In the order they are listed.
+                let listed = self.visible.iter().filter(|id| ids.contains(id));
+                let urls: Vec<&str> = listed
+                    .filter_map(|id| Some(self.task(*id)?.url.as_str()))
+                    .collect();
+                if !urls.is_empty() {
+                    ctx.copy_text(urls.join("\n"));
+                    self.toast(self.lang.links_copied(urls.len()), Tone::Gray);
                 }
             }
             Act::ProxySettings => {
@@ -1113,6 +1137,9 @@ impl App {
 
     pub fn open_new(&mut self, text: &str) {
         let links = text.trim().to_string();
+        if links.is_empty() && !self.demo {
+            self.clipboard = Clipboard::Wanted;
+        }
         self.new_panel = Some(NewPanel {
             probe_at: Some(self.now),
             focus: true,
@@ -1120,6 +1147,28 @@ impl App {
             connections: self.settings.connections,
             ..Default::default()
         });
+    }
+
+    /// Puts copied links into the empty dialog, selected so that typing replaces them.
+    /// Nothing else that was copied, and no link that is in the list already.
+    fn offer_links(&mut self, ctx: &egui::Context, copied: &str) {
+        let Some(p) = self.new_panel.as_mut().filter(|p| p.links.is_empty()) else {
+            return;
+        };
+        let Some(links) = model::links_in(copied).filter(|l| l.len() <= 100) else {
+            return;
+        };
+        if self.tasks.iter().any(|t| links.contains(&t.url)) {
+            return;
+        }
+        p.links = links.join("\n");
+        p.probe_at = Some(self.now);
+        let id = egui::Id::new(crate::dialogs::LINK_ID);
+        let end = egui::text::CCursor::new(p.links.chars().count());
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::default(), end);
+        state.cursor.set_char_range(Some(all));
+        state.store(ctx, id);
     }
 
     /// Asks the server about the link once typing has paused.
@@ -1530,6 +1579,9 @@ impl App {
             return;
         }
         let chosen: Vec<TaskId> = self.selection.ids().collect();
+        if ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
+            self.act(ctx, Act::CopyLinks(chosen.clone()));
+        }
         if self.priorities.is_some() {
             if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp) {
                 self.act(ctx, Act::Priority(chosen.clone(), true));
@@ -1560,16 +1612,29 @@ impl App {
         if hit(Modifiers::COMMAND, Key::A) {
             self.selection.select_all(&self.visible);
         }
-        for (key, by) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
-            // Shift first: a plain arrow also matches with Shift held.
-            for (mods, extend) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
-                if hit(mods, key)
-                    && let Some(id) = self.selection.step(&self.visible, by, extend)
-                {
-                    self.scroll_to = Some(id);
+        let page = self.page.max(1) as isize;
+        // Shift first: a plain arrow also matches with Shift held.
+        for (mods, extend) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
+            let moves = [
+                (Key::ArrowDown, 1),
+                (Key::ArrowUp, -1),
+                (Key::PageDown, page),
+                (Key::PageUp, -page),
+            ];
+            for (key, by) in moves {
+                if hit(mods, key) {
+                    let to = self.selection.step(&self.visible, by, extend);
+                    self.scroll_to = to.or(self.scroll_to);
+                }
+            }
+            for (key, at) in [(Key::Home, 0), (Key::End, self.visible.len().max(1) - 1)] {
+                if hit(mods, key) {
+                    let to = self.selection.reach(&self.visible, at, extend);
+                    self.scroll_to = to.or(self.scroll_to);
                 }
             }
         }
+        self.keep_shown |= self.scroll_to.is_some();
         if hit(Modifiers::NONE, Key::Escape) {
             if let Some(pull) = self.pull.take() {
                 self.selection = pull.before;
@@ -1602,6 +1667,15 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.clipboard == Clipboard::Asked {
+            self.clipboard = Clipboard::Left;
+            let paste = |e: &egui::Event| matches!(e, egui::Event::Paste(_));
+            if let Some(at) = raw.events.iter().position(paste)
+                && let egui::Event::Paste(copied) = raw.events.remove(at)
+            {
+                self.offer_links(ctx, &copied);
+            }
+        }
         if let (Some(p), Some(s)) = (self.play.as_mut(), self.shots.as_mut()) {
             p.feed(ctx, raw, s);
         }
@@ -1609,6 +1683,12 @@ impl eframe::App for App {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.now = ctx.input(|i| i.time);
+        if self.clipboard == Clipboard::Wanted {
+            // The answer is a paste in the next frame.
+            self.clipboard = Clipboard::Asked;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ctx.request_repaint();
+        }
         self.drain_incoming(ctx);
         if self.dirty_list {
             self.refresh_visible();
@@ -1667,6 +1747,7 @@ impl eframe::App for App {
                 area,
                 maximized,
                 sort: self.sort,
+                reverse: self.reverse,
                 categories: self.categories,
                 details_closed: !self.details_open,
             };
@@ -1755,6 +1836,69 @@ pub(crate) mod tests {
         assert_eq!(confirmed(commands(&asked)), [1, 2]);
         // "Resume all" does not answer questions nobody looked at.
         assert!(app.every(model::can_resume).is_empty());
+    }
+
+    #[test]
+    fn the_list_goes_by_page_and_to_its_ends_and_copies_links() {
+        let mut tasks = crate::demo::demo_many("temp");
+        tasks.truncate(30);
+        let (ctx, mut app, _asked) = main_window(tasks);
+        app.page = 8;
+        let mut keys = |events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut at = None;
+            let out = ctx.run_ui(input, |ui| {
+                app.handle_keys(ui.ctx());
+                let focus = app.selection.focus();
+                at = app.visible.iter().position(|id| Some(*id) == focus);
+            });
+            let copied = out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.lines().count()),
+                _ => None,
+            });
+            (at, app.selection.len(), copied)
+        };
+        assert_eq!(keys(vec![press(Key::End)]).0, Some(29));
+        assert_eq!(keys(vec![press(Key::PageUp)]).0, Some(21));
+        assert_eq!(keys(vec![press(Key::Home)]).0, Some(0));
+        let mut far = press(Key::PageDown);
+        if let egui::Event::Key { modifiers, .. } = &mut far {
+            *modifiers = Modifiers::SHIFT;
+        }
+        assert_eq!(keys(vec![far]), (Some(8), 9, None));
+        assert_eq!(keys(vec![egui::Event::Copy]).2, Some(9));
+    }
+
+    #[test]
+    fn a_copied_link_is_offered_and_nothing_else_is() {
+        let known = crate::demo::demo_done_task(TaskId(1), "temp");
+        let old = known.url.clone();
+        for (copied, offered) in [
+            ("https://a.test/b.zip", "https://a.test/b.zip"),
+            ("my secret note", ""),
+            (old.as_str(), ""),
+        ] {
+            let (ctx, mut app, _asked) = main_window(vec![known.clone()]);
+            app.play = None;
+            app.open_new("");
+            assert!(app.clipboard == Clipboard::Wanted);
+            app.clipboard = Clipboard::Asked;
+            let paste = egui::Event::Paste(copied.into());
+            let mut raw = egui::RawInput {
+                events: vec![paste.clone()],
+                ..Default::default()
+            };
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            assert!(raw.events.is_empty(), "the field must not get it too");
+            assert_eq!(app.new_panel.as_ref().unwrap().links, offered);
+            // What is pasted later is the user's own doing.
+            raw.events.push(paste);
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+            assert_eq!(raw.events.len(), 1);
+        }
     }
 
     #[test]

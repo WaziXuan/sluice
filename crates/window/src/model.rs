@@ -83,8 +83,42 @@ fn found(view: &TaskView, words: &[String]) -> bool {
     words.iter().all(|word| text.contains(word))
 }
 
-/// The tasks shown, in order; equal ones newest first.
-pub fn arrange(tasks: &[TaskView], filter: Filter, search: &str, sort: Sort) -> Vec<TaskId> {
+/// A name as people order names: "file 2" before "file 10".
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    /// How many digits without leading zeros, then the digits.
+    Number(usize, String),
+    Text(String),
+}
+
+fn natural(name: &str) -> Vec<Part> {
+    let name = name.to_lowercase();
+    let digits = |c: &char| c.is_ascii_digit();
+    let mut parts = Vec::new();
+    let mut rest = name.as_str();
+    while let Some(first) = rest.chars().next() {
+        let number = digits(&first);
+        let end = rest.find(|c| digits(&c) != number).unwrap_or(rest.len());
+        let (part, tail) = rest.split_at(end);
+        parts.push(if number {
+            let part = part.trim_start_matches('0');
+            Part::Number(part.len(), part.into())
+        } else {
+            Part::Text(part.into())
+        });
+        rest = tail;
+    }
+    parts
+}
+
+/// The tasks shown, in order; equal ones newest first. `reverse`: the other way round.
+pub fn arrange(
+    tasks: &[TaskView],
+    filter: Filter,
+    search: &str,
+    sort: Sort,
+    reverse: bool,
+) -> Vec<TaskId> {
     let words: Vec<String> = search
         .to_lowercase()
         .split_whitespace()
@@ -94,12 +128,23 @@ pub fn arrange(tasks: &[TaskView], filter: Filter, search: &str, sort: Sort) -> 
         .iter()
         .filter(|t| filter.matches(t) && found(t, &words))
         .collect();
-    out.sort_by_key(|t| std::cmp::Reverse((t.created_unix, t.id)));
+    // Sorting keeps equal ones as they are, so that reversing before and after it turns
+    // round everything but them.
+    let newest = |out: &mut Vec<&TaskView>| {
+        out.sort_by_key(|t| std::cmp::Reverse((t.created_unix, t.id)));
+        if reverse {
+            out.reverse();
+        }
+    };
+    newest(&mut out);
     match sort {
         Sort::Added => {}
-        Sort::Name => out.sort_by_cached_key(|t| t.file_name.to_lowercase()),
+        Sort::Name => out.sort_by_cached_key(|t| natural(&t.file_name)),
         Sort::Size => out.sort_by_key(|t| std::cmp::Reverse(t.total.unwrap_or(t.done))),
         Sort::Status => out.sort_by_key(|t| status_of(&t.state) as u8),
+    }
+    if reverse && sort != Sort::Added {
+        out.reverse();
     }
     out.iter().map(|t| t.id).collect()
 }
@@ -205,7 +250,13 @@ impl Selection {
         let last = visible.len().checked_sub(1)?;
         let from = self.focus.or(self.primary());
         let at = from.and_then(|id| visible.iter().position(|x| *x == id));
-        let to = visible[at.map_or(0, |i| i.saturating_add_signed(by).min(last))];
+        let to = at.map_or(0, |i| i.saturating_add_signed(by).min(last));
+        self.reach(visible, to, extend)
+    }
+
+    /// The row at this place alone, or with Shift everything from the anchor to it.
+    pub fn reach(&mut self, visible: &[TaskId], at: usize, extend: bool) -> Option<TaskId> {
+        let to = *visible.get(at)?;
         let mods = Mods {
             ctrl: false,
             shift: extend,
@@ -714,7 +765,7 @@ mod tests {
     }
 
     fn ids(tasks: &[TaskView], filter: Filter, search: &str, sort: Sort) -> Vec<u64> {
-        arrange(tasks, filter, search, sort)
+        arrange(tasks, filter, search, sort, false)
             .iter()
             .map(|id| id.0)
             .collect()
@@ -736,6 +787,35 @@ mod tests {
             retry_text(Lang::En, &t, 200).unwrap(),
             "Couldn't connect: network error · trying again in 0 s"
         );
+    }
+
+    #[test]
+    fn names_are_ordered_as_people_do_and_every_order_can_be_reversed() {
+        let names = [
+            "file 10.zip",
+            "File 2.zip",
+            "a.zip",
+            "file 2.zip",
+            "file 002b",
+        ];
+        let tasks: Vec<_> = (1..)
+            .zip(names)
+            .map(|(id, name)| {
+                let mut t = task(id, id, TaskState::Paused);
+                (t.file_name, t.total) = (name.into(), Some(id / 2));
+                t
+            })
+            .collect();
+        let show = |sort, reverse| -> Vec<u64> {
+            let ids = arrange(&tasks, Filter::All, "", sort, reverse);
+            ids.iter().map(|id| id.0).collect()
+        };
+        // Equal ones stay newest first in both directions.
+        assert_eq!(show(Sort::Name, false), [3, 4, 2, 5, 1]);
+        assert_eq!(show(Sort::Name, true), [1, 5, 4, 2, 3]);
+        assert_eq!(show(Sort::Size, false), [5, 4, 3, 2, 1]);
+        assert_eq!(show(Sort::Size, true), [1, 3, 2, 5, 4]);
+        assert_eq!(show(Sort::Added, true), [1, 2, 3, 4, 5]);
     }
 
     #[test]

@@ -348,14 +348,17 @@ impl App {
                 self.open_new("");
             }
             self.list_menu(ui);
-            let sort = self.sort;
+            let (sort, reverse) = (self.sort, self.reverse);
+            let tick = |on| if on { I_CHECK } else { '\0' };
             choice_menu(ui, sort.label(lang), lang.sort_tip(), |ui| {
                 for s in Sort::ALL {
-                    let tick = if s == sort { I_CHECK } else { '\0' };
-                    if menu_item(ui, tick, s.label(lang)).clicked() {
-                        self.sort = s;
-                        self.dirty_list = true;
+                    if menu_item(ui, tick(s == sort), s.label(lang)).clicked() {
+                        self.sort_by(s, false);
                     }
+                }
+                menu_line(ui);
+                if menu_item(ui, tick(reverse), lang.sort_reverse()).clicked() {
+                    self.sort_by(sort, !reverse);
                 }
             });
             self.search_field(ui, if narrow { 130.0 } else { 190.0 });
@@ -368,6 +371,48 @@ impl App {
             return self.empty_state(ui);
         }
         self.rows(ui);
+    }
+
+    fn sort_by(&mut self, sort: Sort, reverse: bool) {
+        (self.sort, self.reverse) = (sort, reverse);
+        self.dirty_list = true;
+    }
+
+    /// A heading to sort by: again, the other way round. Its arrow points up when the
+    /// small ones come first.
+    fn heading(&mut self, ui: &mut Ui, at: egui::Pos2, align: Align2, name: &str, sort: Sort) {
+        let on = self.sort == sort;
+        let galley = |color| {
+            let font = plain(12.0);
+            ui.painter().layout_no_wrap(name.into(), font, color)
+        };
+        let r = align.anchor_size(at, galley(text3()).size());
+        let id = Id::new(("heading", sort.label(Lang::En)));
+        let resp = ui
+            .interact(r.expand2(vec2(6.0, 6.0)), id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let color = if on || resp.hovered() || resp.has_focus() {
+            text()
+        } else {
+            text3()
+        };
+        ui.painter().galley(r.min, galley(color), color);
+        if on {
+            let up = (sort == Sort::Size) == self.reverse;
+            let icon = if up { I_CHEVRON_UP } else { I_CHEVRON_DOWN };
+            // Beside the word, on the side where there is room.
+            let x = match align.x() {
+                Align::Min => r.right() + 11.0,
+                _ => r.left() - 9.0,
+            };
+            let font = FontId::new(12.0, icons());
+            let at = egui::pos2(x, r.center().y);
+            ui.painter()
+                .text(at, Align2::CENTER_CENTER, icon, font, color);
+        }
+        if resp.clicked() {
+            self.sort_by(sort, on && !self.reverse);
+        }
     }
 
     fn search_field(&mut self, ui: &mut Ui, width: f32) {
@@ -448,7 +493,13 @@ impl App {
                 (range.max, Align2::RIGHT_CENTER)
             };
             let at = egui::pos2(x, rect.center().y);
-            ui.painter().text(at, align, name, plain(12.0), text3());
+            match i {
+                0 => self.heading(ui, at, align, name, Sort::Name),
+                4 => self.heading(ui, at, align, name, Sort::Size),
+                _ => {
+                    ui.painter().text(at, align, name, plain(12.0), text3());
+                }
+            }
         }
         let line = Stroke::new(1.0, border());
         ui.painter()
@@ -458,6 +509,7 @@ impl App {
         let (mut acts, mut picked) = (Vec::new(), None);
         // Under the rows: they get the clicks, this gets the pulling, also beside them.
         let list = ui.available_rect_before_wrap();
+        self.page = (list.height() / ROW_H) as usize;
         let zone = list.expand2(vec2(24.0, 0.0));
         let ground = ui.interact(zone, Id::new("list-ground"), Sense::click_and_drag());
         let scroll_id = ui.make_persistent_id(egui::IdSalt::new("tasks"));
@@ -726,6 +778,12 @@ impl App {
         let shown = motion::opening(&ctx, Id::new("details"), open);
         let height = shown * egui::lerp(56.0..=236.0, full);
         self.details_height = height;
+        if self.keep_shown {
+            // The panel that opens must not cover the row the keys went to. A clicked row
+            // stays under the pointer instead.
+            self.keep_shown = open && (shown < 1.0 || (large && self.details_open && full < 1.0));
+            self.scroll_to = self.selection.focus().or(self.scroll_to);
+        }
         if height <= 0.0 {
             return;
         }
@@ -1017,7 +1075,7 @@ impl App {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(ui, icon, tip).clicked() {
-                        acts.push([Act::CopyLink(t.id), Act::OpenFolder(t.id)][i].clone());
+                        acts.push([Act::CopyLinks(vec![t.id]), Act::OpenFolder(t.id)][i].clone());
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         one_line(ui, value, 12.0, text2());
@@ -1405,6 +1463,7 @@ fn task_menu(
 ) {
     menu_space(ui);
     let one = ids.len() == 1;
+    let copy_all = format!("{} ({})", lang.act_copy_links(), ids.len());
     let done = t.state == TaskState::Done;
     let stopped = model::can_resume(&t.state);
     let mut item = |ui: &mut Ui, icon, label, act: Act| {
@@ -1458,10 +1517,12 @@ fn task_menu(
     }
     if one {
         item(ui, I_FOLDER, lang.act_open_folder(), Act::OpenFolder(t.id));
-        item(ui, I_COPY, lang.act_copy_link(), Act::CopyLink(t.id));
+        item(ui, I_COPY, lang.act_copy_link(), Act::CopyLinks(vec![t.id]));
         if stopped {
             item(ui, I_LINK, lang.act_relink(), Act::Relink(t.id));
         }
+    } else {
+        item(ui, I_COPY, &copy_all, Act::CopyLinks(ids.clone()));
     }
     if t.state.is_finished() || !one {
         item(ui, I_REFRESH, lang.act_again(), Act::Again(ids.clone()));
@@ -1882,6 +1943,6 @@ mod tests {
         );
         frame(item, Some(true));
         frame(item, Some(false));
-        assert!(matches!(acts.as_slice(), [Act::CopyLink(TaskId(7))]));
+        assert!(matches!(acts.as_slice(), [Act::CopyLinks(ids)] if *ids == [TaskId(7)]));
     }
 }

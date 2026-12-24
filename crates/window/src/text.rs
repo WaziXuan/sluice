@@ -72,6 +72,7 @@ texts! {
     act_open: "打开", "Open";
     act_open_folder: "打开文件夹", "Show in folder";
     act_copy_link: "复制链接", "Copy link";
+    act_copy_links: "复制链接", "Copy links";
     act_relink: "更换链接…", "Replace link…";
     act_replace: "更换", "Replace";
     act_start: "启动", "Start";
@@ -95,6 +96,7 @@ texts! {
     sort_size: "按大小", "Size";
     sort_status: "按状态", "Status";
     sort_tip: "排序方式", "Sort by";
+    sort_reverse: "反向排列", "Reverse order";
     // List
     col_name: "名称", "Name";
     col_progress: "进度", "Progress";
@@ -172,7 +174,6 @@ texts! {
     added: "已添加下载", "Download added";
     added_later: "已添加，等你开始", "Added. Start it whenever you like";
     link_replaced: "已更换链接，继续下载", "Link replaced. Download continues";
-    link_copied: "已复制链接", "Link copied";
     nothing_to_clear: "没有已完成的任务", "No completed downloads";
     // Errors of the window itself
     err_save: "无法保存设置", "Couldn't save the settings";
@@ -314,6 +315,15 @@ impl Lang {
         match self {
             Lang::Zh => format!("共 {size}"),
             Lang::En => format!("{size} in all"),
+        }
+    }
+
+    pub fn links_copied(self, n: usize) -> String {
+        match (self, n) {
+            (Lang::Zh, 1) => "已复制链接".into(),
+            (Lang::En, 1) => "Link copied".into(),
+            (Lang::Zh, n) => format!("已复制 {n} 个链接"),
+            (Lang::En, n) => format!("{n} links copied"),
         }
     }
 

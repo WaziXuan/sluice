@@ -86,7 +86,7 @@ impl App {
         let one = links.as_ref().is_none_or(|l| l.len() == 1);
         let nothing = p.plugin.found.is_some() && !p.plugin.picked.contains(&true);
         let ready = links.is_some() && online && !(one && nothing);
-        let link_id = Id::new("new-link");
+        let link_id = Id::new(LINK_ID);
         let mut applied = false;
         let mut batch = false;
 
@@ -361,6 +361,9 @@ impl App {
         }
     }
 }
+
+/// The link field of a new download.
+pub const LINK_ID: &str = "new-link";
 
 /// Puts the cursor into a field once; a dialog's first frame is too early for that.
 pub fn take_focus(wanted: &mut bool, field: &egui::Response) {
