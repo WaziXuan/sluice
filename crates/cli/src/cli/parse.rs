@@ -23,6 +23,15 @@ pub enum ClientCommand {
     Show(u64),
     Pause(u64),
     Resume(u64),
+    PauseAll,
+    ResumeAll,
+    /// Looks at a link without downloading it.
+    Probe(String),
+    /// Gives a task a new link for the same file.
+    Relink {
+        id: u64,
+        url: String,
+    },
     Remove {
         id: u64,
         delete_file: bool,
@@ -168,8 +177,22 @@ where
         "add" => parse_add(&mut parser, &mut json)?,
         "list" => parse_plain(&mut parser, &mut json, || Cli::Client(ClientCommand::List))?,
         "show" => parse_id_command(&mut parser, &mut json, "show", ClientCommand::Show)?,
-        "pause" => parse_id_command(&mut parser, &mut json, "pause", ClientCommand::Pause)?,
-        "resume" => parse_id_command(&mut parser, &mut json, "resume", ClientCommand::Resume)?,
+        "pause" => parse_all_or_id(
+            &mut parser,
+            &mut json,
+            "pause",
+            ClientCommand::PauseAll,
+            ClientCommand::Pause,
+        )?,
+        "resume" => parse_all_or_id(
+            &mut parser,
+            &mut json,
+            "resume",
+            ClientCommand::ResumeAll,
+            ClientCommand::Resume,
+        )?,
+        "probe" => parse_probe(&mut parser, &mut json)?,
+        "relink" => parse_relink(&mut parser, &mut json)?,
         "rm" => parse_remove(&mut parser, &mut json)?,
         "limit" => parse_limit_command(&mut parser, &mut json)?,
         "tune" => parse_tune(&mut parser, &mut json)?,
@@ -281,30 +304,81 @@ fn parse_plain(
     Ok(cli())
 }
 
+/// The values of a command that has no options of its own; `None` asks for the help.
+fn values<const N: usize>(
+    parser: &mut lexopt::Parser,
+    json: &mut bool,
+) -> Result<Option<[Option<String>; N]>, String> {
+    let mut found = [const { None }; N];
+    let mut count = 0;
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Long("json") => *json = true,
+            Long("help") | Short('h') => return Ok(None),
+            Value(value) => {
+                let Some(place) = found.get_mut(count) else {
+                    return Err("多余的参数".to_string());
+                };
+                *place = Some(text_of(value, "参数")?);
+                count += 1;
+            }
+            Long(flag) => return Err(format!("未知的选项：--{flag}")),
+            Short(flag) => return Err(format!("未知的选项：-{flag}")),
+        }
+    }
+    Ok(Some(found))
+}
+
 fn parse_id_command(
     parser: &mut lexopt::Parser,
     json: &mut bool,
     name: &str,
     make: impl FnOnce(u64) -> ClientCommand,
 ) -> Result<Cli, String> {
-    let mut id: Option<u64> = None;
-    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
-        match arg {
-            Long("json") => *json = true,
-            Long("help") | Short('h') => return Ok(Cli::Help),
-            Value(value) => {
-                if id.is_some() {
-                    return Err("多余的参数".to_string());
-                }
-                let text = text_of(value, "任务编号")?;
-                id = Some(parse_id(&text)?);
-            }
-            Long(flag) => return Err(format!("未知的选项：--{flag}")),
-            Short(flag) => return Err(format!("未知的选项：-{flag}")),
-        }
-    }
+    let Some([id]) = values(parser, json)? else {
+        return Ok(Cli::Help);
+    };
     let id = id.ok_or_else(|| format!("{name} 需要一个任务编号"))?;
-    Ok(Cli::Client(make(id)))
+    Ok(Cli::Client(make(parse_id(&id)?)))
+}
+
+fn parse_all_or_id(
+    parser: &mut lexopt::Parser,
+    json: &mut bool,
+    name: &str,
+    all: ClientCommand,
+    one: impl FnOnce(u64) -> ClientCommand,
+) -> Result<Cli, String> {
+    let Some([which]) = values(parser, json)? else {
+        return Ok(Cli::Help);
+    };
+    let which = which.ok_or_else(|| format!("{name} 需要一个任务编号或 all"))?;
+    Ok(Cli::Client(if which == "all" {
+        all
+    } else {
+        one(parse_id(&which)?)
+    }))
+}
+
+fn parse_probe(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String> {
+    let Some([url]) = values(parser, json)? else {
+        return Ok(Cli::Help);
+    };
+    let url = url.ok_or_else(|| "缺少下载地址".to_string())?;
+    Ok(Cli::Client(ClientCommand::Probe(checked_address(url)?)))
+}
+
+fn parse_relink(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String> {
+    let Some([id, url]) = values(parser, json)? else {
+        return Ok(Cli::Help);
+    };
+    let (Some(id), Some(url)) = (id, url) else {
+        return Err("relink 需要一个任务编号和新的下载地址".to_string());
+    };
+    Ok(Cli::Client(ClientCommand::Relink {
+        id: parse_id(&id)?,
+        url: checked_address(url)?,
+    }))
 }
 
 fn parse_remove(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String> {

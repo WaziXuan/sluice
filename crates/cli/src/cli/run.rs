@@ -9,6 +9,7 @@ use sluice_core::protocol::{Command, Reply};
 use sluice_core::{Error, ErrorKind, NewTask, RequestSpec, TaskId, TaskState, TaskView};
 use sluice_ipc::Client;
 
+use crate::bulk::{self, Outcome};
 use crate::cli::parse::{AddOptions, Cli, ClientCommand, parse_args};
 use crate::lang::say;
 use crate::{backend, mcp, output};
@@ -17,7 +18,9 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_RUNNING: i32 = 3;
-const WAIT_POLL: Duration = Duration::from_millis(250);
+/// `add --wait` ended because the task was paused.
+pub const EXIT_PAUSED: i32 = 4;
+pub(crate) const WAIT_POLL: Duration = Duration::from_millis(250);
 
 pub async fn run(args: Vec<OsString>) -> i32 {
     let wants_json = args.iter().any(|a| a == "--json");
@@ -47,7 +50,13 @@ fn report_usage_error(json: bool, message: &str) -> i32 {
 }
 
 async fn run_client(command: ClientCommand, json: bool) -> i32 {
-    let client = match backend::connect_with_autostart().await {
+    // Starting the program only to end it again would be of no use.
+    let connected = if command == ClientCommand::Quit {
+        backend::connect_direct().await
+    } else {
+        backend::connect_with_autostart().await
+    };
+    let client = match connected {
         Ok(client) => client,
         Err(error) => {
             let code = if error.kind == ErrorKind::NotFound {
@@ -79,6 +88,16 @@ async fn run_client(command: ClientCommand, json: bool) -> i32 {
                 "已继续任务",
             )
             .await
+        }
+        ClientCommand::PauseAll => run_all(&client, bulk::to_pause, json, "已暂停").await,
+        ClientCommand::ResumeAll => run_all(&client, bulk::to_resume, json, "已继续").await,
+        ClientCommand::Probe(url) => run_probe(&client, &url, json).await,
+        ClientCommand::Relink { id, url } => {
+            let command = Command::Relink {
+                id: TaskId(id),
+                request: RequestSpec::new(url),
+            };
+            run_status_command(&client, command, json, "已更换链接，继续下载任务").await
         }
         ClientCommand::Remove { id, delete_file } => {
             run_remove(&client, id, delete_file, json).await
@@ -124,6 +143,57 @@ async fn run_status_command(client: &Client, command: Command, json: bool, verb:
                 finish_json(&task)
             } else {
                 println!("{verb} #{}", task.id);
+                EXIT_OK
+            }
+        }
+        Ok(other) => report_error(json, &output::unexpected_reply(&other), EXIT_FAILURE),
+        Err(error) => report_error(json, &error, EXIT_FAILURE),
+    }
+}
+
+async fn run_all(
+    client: &Client,
+    pick: fn(&[TaskView]) -> Vec<(TaskId, Command)>,
+    json: bool,
+    verb: &str,
+) -> i32 {
+    let tasks = match client.request(Command::List).await {
+        Ok(Reply::Tasks { tasks }) => tasks,
+        Ok(other) => return report_error(json, &output::unexpected_reply(&other), EXIT_FAILURE),
+        Err(error) => return report_error(json, &error, EXIT_FAILURE),
+    };
+    let mut outcome = Outcome::default();
+    for (id, command) in pick(&tasks) {
+        match client.request(command).await {
+            // Without the service the rest would fail in the same way.
+            Err(error) if error.kind == ErrorKind::Io => {
+                return report_error(json, &error, EXIT_FAILURE);
+            }
+            reply => outcome.note(id, matches!(reply, Ok(Reply::Task { .. }))),
+        }
+    }
+    let (changed, failed) = (outcome.changed.len(), outcome.failed.len());
+    if json {
+        if finish_json(&outcome) != EXIT_OK {
+            return EXIT_FAILURE;
+        }
+    } else {
+        println!("{verb} {changed} 个任务");
+        if failed > 0 {
+            eprintln!("{failed} 个任务没有改变");
+        }
+    }
+    if failed == 0 { EXIT_OK } else { EXIT_FAILURE }
+}
+
+async fn run_probe(client: &Client, url: &str, json: bool) -> i32 {
+    let request = RequestSpec::new(url);
+    match client.request(Command::Probe { request }).await {
+        Ok(Reply::Probe { info }) => {
+            if json {
+                finish_json(&info)
+            } else {
+                println!("{}", output::probe_detail(&info));
                 EXIT_OK
             }
         }
@@ -189,7 +259,8 @@ async fn run_add(client: &Client, options: AddOptions, json: bool) -> i32 {
         };
     }
     let id = task.id;
-    while !task.state.is_finished() {
+    // A paused task goes on only when somebody resumes it, so there is no end to wait for.
+    while !task.state.is_finished() && task.state != TaskState::Paused {
         tokio::time::sleep(WAIT_POLL).await;
         match client.request(Command::Get { id }).await {
             Ok(Reply::Task { task: next }) => task = output::sanitize_task(*next),
@@ -199,10 +270,10 @@ async fn run_add(client: &Client, options: AddOptions, json: bool) -> i32 {
             Err(error) => return report_error(json, &error, EXIT_FAILURE),
         }
     }
-    let code = if matches!(task.state, TaskState::Done) {
-        EXIT_OK
-    } else {
-        EXIT_FAILURE
+    let code = match task.state {
+        TaskState::Done => EXIT_OK,
+        TaskState::Paused => EXIT_PAUSED,
+        _ => EXIT_FAILURE,
     };
     if json {
         if finish_json(&task) != EXIT_OK {
@@ -210,8 +281,10 @@ async fn run_add(client: &Client, options: AddOptions, json: bool) -> i32 {
         }
     } else {
         println!("{}", output::task_line(&task));
-        if let TaskState::Failed { error } = &task.state {
-            eprintln!("{}", output::user_message(error));
+        match &task.state {
+            TaskState::Failed { error } => eprintln!("{}", output::user_message(error)),
+            TaskState::Paused => eprintln!("任务已暂停，不再等待。用 sluicectl resume {id} 继续"),
+            _ => {}
         }
     }
     code
@@ -319,8 +392,10 @@ pub fn usage_text() -> &'static str {
                 [--audio 音频地址 | --audio-only] [--paused | --wait] [--json]
   sluicectl list [--json]
   sluicectl show <编号> [--json]
-  sluicectl pause <编号> [--json]
-  sluicectl resume <编号> [--json]
+  sluicectl pause <编号|all> [--json]
+  sluicectl resume <编号|all> [--json]
+  sluicectl probe <地址> [--json]
+  sluicectl relink <编号> <新地址> [--json]
   sluicectl rm <编号> [--delete-file] [--json]
   sluicectl limit <速度|off> [--json]
   sluicectl tune <编号> [-l 限速] [-c 连接数] [--json]
@@ -335,13 +410,14 @@ pub fn usage_text() -> &'static str {
   --audio <地址>          把这个链接里的声音合并进视频
   --audio-only            只保留声音
   --paused                只加入列表，先不开始
-  --wait                  等任务结束后再退出
+  --wait                  等任务结束或暂停后再退出
   --delete-file           移除任务时同时删除已下载的文件
   --json                  输出机器可读的 JSON
   -h, --help              显示这份帮助
 
+probe 只查看链接指向的文件，不下载；relink 给暂停或失败的任务换一个新链接。
 limit 是所有任务合计的限速；tune 只改一个任务，下载途中也能改。
-退出码：0 成功，1 失败，2 参数错误，3 后台没运行
+退出码：0 成功，1 失败，2 参数错误，3 后台没运行，4 --wait 时任务被暂停
 速度写法：字节每秒，可带 K、M、G 后缀；off 表示不限速
 "
 }

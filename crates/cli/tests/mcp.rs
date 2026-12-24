@@ -142,9 +142,15 @@ async fn mcp_initialize_list_and_tool_calls_against_fake_daemon() {
             "add_download",
             "list_downloads",
             "get_download",
+            "wait_download",
+            "probe_link",
             "pause_download",
             "resume_download",
+            "pause_all_downloads",
+            "resume_all_downloads",
             "tune_download",
+            "set_speed_limit",
+            "replace_link",
             "remove_download"
         ]
     );
@@ -451,6 +457,125 @@ async fn mcp_saves_only_in_the_download_folder_or_below() {
         assert!(!error, "{dir}: {text}");
     }
     let _ = std::fs::remove_dir(&junction);
+    mcp.finish().await;
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_refuses_what_it_does_not_understand() {
+    let home = tempfile::TempDir::new().unwrap();
+    let pipe = unique_pipe_name("mcp-args");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    let mut mcp = start_mcp(&pipe, home.path()).await;
+    mcp.handshake().await;
+    let url = "https://example.test/a.bin";
+    for (tool, arguments, named) in [
+        (
+            "add_download",
+            json!({"url": url, "directory": "C:/x"}),
+            "directory",
+        ),
+        ("list_downloads", json!({"state": "done"}), "state"),
+        (
+            "remove_download",
+            json!({"id": 1, "deleteFile": true}),
+            "deleteFile",
+        ),
+        ("tune_download", json!({"id": 1}), "speed_limit"),
+        ("tune_download", json!({"id": 1, "limit": "1M"}), "limit"),
+        (
+            "wait_download",
+            json!({"id": 1, "timeout_secs": 61}),
+            "timeout_secs",
+        ),
+        (
+            "wait_download",
+            json!({"id": 1, "timeout_secs": 0}),
+            "timeout_secs",
+        ),
+        ("set_speed_limit", json!({}), "speed_limit"),
+        (
+            "replace_link",
+            json!({"id": 1, "url": "file:///c:/a"}),
+            "http",
+        ),
+        ("probe_link", json!({"url": "file:///c:/a"}), "http"),
+    ] {
+        let (text, error) = mcp.call(tool, arguments).await;
+        assert!(error && text.contains(named), "{tool}: {text}");
+    }
+    // The names that do exist are in the answer, so the next try can be right.
+    let (text, _) = mcp
+        .call("add_download", json!({"url": url, "folder": "C:/x"}))
+        .await;
+    assert!(
+        text.contains("dir") && text.contains("audio_only"),
+        "{text}"
+    );
+    let changed = lock(&running.daemon.state)
+        .commands
+        .iter()
+        .any(|c| !matches!(c, Command::Hello { .. }));
+    assert!(!changed);
+    mcp.finish().await;
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_waits_probes_relinks_and_changes_all() {
+    let home = tempfile::TempDir::new().unwrap();
+    let pipe = unique_pipe_name("mcp-more");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    let mut mcp = start_mcp(&pipe, home.path()).await;
+    mcp.handshake().await;
+    let read = |(text, error): (String, bool)| -> Value {
+        assert!(!error, "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    {
+        let mut state = lock(&running.daemon.state);
+        for (id, task, url) in [
+            (1, TaskState::Queued, "https://example.test/a"),
+            (2, TaskState::Queued, "https://example.test/stopped"),
+            (3, TaskState::Running, "https://example.test/c"),
+        ] {
+            state.tasks.insert(id, task_view(id, task, url));
+        }
+    }
+    let done = read(mcp.call("wait_download", json!({"id": 1})).await);
+    assert_eq!(done["state"], "done");
+    let paused = read(mcp.call("wait_download", json!({"id": 2})).await);
+    assert_eq!(paused["state"], "paused");
+    let start = std::time::Instant::now();
+    let still = json!({"id": 3, "timeout_secs": 1});
+    let still = read(mcp.call("wait_download", still).await);
+    assert_eq!(still["state"], "running");
+    assert!((1..5).contains(&start.elapsed().as_secs()));
+
+    let link = "https://example.test/new?token=secret";
+    let found = read(mcp.call("probe_link", json!({"url": link})).await);
+    assert_eq!(found["file_name"], "found.bin");
+    let moved = read(
+        mcp.call("replace_link", json!({"id": 2, "url": link}))
+            .await,
+    );
+    assert_eq!(moved["state"], "queued");
+    assert_eq!(lock(&running.daemon.state).tasks[&2].url, link);
+
+    let all = read(mcp.call("pause_all_downloads", json!({})).await);
+    assert_eq!(all, json!({"changed": [2, 3], "failed": []}));
+    let all = read(mcp.call("resume_all_downloads", json!({})).await);
+    assert_eq!(all, json!({"changed": [2, 3], "failed": []}));
+
+    let limit = read(
+        mcp.call("set_speed_limit", json!({"speed_limit": "2M"}))
+            .await,
+    );
+    assert_eq!(limit["speed_limit"], 2 * 1024 * 1024);
+    let settings = lock(&running.daemon.state).settings.clone();
+    assert_eq!(settings.speed_limit, 2 * 1024 * 1024);
+    assert_eq!(settings.connections, Settings::default().connections);
     mcp.finish().await;
     running.shutdown().await;
 }

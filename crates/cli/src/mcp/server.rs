@@ -1,16 +1,21 @@
 //! MCP request handling: lifecycle, tools/list, tools/call.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 use sluice_core::protocol::{Command, Reply};
-use sluice_core::{Error, ErrorKind, NewTask, RequestSpec, Settings, Sound, TaskId, TaskView};
+use sluice_core::{
+    Error, ErrorKind, NewTask, RequestSpec, Settings, Sound, TaskId, TaskState, TaskView,
+};
 use sluice_ipc::Client;
 
+use crate::bulk::{self, Outcome};
 use crate::cli::{self, is_download_url};
 use crate::mcp::folder;
 use crate::mcp::protocol::{
-    INVALID_PARAMS, INVALID_REQUEST, Incoming, LATEST_PROTOCOL_VERSION, METHOD_NOT_FOUND,
-    NOT_INITIALIZED, SUPPORTED_PROTOCOL_VERSIONS, parse_incoming, rpc_error, rpc_result,
-    tool_error, tool_text, tools,
+    DEFAULT_WAIT_SECS, INVALID_PARAMS, INVALID_REQUEST, Incoming, LATEST_PROTOCOL_VERSION,
+    MAX_WAIT_SECS, METHOD_NOT_FOUND, NOT_INITIALIZED, SUPPORTED_PROTOCOL_VERSIONS, parse_incoming,
+    rpc_error, rpc_result, tool_error, tool_text, tools,
 };
 use crate::{backend, output};
 
@@ -181,7 +186,7 @@ impl Server {
                     "title": "Sluice",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Manage Sluice downloads: add_download, list_downloads, get_download, pause_download, resume_download, tune_download, remove_download. tune_download changes the speed limit or the connections of a running task. remove_download only deletes the file when delete_file is true."
+                "instructions": "Manage Sluice downloads. After add_download, call wait_download until the state is done, failed or paused, instead of asking again and again with get_download. When a link has expired, replace_link goes on with a new one. tune_download changes the speed limit or the connections of a running task, set_speed_limit the limit of all together. remove_download only deletes the file when delete_file is true."
             }),
         )
     }
@@ -205,20 +210,25 @@ impl Server {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let known = [
-            "add_download",
-            "list_downloads",
-            "get_download",
-            "pause_download",
-            "resume_download",
-            "tune_download",
-            "remove_download",
-        ];
-        if !known.contains(&name) {
+        let tools = tools();
+        let known = tools.as_array().into_iter().flatten();
+        let Some(tool) = known.into_iter().find(|tool| tool["name"] == name) else {
             return rpc_error(id.clone(), INVALID_PARAMS, format!("Unknown tool: {name}"));
-        }
-        if !arguments.is_object() {
+        };
+        let Some(given) = arguments.as_object() else {
             return rpc_result(id.clone(), tool_error("无法执行工具：arguments 必须是对象"));
+        };
+        // A misspelled argument that is only ignored would do something else than asked.
+        let allowed = tool["inputSchema"]["properties"].as_object();
+        let allowed: Vec<&str> = allowed.into_iter().flatten().map(|(k, _)| &**k).collect();
+        if let Some(wrong) = given.keys().find(|key| !allowed.contains(&key.as_str())) {
+            let message = if allowed.is_empty() {
+                format!("无法执行工具：不认识参数 {wrong}，这个工具没有参数")
+            } else {
+                let allowed = allowed.join(", ");
+                format!("无法执行工具：不认识参数 {wrong}，可用的参数：{allowed}")
+            };
+            return rpc_result(id.clone(), tool_error(message));
         }
         let result = match self.run_tool(name, &arguments).await {
             Ok(text) => tool_text(text),
@@ -280,19 +290,58 @@ impl Server {
                 let task = self.expect_task(Command::Add { task }).await?;
                 to_json(&task)
             }
-            "list_downloads" => match self.request(Command::List).await {
-                Ok(Reply::Tasks { tasks }) => {
-                    let tasks: Vec<TaskView> =
-                        tasks.into_iter().map(output::sanitize_task).collect();
-                    to_json(&tasks)
-                }
-                Ok(other) => Err(output::unexpected_reply(&other).message),
-                Err(error) => Err(output::user_message(&error)),
-            },
+            "list_downloads" => to_json(&self.tasks().await?),
             "get_download" => {
                 let id = task_id_arg(arguments, "id")?;
                 let task = self.expect_task(Command::Get { id }).await?;
                 to_json(&task)
+            }
+            "wait_download" => {
+                let id = task_id_arg(arguments, "id")?;
+                let secs = match arguments.get("timeout_secs") {
+                    None | Some(Value::Null) => DEFAULT_WAIT_SECS,
+                    Some(value) => value
+                        .as_u64()
+                        .filter(|secs| (1..=MAX_WAIT_SECS).contains(secs))
+                        .ok_or_else(|| {
+                            format!("无法执行工具：timeout_secs 必须是 1 到 {MAX_WAIT_SECS} 的整数")
+                        })?,
+                };
+                let deadline = Instant::now() + Duration::from_secs(secs);
+                loop {
+                    let task = self.expect_task(Command::Get { id }).await?;
+                    let ended = task.state.is_finished() || task.state == TaskState::Paused;
+                    if ended || Instant::now() >= deadline {
+                        return to_json(&task);
+                    }
+                    tokio::time::sleep(cli::WAIT_POLL).await;
+                }
+            }
+            "probe_link" => {
+                let request = RequestSpec::new(link_arg(arguments)?);
+                match self.request(Command::Probe { request }).await {
+                    Ok(Reply::Probe { info }) => to_json(&info),
+                    Ok(other) => Err(output::unexpected_reply(&other).message),
+                    Err(error) => Err(output::user_message(&error)),
+                }
+            }
+            "replace_link" => {
+                let id = task_id_arg(arguments, "id")?;
+                let request = RequestSpec::new(link_arg(arguments)?);
+                let task = self.expect_task(Command::Relink { id, request }).await?;
+                to_json(&task)
+            }
+            "pause_all_downloads" => self.change_all(bulk::to_pause).await,
+            "resume_all_downloads" => self.change_all(bulk::to_resume).await,
+            "set_speed_limit" => {
+                let limit = speed_arg(arguments)?.ok_or("无法设置限速：缺少参数 speed_limit")?;
+                let mut settings = self.settings().await?;
+                settings.speed_limit = limit;
+                match self.request(Command::SetSettings { settings }).await {
+                    Ok(Reply::Ok) => to_json(&json!({"speed_limit": limit})),
+                    Ok(other) => Err(output::unexpected_reply(&other).message),
+                    Err(error) => Err(output::user_message(&error)),
+                }
             }
             "pause_download" => {
                 let id = task_id_arg(arguments, "id")?;
@@ -311,6 +360,9 @@ impl Server {
                     Some(value) => Some(connections_arg(value)?),
                 };
                 let speed_limit = speed_arg(arguments)?;
+                if speed_limit.is_none() && connections.is_none() {
+                    return Err("无法调整任务：需要参数 speed_limit 或 connections".into());
+                }
                 let task = self
                     .expect_task(Command::Tune {
                         id,
@@ -341,6 +393,33 @@ impl Server {
         }
     }
 
+    async fn tasks(&mut self) -> Result<Vec<TaskView>, String> {
+        match self.request(Command::List).await {
+            Ok(Reply::Tasks { tasks }) => {
+                Ok(tasks.into_iter().map(output::sanitize_task).collect())
+            }
+            Ok(other) => Err(output::unexpected_reply(&other).message),
+            Err(error) => Err(output::user_message(&error)),
+        }
+    }
+
+    async fn change_all(
+        &mut self,
+        pick: fn(&[TaskView]) -> Vec<(TaskId, Command)>,
+    ) -> Result<String, String> {
+        let mut outcome = Outcome::default();
+        for (id, command) in pick(&self.tasks().await?) {
+            match self.request(command).await {
+                // Without the service the rest would fail in the same way.
+                Err(error) if error.kind == ErrorKind::Io => {
+                    return Err(output::user_message(&error));
+                }
+                reply => outcome.note(id, matches!(reply, Ok(Reply::Task { .. }))),
+            }
+        }
+        to_json(&outcome)
+    }
+
     async fn settings(&mut self) -> Result<Settings, String> {
         match self.request(Command::GetSettings).await {
             Ok(Reply::Settings { settings }) => Ok(settings),
@@ -367,6 +446,14 @@ fn string_arg<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>, St
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.as_str())),
         Some(_) => Err(format!("无法执行工具：{key} 必须是字符串")),
+    }
+}
+
+fn link_arg(arguments: &Value) -> Result<&str, String> {
+    match string_arg(arguments, "url")? {
+        Some(url) if is_download_url(url) => Ok(url),
+        Some(_) => Err("无法执行工具：url 必须是 http、https 或 ftp 的完整地址".into()),
+        None => Err("无法执行工具：缺少参数 url".into()),
     }
 }
 

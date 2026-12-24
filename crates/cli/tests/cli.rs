@@ -475,3 +475,109 @@ async fn a_relative_folder_means_the_folder_of_the_caller() {
     }
     running.shutdown().await;
 }
+
+/// Five tasks: running, queued, paused, failed and done.
+fn five_tasks(state: &mut FakeState) {
+    let broke = sluice_core::Error::new(sluice_core::ErrorKind::Network, "broke");
+    for (id, task) in [
+        (1, TaskState::Running),
+        (2, TaskState::Queued),
+        (3, TaskState::Paused),
+        (4, TaskState::Failed { error: broke }),
+        (5, TaskState::Done),
+    ] {
+        let view = task_view(id, task, "https://example.test/a?token=secret");
+        state.tasks.insert(id, view);
+    }
+    state.next_id = 5;
+}
+
+#[tokio::test]
+async fn pause_and_resume_take_all() {
+    let home = temp_home();
+    let pipe = unique_pipe_name("cli-all");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    five_tasks(&mut lock(&running.daemon.state));
+
+    let paused = run_cli(&pipe, home.path(), &["pause", "all", "--json"]).await;
+    assert_eq!(paused.code, 0, "{}", paused.stderr);
+    // The waiting one first, or it would start in the place of the running one.
+    assert_eq!(
+        parser(&paused),
+        serde_json::json!({"changed": [2, 1], "failed": []})
+    );
+    assert_eq!(lock(&running.daemon.state).tasks[&5].state, TaskState::Done);
+
+    let resumed = run_cli(&pipe, home.path(), &["resume", "all"]).await;
+    assert_eq!(resumed.code, 0, "{}", resumed.stderr);
+    assert!(
+        resumed.stdout.contains("已继续 4 个任务"),
+        "{}",
+        resumed.stdout
+    );
+    let none = run_cli(&pipe, home.path(), &["resume", "all"]).await;
+    assert_eq!(none.code, 0);
+    assert!(none.stdout.contains("已继续 0 个任务"));
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn probe_and_relink_use_the_service() {
+    let home = temp_home();
+    let pipe = unique_pipe_name("cli-relink");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    five_tasks(&mut lock(&running.daemon.state));
+
+    let link = "https://example.test/new?token=secret";
+    let probe = run_cli(&pipe, home.path(), &["probe", link]).await;
+    assert_eq!(probe.code, 0, "{}", probe.stderr);
+    assert!(probe.stdout.contains("found.bin"), "{}", probe.stdout);
+    assert!(probe.stdout.contains("2.0 KB"));
+    let probe = run_cli(&pipe, home.path(), &["probe", link, "--json"]).await;
+    assert_eq!(parser(&probe)["total"], 2048);
+    assert_eq!(lock(&running.daemon.state).tasks.len(), 5);
+
+    let relink = run_cli(&pipe, home.path(), &["relink", "4", link, "--json"]).await;
+    assert_eq!(relink.code, 0, "{}", relink.stderr);
+    assert_eq!(parser(&relink)["state"], "queued");
+    assert!(!relink.stdout.contains("secret"));
+    assert_eq!(lock(&running.daemon.state).tasks[&4].url, link);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn waiting_ends_when_the_task_is_paused() {
+    let home = temp_home();
+    let pipe = unique_pipe_name("cli-wait-paused");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    let link = "https://example.test/stopped.bin";
+    let out = run_cli(&pipe, home.path(), &["add", link, "--wait", "--json"]).await;
+    assert_eq!(out.code, 4, "{}", out.stderr);
+    assert_eq!(parser(&out)["state"], "paused");
+    let out = run_cli(&pipe, home.path(), &["add", link, "--wait"]).await;
+    assert_eq!(out.code, 4);
+    assert!(out.stderr.contains("sluicectl resume 2"), "{}", out.stderr);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn quit_does_not_start_the_program() {
+    let home = temp_home();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let cli = copy_self_as(&bin, "sluicectl.exe");
+    copy_self_as(&bin, "sluice.exe");
+    let start = std::time::Instant::now();
+    let output = tokio::process::Command::new(&cli)
+        .arg("quit")
+        .env("SLUICE_PIPE", unique_pipe_name("cli-quit-none"))
+        .env("SLUICE_HOME", home.path())
+        .env_remove("SLUICE_NO_AUTOSTART")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    // Starting it would mean waiting five seconds for its pipe.
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}

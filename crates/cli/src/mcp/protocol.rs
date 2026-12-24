@@ -17,6 +17,10 @@ pub const INVALID_PARAMS: i64 = -32602;
 /// `notifications/initialized`.
 pub const NOT_INITIALIZED: i64 = -32002;
 
+/// How long `wait_download` waits. Clients give up on a call after about a minute.
+pub const DEFAULT_WAIT_SECS: u64 = 30;
+pub const MAX_WAIT_SECS: u64 = 60;
+
 /// One JSON-RPC message read from stdin.
 pub struct Incoming {
     pub id: Option<Value>,
@@ -158,6 +162,35 @@ pub fn tools() -> Value {
             "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
         },
         {
+            "name": "wait_download",
+            "title": "Wait for download",
+            "description": "Wait until a download is done, failed or paused, and give its state. Also answers when the time is up; call it again to keep waiting.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": task_id(),
+                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "default": DEFAULT_WAIT_SECS, "description": "Seconds to wait at most."}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "probe_link",
+            "title": "Look at a link",
+            "description": "Find the name, size and type of the file behind a link without downloading it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "http://, https:// or ftp:// address."}
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        },
+        {
             "name": "pause_download",
             "title": "Pause download",
             "description": "Pause a download task. It can be resumed later.",
@@ -182,6 +215,28 @@ pub fn tools() -> Value {
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
         },
         {
+            "name": "pause_all_downloads",
+            "title": "Pause all downloads",
+            "description": "Pause every download that runs or waits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "resume_all_downloads",
+            "title": "Resume all downloads",
+            "description": "Resume every paused or failed download.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+        },
+        {
             "name": "tune_download",
             "title": "Tune download",
             "description": "Change the speed limit or the number of connections of one task, also while it is downloading.",
@@ -196,6 +251,35 @@ pub fn tools() -> Value {
                 "additionalProperties": false
             },
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "set_speed_limit",
+            "title": "Set the total speed limit",
+            "description": "Set the speed limit for all downloads together. Use tune_download for one task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "speed_limit": {"type": ["integer", "string"], "description": "Bytes per second, or text such as 500k, 2M or off."}
+                },
+                "required": ["speed_limit"],
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        },
+        {
+            "name": "replace_link",
+            "title": "Replace the link",
+            "description": "Give a paused or failed task a new link to the same file, for example when the old one has expired. What is already downloaded is kept, and the download goes on.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": task_id(),
+                    "url": {"type": "string", "description": "New http://, https:// or ftp:// address."}
+                },
+                "required": ["id", "url"],
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}
         },
         {
             "name": "remove_download",

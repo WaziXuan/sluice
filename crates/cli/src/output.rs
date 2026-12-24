@@ -1,7 +1,7 @@
 //! Output helpers: sanitizing tasks and formatting them for people.
 
 use sluice_core::protocol::Reply;
-use sluice_core::{Error, ErrorKind, RequestSpec, TaskKind, TaskState, TaskView};
+use sluice_core::{Error, ErrorKind, ProbeInfo, RequestSpec, TaskKind, TaskState, TaskView};
 
 /// URL without query or fragment, safe to print or return.
 pub fn safe_url(url: &str) -> String {
@@ -164,6 +164,31 @@ pub fn task_detail(task: &TaskView) -> String {
     ));
     lines.push(format!("  文件夹：{}", task.dir.display()));
     lines.push(format!("  地址：{}", safe_url(&task.url)));
+    lines.join("\n")
+}
+
+/// Detail block for `sluicectl probe`.
+pub fn probe_detail(info: &ProbeInfo) -> String {
+    let mut lines = vec![
+        format!("名称：{}", info.file_name),
+        format!("类型：{}", kind_label(info.kind)),
+    ];
+    if let Some(kind) = &info.content_type {
+        lines.push(format!("内容类型：{kind}"));
+    }
+    let size = info.total.map_or("未知".to_string(), format_bytes);
+    lines.push(format!("大小：{size}"));
+    let resumable = if info.resumable {
+        "可以"
+    } else {
+        "不可以"
+    };
+    lines.push(format!("续传：{resumable}"));
+    for variant in &info.variants {
+        let (width, height) = variant.resolution.unwrap_or_default();
+        let kbps = variant.bandwidth / 1000;
+        lines.push(format!("清晰度：{width}x{height}，{kbps} kbit/s"));
+    }
     lines.join("\n")
 }
 
