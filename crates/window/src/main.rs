@@ -13,6 +13,7 @@ mod gpu;
 mod i18n;
 mod model;
 mod motion;
+mod place;
 mod play;
 mod plugins;
 mod png;
@@ -124,7 +125,11 @@ fn main() {
 }
 
 /// Shows the window until it is closed. `any_gpu`: not only with DirectX 12.
-fn run(opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::Result {
+fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::Result {
+    let acts = !headless || opt.live;
+    if acts && opt.mode == Mode::Main {
+        opt.saved = Some(place::Saved::load());
+    }
     let size = parse_size(
         opt.size.as_deref(),
         match opt.mode {
@@ -189,6 +194,12 @@ fn run(opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::Resu
             }
             if glass {
                 win::set_mica();
+            }
+            // Before the first frame, while the window is still hidden.
+            if let Some(area) = opt.saved.as_ref().and_then(|s| s.area) {
+                win::move_back(area);
+            } else if acts && opt.mode != Mode::Main {
+                win::move_to_corner();
             }
             Ok(Box::new(App::new(cc, opt)))
         }),

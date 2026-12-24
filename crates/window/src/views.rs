@@ -1546,6 +1546,7 @@ mod tests {
                 size: None,
                 lang: Some("en".into()),
                 updated: false,
+                saved: None,
             };
             let cc = eframe::CreationContext::_new_kittest(ctx.clone());
             let mut app = App::new(&cc, options);

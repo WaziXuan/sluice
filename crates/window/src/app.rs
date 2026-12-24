@@ -16,6 +16,7 @@ use crate::backend::{Backend, Incoming, ReplyError, Sequencer, WorkerMsg};
 use crate::batch::ProbeResult;
 use crate::i18n::Lang;
 use crate::model::{self, Filter, Op, ProxyForm, Selection, Sort};
+use crate::place::Saved;
 use crate::play::Play;
 use crate::shot::Shots;
 use crate::theme::Tone;
@@ -42,6 +43,8 @@ pub struct Options {
     pub size: Option<String>,
     pub lang: Option<String>,
     pub updated: bool,
+    /// How the main window was left; `None` when that is not to be touched.
+    pub saved: Option<Saved>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -243,6 +246,8 @@ pub struct Small {
     pub cancelling: bool,
     /// The title last given to the window.
     pub title: String,
+    /// Where the window was before it got another size: it keeps its lower right corner.
+    pub resized: Option<crate::place::Area>,
     /// Since when a finished progress window has been left alone.
     pub idle_since: Option<f64>,
 }
@@ -265,6 +270,7 @@ impl Small {
             follow: false,
             cancelling: false,
             title: String::new(),
+            resized: None,
             idle_since: None,
         }
     }
@@ -350,6 +356,8 @@ pub struct App {
     pub update_at: f64,
     /// Since when the service is away to be replaced.
     pub updating: Option<f64>,
+    /// The place of this window is to be written down when it closes.
+    keeps_place: bool,
     /// This window is the new version's, so it need not make way for another.
     pub updated: bool,
     pub backend: Option<Backend>,
@@ -414,6 +422,11 @@ impl App {
         } else {
             Settings::default()
         };
+        let keeps_place = opt.saved.is_some();
+        let saved = opt.saved.unwrap_or_default();
+        if saved.maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
         let mut app = App {
             mode: opt.mode,
             demo,
@@ -434,6 +447,7 @@ impl App {
             update: None,
             update_at: 0.0,
             updating: None,
+            keeps_place,
             updated: opt.updated,
             backend: None,
             connected: demo,
@@ -443,14 +457,14 @@ impl App {
             pending: HashMap::new(),
             view: View::List,
             section: 0,
-            categories: None,
+            categories: saved.categories,
             plugins: crate::plugins::Plugins::new(demo || opt.mode != Mode::Main),
             filter: Filter::All,
             search: String::new(),
-            sort: Sort::default(),
+            sort: saved.sort,
             selection: Selection::default(),
             pull: None,
-            details_open: true,
+            details_open: !saved.details_closed,
             details_height: 0.0,
             scroll_to: None,
             tuning: None,
@@ -1642,6 +1656,17 @@ impl eframe::App for App {
 
     /// What was only waiting for an undo or for typing to pause is done now.
     fn on_exit(&mut self) {
+        if self.keeps_place {
+            let (area, maximized) = crate::win::area_to_keep();
+            let saved = Saved {
+                area,
+                maximized,
+                sort: self.sort,
+                categories: self.categories,
+                details_closed: !self.details_open,
+            };
+            saved.save();
+        }
         if self.demo || !self.connected {
             return;
         }

@@ -236,7 +236,13 @@ impl App {
         if let Some(s) = &mut self.small {
             s.always = false;
         }
-        let [w, h] = PROGRESS_SIZE;
+        self.resize_small(ctx, PROGRESS_SIZE);
+    }
+
+    fn resize_small(&mut self, ctx: &egui::Context, [w, h]: [f32; 2]) {
+        if let Some(s) = &mut self.small {
+            s.resized = crate::win::area();
+        }
         let min = egui::ViewportCommand::MinInnerSize(vec2(400.0, 190.0));
         ctx.send_viewport_cmd(min);
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
@@ -249,6 +255,12 @@ impl App {
         let Some(s) = &mut self.small else { return };
         if self.demo {
             return;
+        }
+        if let (Some(before), Some(now)) = (s.resized, crate::win::area())
+            && before != now
+        {
+            s.resized = None;
+            crate::win::keep_corner(before);
         }
         if s.title.is_empty() && ctx.cumulative_frame_nr() > 2 {
             s.title = " ".into();
