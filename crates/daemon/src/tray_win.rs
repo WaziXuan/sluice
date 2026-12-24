@@ -8,6 +8,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use sluice_core::CaptureMode;
+
+use crate::words::t;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -267,14 +269,14 @@ fn show_menu(shared: &TrayShared, hwnd: HWND) {
             MF_STRING | MF_UNCHECKED
         }
     };
-    let open = wide("打开");
-    let pause = wide("全部暂停");
-    let resume = wide("全部继续");
-    let capture_label = wide("接管方式");
-    let ask = wide("先确认");
-    let direct = wide("直接开始");
-    let off = wide("不接管");
-    let quit = wide("退出");
+    let open = wide(t("打开", "Open"));
+    let pause = wide(t("全部暂停", "Pause all"));
+    let resume = wide(t("全部继续", "Resume all"));
+    let capture_label = wide(t("接管方式", "Browser downloads"));
+    let ask = wide(t("先确认", "Ask first"));
+    let direct = wide(t("直接开始", "Start at once"));
+    let off = wide(t("不接管", "Leave to the browser"));
+    let quit = wide(t("退出", "Quit"));
     let mut point = POINT { x: 0, y: 0 };
     // SAFETY: all handles are created and destroyed on this thread; the
     // strings outlive their use in AppendMenuW.

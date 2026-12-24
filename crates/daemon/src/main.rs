@@ -20,6 +20,7 @@ mod swap;
 mod tools;
 mod tray_win;
 mod update;
+mod words;
 
 use std::ffi::OsString;
 use std::sync::Arc;

@@ -28,7 +28,7 @@ use crate::logs::Log;
 use crate::ndm::{self, Bridge};
 use crate::questions::Questions;
 use crate::update::{Around, Updater};
-use crate::{notify, tray_win};
+use crate::{notify, tray_win, words};
 
 /// Time allowed for `manager.shutdown()` after a quit or session-end message.
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
@@ -130,6 +130,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
             Settings::default()
         }
     };
+    words::follow(&settings.language);
     let ffmpeg = crate::tools::find_ffmpeg(exe_dir.as_deref());
     log.info(&format!(
         "starting: version {}, ffmpeg {}",
@@ -607,6 +608,7 @@ impl Live {
             .store(settings.done_window, Ordering::SeqCst);
         *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = settings.capture;
         self.bridge.set(ndm::Options::from(settings));
+        words::follow(&settings.language);
         self.updater.look_again();
     }
 }
@@ -630,7 +632,10 @@ fn capture_sink(
                     "cannot take a download from the NDM extension: {}",
                     error.message
                 ));
-                notify_tray("下载没有开始", &error.message);
+                notify_tray(
+                    words::t("下载没有开始", "The download did not start"),
+                    &words::reason(&error),
+                );
             }
         });
     })
@@ -700,8 +705,9 @@ fn handle_task_event(
             if state.under_way.remove(&task.id) {
                 if !live.progress.shows(task.id) {
                     let notify = live.notify_done.load(Ordering::SeqCst);
-                    let body = format!("{}\n{}", task.file_name, error.message);
-                    notify_result("下载失败", body, log, notify);
+                    let body = format!("{}\n{}", task.file_name, words::reason(error));
+                    let title = words::t("下载失败", "Download failed");
+                    notify_result(title, body, log, notify);
                 }
             }
         }
@@ -728,7 +734,9 @@ fn mark_finished(path: &std::path::Path, log: &Arc<Log>) {
 /// Shows a balloon when a tray exists, notifications are on, and no full-screen
 /// program or quiet-hours state owns the desktop.
 fn notify_finished(file_name: &str, log: &Arc<Log>, notify_done: bool) {
-    notify_result("下载完成", format!("{file_name} 已保存"), log, notify_done);
+    let title = words::t("下载完成", "Download complete");
+    let body = format!("{file_name} {}", words::t("已保存", "is saved"));
+    notify_result(title, body, log, notify_done);
 }
 
 fn notify_result(title: &'static str, body: String, log: &Arc<Log>, notify: bool) {

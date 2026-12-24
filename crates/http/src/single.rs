@@ -53,11 +53,9 @@ pub(crate) async fn run_single(source: &Source, job: Job, ctx: JobContext) -> Re
 
     // Record ownership right after creating `.part` so a retry/resume after a
     // failure knows this task owns the file.
-    if !had_checkpoint {
-        if let Err(err) = claim_part(&ctx, job.id, total_hint).await {
-            let _ = std::fs::remove_file(&part);
-            return Err(err);
-        }
+    if !had_checkpoint && let Err(err) = claim_part(&ctx, job.id, total_hint).await {
+        let _ = std::fs::remove_file(&part);
+        return Err(err);
     }
 
     let shared = Arc::new(Shared::new(Vec::new(), total_hint, ctx.progress.clone()));

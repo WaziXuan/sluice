@@ -22,6 +22,7 @@ use crate::launcher::WindowLauncher;
 use crate::logs::Log;
 use crate::release::{Release, fetch, latest};
 use crate::swap::{self, Settled};
+use crate::words::t;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES: &str = "https://github.com/WaziXuan/sluice/releases/";
@@ -275,7 +276,9 @@ impl Updater {
             let text = format!("this is the first start of {VERSION}");
             self.0.log.info(&text);
             if automatic {
-                tell("Sluice 已自动更新", &format!("当前版本 {VERSION}")).await;
+                let title = t("Sluice 已自动更新", "Sluice was updated");
+                let body = format!("{} {VERSION}", t("当前版本", "This is version"));
+                tell(title, &body).await;
             }
             tokio::time::sleep(TRUST_AFTER).await;
         }
@@ -433,8 +436,14 @@ impl Updater {
 
     /// Says once per version that there is one. False when now is not the time.
     async fn announce(&self, release: &Release) -> bool {
-        let body = format!("新版本 {}，可以在设置里更新", release.version);
-        let shown = tell("Sluice 有新版本", &body).await;
+        let body = format!(
+            "{} {}{}",
+            t("新版本", "Version"),
+            release.version,
+            t("，可以在设置里更新", " can be installed in Settings")
+        );
+        let title = t("Sluice 有新版本", "A new version of Sluice");
+        let shown = tell(title, &body).await;
         if shown {
             let mut state = self.state();
             state.memory.told = release.version.clone();

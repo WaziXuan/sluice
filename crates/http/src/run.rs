@@ -272,11 +272,9 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
     // crash before the first periodic checkpoint can reuse our own file.
     // Propagate failure and remove the file we just created so we never leave
     // an unowned `.part` behind.
-    if is_fresh_part {
-        if let Err(err) = claim_part(&ctx, job.id, Some(total)).await {
-            let _ = std::fs::remove_file(&part);
-            return Err(err);
-        }
+    if is_fresh_part && let Err(err) = claim_part(&ctx, job.id, Some(total)).await {
+        let _ = std::fs::remove_file(&part);
+        return Err(err);
     }
 
     let shared = Arc::new(Shared::new(pieces, Some(total), ctx.progress.clone()));
