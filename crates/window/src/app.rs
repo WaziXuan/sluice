@@ -305,6 +305,8 @@ pub struct SettingsForm {
     base: Settings,
     /// The last save did not work: what is on the page is not what the service has.
     pub unsaved: bool,
+    /// When the service said that it has what is on the page.
+    pub saved_at: Option<f64>,
     /// The service has said what its settings are. Before that nothing is saved: it would
     /// put everything else back to what this window started with.
     known: bool,
@@ -315,6 +317,7 @@ impl SettingsForm {
         SettingsForm {
             base: settings.clone(),
             unsaved: false,
+            saved_at: None,
             known: false,
             draft: settings.clone(),
             proxy: match &settings.proxy {
@@ -329,9 +332,9 @@ impl SettingsForm {
 
     /// The page as the service has it. A folder that is being picked still counts.
     fn renew(&mut self, settings: &Settings) {
-        let (folder, known) = (std::mem::take(&mut self.folder), self.known);
-        *self = SettingsForm::new(settings);
-        (self.folder, self.known) = (folder, known);
+        let new = SettingsForm::new(settings);
+        let old = std::mem::replace(self, new);
+        (self.folder, self.known, self.saved_at) = (old.folder, old.known, old.saved_at);
     }
 
     /// The service has other settings now. What the user changed here stays, field by field.
@@ -1046,6 +1049,7 @@ impl App {
             (intent, Reply::Settings { settings }) => {
                 if intent == Intent::Settings {
                     self.form.unsaved = false;
+                    self.form.saved_at = Some(self.now);
                 }
                 self.on_settings(settings);
             }

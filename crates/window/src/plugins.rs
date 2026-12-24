@@ -1,6 +1,7 @@
 //! Local, opt-in prefix mappings. No executable code or plugin network access.
-use crate::{app::NewPanel, i18n::Lang, scripts::panel, theme::*, widgets::*};
-use eframe::egui::{ScrollArea, TextEdit, Ui};
+use crate::scripts::{head_row, panel, remove_button};
+use crate::{app::NewPanel, i18n::Lang, theme::*, widgets::*};
+use eframe::egui::{self, Align, Layout, ScrollArea, TextEdit, Ui};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -80,12 +81,20 @@ impl Rule {
             .then(|| format!("{}{tail}", self.to))
     }
     fn scope(&self, ui: &mut Ui, lang: Lang) {
-        ui.label(sbt(&self.id, 14.0, text()));
         for (label, value) in [
             (lang.t("匹配", "Match"), &self.from),
             (lang.t("改为", "Target"), &self.to),
         ] {
-            wrap_label(ui, &format!("{label}  {value}"), 13.0, text2());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().interact_size.y = 18.0;
+                let place = egui::vec2(48.0, 18.0);
+                let left = Layout::left_to_right(Align::Center);
+                ui.allocate_ui_with_layout(place, left, |ui| {
+                    ui.set_min_width(48.0);
+                    ui.label(txt(label, 12.0, text3()));
+                });
+                wrap_label(ui, value, 13.0, text2());
+            });
         }
     }
 }
@@ -128,7 +137,6 @@ fn read_rules(path: &Path) -> Option<(Vec<Rule>, usize)> {
 struct Entry {
     title: &'static str,
     site: &'static str,
-    color: (u32, u32),
     icon: char,
     json: &'static str,
 }
@@ -144,40 +152,27 @@ const CATALOG: [Entry; 4] = [
         title: "Sluice",
         icon: I_ACTIVE,
         site: "GitHub",
-        color: (0x1566bd, 0x83baff),
         json: EXAMPLE,
     },
     Entry {
         title: "Rust",
         icon: I_KIND_PROGRAM,
         site: "GitHub",
-        color: (0xa34b21, 0xf6a577),
         json: r#"{"id":"rust-raw","from":"https://github.com/rust-lang/rust/blob/","to":"https://raw.githubusercontent.com/rust-lang/rust/"}"#,
     },
     Entry {
         title: "GitLab",
         icon: I_CONNECTIONS,
         site: "GitLab",
-        color: (0xb45309, 0xfac467),
         json: r#"{"id":"gitlab-raw","from":"https://gitlab.com/gitlab-org/gitlab/-/blob/","to":"https://gitlab.com/gitlab-org/gitlab/-/raw/"}"#,
     },
     Entry {
         title: "GPT-2",
         icon: I_KIND_ARCHIVE,
         site: "Hugging Face",
-        color: (0x087868, 0x6cdbbc),
         json: r#"{"id":"gpt2-files","from":"https://huggingface.co/openai-community/gpt2/blob/","to":"https://huggingface.co/openai-community/gpt2/resolve/"}"#,
     },
 ];
-fn columns(width: f32) -> usize {
-    if width >= 1020. {
-        3
-    } else if width >= 560. {
-        2
-    } else {
-        1
-    }
-}
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Tab {
     #[default]
@@ -197,13 +192,15 @@ pub struct Plugins {
     broken: bool,
     save_failed: bool,
     skipped: usize,
+    /// The rule that is about to be removed; asked once.
+    removing: Option<String>,
     pub scripts: crate::scripts::Scripts,
 }
 
 impl Plugins {
-    pub(crate) fn focus_search(&self, ctx: &eframe::egui::Context) {
+    pub(crate) fn focus_search(&self, ctx: &egui::Context) {
         if !self.editing && self.tab != Tab::Mcp {
-            ctx.memory_mut(|m| m.request_focus(eframe::egui::Id::new("plugin-search")));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("plugin-search")));
         }
     }
 
@@ -238,6 +235,7 @@ impl Plugins {
             editing: false,
             bundled: false,
             save_failed: false,
+            removing: None,
             scripts: Default::default(),
         }
     }
@@ -359,37 +357,26 @@ impl Plugins {
             }
         });
         if !self.editing {
-            ui.horizontal(|ui| {
-                for (tab, title) in [
-                    (Tab::Discover, lang.t("发现", "Discover").to_owned()),
-                    (
-                        Tab::Installed,
-                        format!(
-                            "{}  {}",
-                            lang.t("已安装", "Installed"),
-                            self.rules.len() + self.scripts.list.len()
-                        ),
-                    ),
-                    (Tab::Mcp, "MCP".to_owned()),
-                ] {
-                    let on = self.tab == tab;
-                    let response = ui
-                        .selectable_label(on, sbt(title, 13., if on { accent() } else { text2() }));
-                    if response.clicked() {
-                        self.tab = tab;
-                        self.query.clear();
-                    }
-                }
-            });
-            ui.add_space(8.);
-            ui.separator();
+            let all = [Tab::Discover, Tab::Installed, Tab::Mcp];
+            let count = self.rules.len() + self.scripts.list.len();
+            let installed = match count {
+                0 => lang.t("已安装", "Installed").to_owned(),
+                n => format!("{} {n}", lang.t("已安装", "Installed")),
+            };
+            let labels = [lang.t("发现", "Discover"), &installed, "MCP"];
+            let at = all.iter().position(|t| *t == self.tab).unwrap_or(0);
+            if let Some(i) = tabs(ui, "plugin-tabs", &labels, at) {
+                self.tab = all[i];
+                self.query.clear();
+                self.removing = None;
+            }
             ui.add_space(10.);
         }
         ScrollArea::vertical()
             .id_salt(("plugin-body", self.tab, self.editing))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = eframe::egui::vec2(12., 12.);
+                ui.spacing_mut().item_spacing = egui::vec2(12., 12.);
                 if !self.editing && self.tab == Tab::Mcp {
                     mcp_ui(ui, lang);
                     return;
@@ -405,82 +392,44 @@ impl Plugins {
             self.empty(ui, lang);
             return;
         }
-        wrap_label(ui,lang.t("内置链接规则 · 每条仅适用于指定仓库，安装前可查看完整地址。","Built-in link rules · Each covers one repository. Review the addresses before installing."),13.,text2());
-        let count = columns(ui.available_width());
-        for row in entries.chunks(count) {
-            ui.columns(count, |cols| {
-                for (ui, entry) in cols.iter_mut().zip(row) {
-                    let rule = parse(entry.json).expect("validated bundled rule");
-                    let installed = self
-                        .rules
-                        .iter()
-                        .any(|r| r.id == rule.id && r.from == rule.from && r.to == rule.to);
-                    card().inner_margin(16).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 10.;
-                        ui.horizontal(|ui| {
-                            let tint = c(entry.color.0, entry.color.1);
-                            eframe::egui::Frame::new()
-                                .fill(tint.gamma_multiply(0.12))
-                                .corner_radius(9)
-                                .inner_margin(9)
-                                .show(ui, |ui| {
-                                    ui.label(ico(entry.icon, 20., tint));
-                                });
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.;
-                                ui.label(sbt(entry.title, 15., text()));
-                                ui.label(txt(entry.site, 12., text3()));
-                            });
-                        });
-                        let repo = rule
-                            .from
-                            .split('/')
-                            .skip(3)
-                            .take(2)
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        wrap_label(
-                            ui,
-                            &if lang == Lang::Zh {
-                                format!("{repo} · 文件直链")
-                            } else {
-                                format!("{repo} · Raw files")
-                            },
-                            13.,
-                            text2(),
-                        );
-                        ui.horizontal(|ui| {
-                            if icon_button(ui, I_COPY, lang.t("复制规则", "Copy JSON")).clicked()
-                            {
-                                ui.ctx().copy_text(entry.json.into());
-                            }
-                            ui.with_layout(
-                                eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
-                                |ui| {
-                                    if installed {
-                                        if button(ui, lang.t("管理", "Manage")).clicked() {
-                                            self.tab = Tab::Installed;
-                                            self.query = rule.id.clone();
-                                        }
-                                    } else if button(ui, lang.t("查看权限", "View permissions"))
-                                        .clicked()
-                                    {
-                                        self.bundled = true;
-                                        self.draft = format!(
-                                            "{:#}",
-                                            serde_json::from_str::<Value>(entry.json).unwrap()
-                                        );
-                                        self.editing = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
+        let note = lang.t(
+            "内置链接规则，每条只用于一个仓库。安装前可以查看完整地址。",
+            "Built-in link rules, each for one repository. You see the full addresses before installing.",
+        );
+        wrap_label(ui, note, 13.0, text2());
+        crate::settings::group(ui, |ui| {
+            for (i, entry) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    divider(ui);
                 }
-            });
-        }
+                self.entry_row(ui, lang, entry);
+            }
+        });
     }
+
+    fn entry_row(&mut self, ui: &mut Ui, lang: Lang, entry: &Entry) {
+        let rule = parse(entry.json).expect("validated bundled rule");
+        let same = |r: &Rule| r.id == rule.id && r.from == rule.from && r.to == rule.to;
+        let installed = self.rules.iter().any(same);
+        let repo: Vec<&str> = rule.from.split('/').skip(3).take(2).collect();
+        let what = lang.t("文件直链", "Raw files");
+        let note = format!("{} · {} · {what}", entry.site, repo.join("/"));
+        setting_row(ui, entry.icon, entry.title, &note, Tone::Gray, |ui| {
+            if installed {
+                if button(ui, lang.t("管理", "Manage")).clicked() {
+                    self.tab = Tab::Installed;
+                    self.query = rule.id.clone();
+                }
+            } else if button(ui, lang.t("查看权限", "View permissions")).clicked() {
+                self.bundled = true;
+                let json: Value = serde_json::from_str(entry.json).unwrap();
+                self.draft = format!("{json:#}");
+                self.editing = true;
+            }
+            copy_symbol(ui, lang, entry.json);
+        });
+    }
+
     fn empty(&mut self, ui: &mut Ui, lang: Lang) {
         ui.add_space(36.);
         ui.vertical_centered(|ui| {
@@ -500,25 +449,26 @@ impl Plugins {
     }
     fn body(&mut self, ui: &mut Ui, lang: Lang) {
         if self.broken {
-            wrap_label(
-                ui,
-                lang.t(
-                    "无法读取 link-rules.json，已停止加载和写入。",
-                    "Cannot read link-rules.json. Rules and edits are disabled.",
-                ),
-                13.0,
-                danger(),
+            let words = lang.t(
+                "无法读取 link-rules.json，规则已停用，文件不会被改动",
+                "Couldn't read link-rules.json. Rules are off and the file is left as it is",
             );
+            say(ui, Tone::Red, words);
             return;
         }
         if self.save_failed {
-            ui.colored_label(
-                danger(),
-                lang.t("保存失败，未改变规则。", "Save failed. Rules unchanged."),
+            let words = lang.t(
+                "无法保存，规则没有变化",
+                "Couldn't save. The rules are unchanged",
             );
+            say(ui, Tone::Red, words);
         }
         if self.skipped > 0 {
-            wrap_label(ui,lang.t("已跳过无效或重复的规则，保存更改时将移除这些条目。","Invalid or duplicate rules skipped. Saving changes will discard those entries."),13.0,warning());
+            let words = lang.t(
+                "有无效或重复的规则被跳过，下次更改规则时会从文件中去掉",
+                "Invalid or duplicate rules were skipped. They leave the file at the next change",
+            );
+            say(ui, Tone::Yellow, words);
         }
         if !self.editing {
             if self.tab == Tab::Discover {
@@ -535,18 +485,16 @@ impl Plugins {
                 found = true;
                 panel(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
+                    if head_row(ui, r.enabled, |ui| {
+                        ui.label(sbt(&r.id, 14.0, text()));
+                        ui.label(txt(lang.t("链接规则", "Link rule"), 12.0, text3()));
+                    }) {
+                        action = Some((i, false));
+                    }
                     r.scope(ui, lang);
-                    ui.horizontal_wrapped(|ui| {
-                        let label = if r.enabled {
-                            lang.t("停用", "Disable")
-                        } else {
-                            lang.t("启用", "Enable")
-                        };
-                        if button(ui, label).clicked() {
-                            action = Some((i, false))
-                        }
-                        if danger_button(ui, lang.t("移除", "Remove")).clicked() {
-                            action = Some((i, true))
+                    ui.horizontal(|ui| {
+                        if remove_button(ui, lang, &r.id, &mut self.removing) {
+                            action = Some((i, true));
                         }
                     });
                 });
@@ -579,22 +527,26 @@ impl Plugins {
                     .id_salt("rule-editor")
                     .max_height(150.0)
                     .show(ui, |ui| {
-                        ui.add(
-                            TextEdit::multiline(&mut self.draft)
-                                .code_editor()
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(5)
-                                .char_limit(4096),
-                        );
+                        let edit = TextEdit::multiline(&mut self.draft)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(5)
+                            .char_limit(4096);
+                        field(ui, edit);
                     });
             }
             if self.draft.trim().is_empty() {
                 return;
             }
             let Some(r) = parse(&self.draft) else {
-                wrap_label(ui,lang.t("需要 id、from 和 to。两个 HTTPS 前缀必须以 / 结尾，不支持通配符、端口或参数。","Use id, from and to. HTTPS prefixes must end in / with no wildcard, port or query."),13.0,warning());
+                let words = lang.t(
+                    "无法识别：需要 id、from 和 to，两个地址以 https:// 开头、以 / 结尾，不能有通配符、端口或参数",
+                    "Couldn't read it: it needs id, from and to. Both addresses start with https:// and end in /, without wildcard, port or query",
+                );
+                say(ui, Tone::Red, words);
                 return;
             };
+            ui.label(sbt(&r.id, 14.0, text()));
             r.scope(ui, lang);
             let replace = self.rules.iter().any(|old| old.id == r.id);
             if self
@@ -603,10 +555,11 @@ impl Plugins {
                 .any(|old| old.from == r.from && old.id != r.id)
                 || (!replace && self.rules.len() >= LIMIT)
             {
-                ui.label(lang.t(
-                    "来源前缀重复或已达 32 条上限。",
-                    "Duplicate source prefix or 32-rule limit reached.",
-                ));
+                let words = lang.t(
+                    "无法安装：已有规则匹配同样的地址，或者已经有 32 条规则",
+                    "Couldn't install: another rule matches the same address, or there are 32 rules already",
+                );
+                say(ui, Tone::Red, words);
                 return;
             }
             wrap_label(ui,lang.t("应用后，Sluice 会将剩余路径发送至目标站点，丢弃参数、片段、登录信息和来源页。请核对目标。","On Apply, Sluice sends the remaining path to the target, dropping queries, fragments, sign-in and referrer. Check the destination."),13.0,text2());
@@ -630,7 +583,7 @@ impl Plugins {
         });
     }
 
-    pub fn suggest(&self, ui: &mut Ui, p: &mut NewPanel, lang: Lang, enter: bool) -> bool {
+    pub fn suggest(&self, ui: &mut Ui, p: &mut NewPanel, lang: Lang) -> bool {
         let link = p.links.trim();
         let Some((r, url)) = self
             .rules
@@ -653,7 +606,7 @@ impl Plugins {
                 "Apply and clear sign-in and referrer",
             ),
         );
-        let apply = response.clicked() || (enter && response.has_focus());
+        let apply = response.clicked();
         if apply {
             apply_url(p, url)
         }
@@ -667,14 +620,7 @@ fn apply_url(p: &mut NewPanel, url: String) {
     p.user.clear();
     p.password.clear();
     p.referer.clear();
-    p.probe_seq = None;
-    p.probe = None;
-    p.probe_error = None;
-    p.probed.clear();
-    p.variant = None;
-    if !p.name_edited {
-        p.file_name.clear()
-    }
+    p.link_changed();
 }
 
 fn mcp_config(path: &Path) -> String {
@@ -682,6 +628,35 @@ fn mcp_config(path: &Path) -> String {
         "{:#}",
         json!({"mcpServers":{"sluice":{"command":path.to_string_lossy(),"args":["mcp"]}}})
     )
+}
+
+/// Whether this was copied a moment ago, so that its button can say so.
+fn copied(ui: &Ui, id: egui::Id) -> bool {
+    let now = ui.input(|i| i.time);
+    let at: Option<f64> = ui.data(|d| d.get_temp(id));
+    let left = at.map_or(0.0, |at| at + 1.5 - now);
+    if left > 0.0 {
+        crate::app::wake(ui.ctx(), left);
+    }
+    left > 0.0
+}
+
+fn copy(ui: &Ui, id: egui::Id, what: &str) {
+    let now = ui.input(|i| i.time);
+    ui.data_mut(|d| d.insert_temp(id, now));
+    ui.ctx().copy_text(what.to_owned());
+}
+
+fn copy_symbol(ui: &mut Ui, lang: Lang, what: &str) {
+    let id = egui::Id::new(("copied", what));
+    let (icon, tip) = if copied(ui, id) {
+        (I_CHECK, lang.t("已复制", "Copied"))
+    } else {
+        (I_COPY, lang.t("复制规则", "Copy JSON"))
+    };
+    if icon_button(ui, icon, tip).clicked() {
+        copy(ui, id, what);
+    }
 }
 
 pub fn mcp_ui(ui: &mut Ui, lang: Lang) {
@@ -694,24 +669,37 @@ pub fn mcp_ui(ui: &mut Ui, lang: Lang) {
         ));
         wrap_label(ui,lang.t("客户端按需启动本地 stdio 服务，无需打开监听端口。将以下配置合并到支持 mcpServers 的客户端。","The client starts the local stdio server on demand. No listening port is required. Merge this into a client supporting mcpServers."),13.0,text2());
         let Ok(exe) = std::env::current_exe() else {
-            ui.label(lang.t("无法定位程序", "Cannot locate executable"));
-            return;
+            let words = lang.t("无法定位程序", "Couldn't find where Sluice is installed");
+            return say(ui, Tone::Red, words);
         };
         let path = exe.with_file_name("sluicectl.exe");
         let config = mcp_config(&path);
-        wrap_label(ui, &config, 13.0, text());
+        egui::Frame::new()
+            .fill(raised())
+            .corner_radius(6)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let code = egui::RichText::new(&config).monospace().color(text());
+                ui.add(egui::Label::new(code).wrap());
+            });
         if path.is_file() {
-            if button(ui, lang.t("复制 MCP 配置", "Copy MCP config")).clicked() {
-                ui.ctx().copy_text(config)
+            let id = egui::Id::new("copied-mcp");
+            let done = copied(ui, id);
+            let (icon, label) = if done {
+                (I_CHECK, lang.t("已复制", "Copied"))
+            } else {
+                (I_COPY, lang.t("复制配置", "Copy"))
+            };
+            if ico_button(ui, icon, label).clicked() {
+                copy(ui, id, &config);
             }
         } else {
-            ui.colored_label(
-                warning(),
-                lang.t(
-                    "未找到同目录的 sluicectl.exe",
-                    "Missing sluicectl.exe beside the app",
-                ),
+            let words = lang.t(
+                "无法使用：Sluice 旁边没有 sluicectl.exe",
+                "Couldn't set it up: sluicectl.exe is missing beside Sluice",
             );
+            say(ui, Tone::Red, words);
         }
     });
     panel(ui, |ui| {
@@ -727,7 +715,11 @@ pub fn mcp_ui(ui: &mut Ui, lang: Lang) {
             13.0,
             text2(),
         );
-        wrap_label(ui,lang.t("只连接可信客户端。它可以查看和管理任务，移除时还能删除下载的文件。","Use trusted clients only. They can inspect and manage tasks, including deleting downloaded files."),13.0,warning());
+        let words = lang.t(
+            "只连接你信任的客户端：它能查看和管理任务，移除任务时还能删除已下载的文件",
+            "Connect only clients you trust: they can see and manage downloads, and delete files when removing one",
+        );
+        say(ui, Tone::Yellow, words);
     });
 }
 #[cfg(test)]
@@ -783,9 +775,6 @@ mod tests {
             assert!(entry.matches(&entry.title.to_lowercase()));
             assert!(!entry.matches("no-such-plugin"));
         }
-        assert_eq!(columns(520.), 1);
-        assert_eq!(columns(856.), 2);
-        assert_eq!(columns(1190.), 3);
     }
     #[test]
     fn disabled_rule_stays_disabled_after_approval() {
@@ -848,7 +837,7 @@ mod tests {
                 }
                 let out = ctx.run_ui(input, |ui| {
                     if dialog {
-                        plugins.suggest(ui, &mut panel, Lang::En, false);
+                        plugins.suggest(ui, &mut panel, Lang::En);
                     } else {
                         plugins.ui(ui, Lang::En);
                     }

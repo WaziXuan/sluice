@@ -145,6 +145,10 @@ texts! {
     // New download
     link_hint: "粘贴一个或多个链接", "Paste one or more links";
     link_kinds: "支持 http、https、ftp 和 m3u8 视频。", "Works with http, https, ftp and m3u8 video.";
+    act_add_scheme: "加上 https", "Add https";
+    err_offline: "无法添加：后台没有运行", "Couldn't add: the background service isn't running";
+    act_review_links: "逐个查看…", "Review each…";
+    act_open_batch: "批量添加…", "Batch add…";
     link_invalid: "无法添加：链接需要以 http、https 或 ftp 开头", "Couldn't add: links must start with http, https or ftp";
     file_name: "文件名", "File name";
     auto_name: "自动", "Automatic";
@@ -183,6 +187,10 @@ texts! {
     link_replaced: "已更换链接，继续下载", "Link replaced. Download continues";
     nothing_to_clear: "没有已完成的任务", "No completed downloads";
     // Errors of the window itself
+    act_collapse: "收起", "Hide";
+    saved_now: "已保存", "Saved";
+    not_saved: "还没有保存", "Not saved";
+    proxy_empty: "还没有生效：填写地址和端口后才使用，例如 127.0.0.1:2048", "Not in use yet. Enter an address and port, for example 127.0.0.1:2048";
     err_save: "无法保存设置", "Couldn't save the settings";
     err_open: "无法打开文件：文件已被移动或删除", "Couldn't open the file: it was moved or deleted";
     err_remove: "无法移除任务", "Couldn't remove the download";
@@ -314,6 +322,7 @@ impl Lang {
     pub fn download_many(self, n: usize) -> String {
         match self {
             Lang::Zh => format!("下载 {n} 个文件"),
+            Lang::En if n == 1 => "Download 1 file".into(),
             Lang::En => format!("Download {n} files"),
         }
     }
@@ -342,6 +351,20 @@ impl Lang {
         }
     }
 
+    /// What in the link field is not a link.
+    pub fn bad_link(self, word: &str) -> String {
+        let mut short: String = word.chars().take(48).collect();
+        if short.len() < word.len() {
+            short.push('…');
+        }
+        match self {
+            Lang::Zh => format!("无法识别“{short}”：链接以 http://、https:// 或 ftp:// 开头"),
+            Lang::En => {
+                format!("Couldn't read “{short}”: links start with http://, https:// or ftp://")
+            }
+        }
+    }
+
     pub fn many_links(self, n: usize) -> String {
         match self {
             Lang::Zh => format!("{n} 个链接，文件名自动获取。"),
@@ -353,6 +376,13 @@ impl Lang {
         match self {
             Lang::Zh => format!("有新版本 {version}"),
             Lang::En => format!("Version {version} is available"),
+        }
+    }
+
+    pub fn update_from(self, version: &str) -> String {
+        match self {
+            Lang::Zh => format!("现在是 {version}"),
+            Lang::En => format!("You have {version}"),
         }
     }
 
@@ -422,6 +452,13 @@ impl Lang {
         match self {
             Lang::Zh => format!("{reason}。仍然可以尝试下载。"),
             Lang::En => format!("{reason}. You can still try to download."),
+        }
+    }
+
+    pub fn and_more(self, n: usize) -> String {
+        match self {
+            Lang::Zh => format!("以及另外 {n} 个文件"),
+            Lang::En => format!("and {n} more"),
         }
     }
 

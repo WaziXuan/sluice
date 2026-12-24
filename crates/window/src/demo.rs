@@ -102,6 +102,12 @@ pub fn demo_answer(command: &Command) -> Reply {
         Command::Plugins => Reply::Plugins {
             plugins: vec![plugin],
         },
+        Command::InspectPlugin { source } => Reply::Plugin {
+            plugin: Box::new(PluginView {
+                source: source.clone(),
+                ..plugin
+            }),
+        },
         _ => Reply::Plugin {
             plugin: Box::new(plugin),
         },

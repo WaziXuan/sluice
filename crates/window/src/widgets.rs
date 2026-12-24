@@ -181,12 +181,7 @@ pub fn setting_row(
                     }
                     ui.label(sbt(title, 13.0, text()));
                     if !note.is_empty() {
-                        let color = if tone == Tone::Gray {
-                            text3()
-                        } else {
-                            tone.solid()
-                        };
-                        wrap_label(ui, note, 12.0, color);
+                        say(ui, tone, note);
                     }
                 });
                 let used = ui
@@ -227,14 +222,52 @@ pub fn dialog(
         .corner_radius(8)
         .inner_margin(Margin::same(24))
         .shadow(modal_shadow());
-    let width = width.min(ctx.content_rect().width() - 80.0);
-    egui::Modal::new(Id::new(id))
+    let screen = ctx.content_rect().size();
+    let width = width.min(screen.x - 80.0);
+    let id = Id::new(id);
+    let pass = ctx.cumulative_pass_nr();
+    let last: Option<Held> = ctx.data(|d| d.get_temp(id.with("held")));
+    let mut held = last
+        .filter(|h| h.pass + 1 >= pass && h.screen == screen)
+        .unwrap_or(Held {
+            pass,
+            left: 4,
+            screen,
+            top: 0.0,
+            height: last.map_or(300.0, |h| h.height),
+        });
+    if held.left > 0 {
+        held.top = (screen.y - held.height) / 2.0;
+    }
+    held.top = held.top.min(screen.y - held.height - 16.0).max(16.0);
+    let top = vec2(0.0, held.top);
+    let shown = egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, top))
         .frame(frame)
         .backdrop_color(Color32::from_black_alpha(if is_dark() { 150 } else { 70 }))
         .show(ctx, |ui| {
             ui.set_width(width);
             add(ui);
-        })
+        });
+    let height = shown.response.rect.height();
+    if held.left > 0 || height != held.height {
+        ctx.request_repaint();
+    }
+    (held.pass, held.height, held.left) = (pass, height, held.left.saturating_sub(1));
+    ctx.data_mut(|d| d.insert_temp(id.with("held"), held));
+    shown
+}
+
+/// Where an open dialog is. It opens in the middle and then keeps its upper edge, so that
+/// the field that is typed into stays where it is when a line appears below.
+#[derive(Clone, Copy)]
+struct Held {
+    pass: u64,
+    /// Frames in which its height is still being found out.
+    left: u8,
+    screen: egui::Vec2,
+    top: f32,
+    height: f32,
 }
 
 /// Label in a fixed column, controls to its right.
@@ -746,6 +779,71 @@ pub fn tick(p: &egui::Painter, at: egui::Pos2, shown: f32) {
     let color = on_accent().gamma_multiply(shown);
     let font = FontId::new(14.0, icons());
     p.text(at, Align2::CENTER_CENTER, I_CHECK, font, color);
+}
+
+/// A sentence below something. When it needs a look, the colour is on its symbol only.
+pub fn say(ui: &mut Ui, tone: Tone, words: &str) {
+    let icon = match tone {
+        Tone::Gray => return wrap_label(ui, words, 12.0, text3()),
+        Tone::Red => I_FAILED,
+        Tone::Yellow => I_WARN,
+        _ => I_CHECK,
+    };
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().interact_size.y = 0.0;
+        let (r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
+        let font = FontId::new(14.0, icons());
+        let p = ui.painter();
+        p.text(r.center(), Align2::CENTER_CENTER, icon, font, tone.solid());
+        wrap_label(ui, words, 12.0, text2());
+    });
+}
+
+/// Parts of a page side by side, the chosen one underlined. Returns the newly picked one.
+pub fn tabs(ui: &mut Ui, id: &str, labels: &[&str], sel: usize) -> Option<usize> {
+    let (mut under, mut hit) = (None, None);
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, label) in labels.iter().enumerate() {
+            let bold = FontId::new(13.0, semibold());
+            let (font, color) = if i == sel {
+                (bold.clone(), text())
+            } else {
+                (plain(13.0), text2())
+            };
+            let lay = |font| {
+                let p = ui.painter();
+                p.layout_no_wrap((*label).to_owned(), font, color)
+            };
+            // Room for the bold text, so that nothing moves when another one is chosen.
+            let (g, room) = (lay(font), lay(bold).size().x.ceil() + 20.0);
+            let (r, resp) = ui.allocate_exact_size(vec2(room, 36.0), Sense::click());
+            let p = ui.painter();
+            if resp.has_focus() {
+                focus_ring(p, r.shrink(1.0), 6);
+            } else if resp.hovered() {
+                p.rect_filled(r.shrink2(vec2(0.0, 3.0)), 6, hover());
+            }
+            p.galley(r.center() - g.size() / 2.0, g, color);
+            if i == sel {
+                under = Some(r);
+            }
+            if hand(resp).clicked() && i != sel {
+                hit = Some(i);
+            }
+        }
+    });
+    let y = row.response.rect.bottom();
+    let line = ui.max_rect().x_range();
+    ui.painter().hline(line, y, Stroke::new(1.0, border()));
+    if let Some(r) = under {
+        let place = [r.left() + 10.0, r.right() - 10.0];
+        let [a, b] = glide(ui.ctx(), Id::new((id, "line")), place, 0.2, false);
+        let line = Rect::from_min_max(egui::pos2(a, y - 1.5), egui::pos2(b, y + 0.5));
+        ui.painter().rect_filled(line, 1, accent());
+    }
+    hit
 }
 
 pub fn count_chip_width(ui: &Ui, label: &str) -> f32 {

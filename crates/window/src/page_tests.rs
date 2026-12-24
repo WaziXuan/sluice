@@ -1,6 +1,6 @@
 //! Settings and dialogs when answers come late, in another order, or not at all.
 
-use super::tests::main_window;
+use super::tests::{main_window, press};
 use super::*;
 use sluice_core::CaptureMode;
 
@@ -204,4 +204,94 @@ fn a_change_before_the_service_has_answered_does_not_reset_the_rest() {
     let s = &sent[0].1;
     assert_eq!((s.connections, s.server_date), (3, true));
     assert_eq!(s.user_agent, "mine");
+}
+
+/// One frame of the window with these keys.
+fn frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) {
+    let size = egui::vec2(1120.0, 740.0);
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run_ui(input, |ui| {
+        app.handle_keys(ui.ctx());
+        app.main_ui(ui);
+    });
+}
+
+fn added(from: &Receiver<WorkerMsg>) -> Vec<NewTask> {
+    let adds = asked(from).into_iter().filter_map(|(_, c)| match c {
+        Command::Add { task } => Some(task),
+        _ => None,
+    });
+    adds.collect()
+}
+
+#[test]
+fn enter_right_after_typing_adds_that_link_and_nothing_of_the_last_one() {
+    for plugin in [false, true] {
+        let (ctx, mut app, from) = main_window(vec![]);
+        app.connected = true;
+        app.open_new("https://a.test/s/x");
+        for _ in 0..4 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let p = app.new_panel.as_mut().unwrap();
+        if plugin {
+            let url = p.links.clone();
+            let found = match crate::demo::demo_answer(&Command::Resolve { url }) {
+                Reply::Resolved { found } => found,
+                other => panic!("{other:?}"),
+            };
+            p.plugin.picked = vec![true; found.as_ref().unwrap().files.len()];
+            p.plugin.found = found;
+        } else {
+            p.probe_seq = Some(1);
+            app.on_probe(1, Ok(crate::demo::demo_probe("old-name.mp4")));
+            app.new_panel.as_mut().unwrap().variant = Some("v2".into());
+        }
+        // Everything in one frame: the slowest computer.
+        let typed = vec![
+            press(Key::End),
+            egui::Event::Text("yz".into()),
+            press(Key::Enter),
+        ];
+        frame(&ctx, &mut app, typed);
+        let tasks = added(&from);
+        assert_eq!(tasks.len(), 1, "plugin: {plugin}");
+        assert_eq!(tasks[0].request.url, "https://a.test/s/xyz");
+        assert_eq!((&tasks[0].file_name, &tasks[0].variant), (&None, &None));
+        assert!(app.new_panel.is_none());
+        frame(&ctx, &mut app, vec![press(Key::Enter)]);
+        assert!(added(&from).is_empty(), "once is enough");
+    }
+}
+
+#[test]
+fn enter_on_a_button_presses_that_button() {
+    let (ctx, mut app, from) = main_window(vec![]);
+    app.connected = true;
+    app.open_new("https://a.test/x");
+    for _ in 0..4 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let mut left = false;
+    for _ in 0..12 {
+        frame(&ctx, &mut app, vec![press(Key::Tab)]);
+        left |= !ctx.text_edit_focused();
+        if app.new_panel.is_none() {
+            break;
+        }
+        // The first stop that is not a field is the button for the folder; its dialog must
+        // not open here, so it only counts that nothing is added.
+        if left {
+            break;
+        }
+    }
+    assert!(left, "Tab reaches a button");
+    let p = app.new_panel.as_mut().unwrap();
+    p.folder = FolderPick(Some(std::sync::mpsc::channel().1));
+    frame(&ctx, &mut app, vec![press(Key::Enter)]);
+    assert!(added(&from).is_empty() && app.new_panel.is_some());
 }
