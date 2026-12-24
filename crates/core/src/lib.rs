@@ -7,6 +7,7 @@ pub mod error;
 pub mod headers;
 pub mod limiter;
 pub mod logo;
+pub mod names;
 pub mod protocol;
 pub mod regrow;
 pub mod types;
