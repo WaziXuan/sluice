@@ -200,11 +200,11 @@ export function badgeCounts(summaries, pageEntries = 0) {
 /** Single badge priority: awaiting > attention > active > page > empty. */
 export function computeBadge({ awaiting = 0, attention = 0, active = 0, pageEntries = 0 } = {}) {
   const fmt = (n) => (n > 99 ? '99+' : String(n));
-  if (awaiting > 0) return { kind: 'awaiting', count: awaiting, text: fmt(awaiting), color: '#8A4B00', titleKey: 'taskBadgeAwaiting' };
+  if (awaiting > 0) return { kind: 'awaiting', count: awaiting, text: fmt(awaiting), color: '#8C530A', titleKey: 'taskBadgeAwaiting' };
   if (attention > 0) return { kind: 'attention', count: attention, text: fmt(attention), color: '#9E2E2B', titleKey: 'taskBadgeAttention' };
   if (active > 0) return { kind: 'active', count: active, text: fmt(active), color: '#0F6256', titleKey: 'taskBadgeActive' };
-  if (pageEntries > 0) return { kind: 'page', count: pageEntries, text: fmt(pageEntries), color: '#1F6F63', titleKey: 'taskBadgePage' };
-  return { kind: 'empty', count: 0, text: '', color: '#1F6F63', titleKey: 'actionTitle' };
+  if (pageEntries > 0) return { kind: 'page', count: pageEntries, text: fmt(pageEntries), color: '#0F6256', titleKey: 'taskBadgePage' };
+  return { kind: 'empty', count: 0, text: '', color: '#0F6256', titleKey: 'actionTitle' };
 }
 
 /** Only the extension's own popup/popup.html (never content scripts or welcome page) passes. */
@@ -264,6 +264,10 @@ export function createTaskStore({
   let actionsSupported = true;
   let lastConnected = true;
   let recentReceipt = null;
+  // Which question the shown state of a task answers. An answer to an earlier one may come
+  // later, and must not bring an old state back.
+  let questions = 0;
+  const answeredBy = new Map();
 
   const serialize = (fn) => {
     const next = chain.then(fn, fn);
@@ -484,8 +488,13 @@ export function createTaskStore({
     return actionsSupported && tasks.some((t) => POLL_STATES.has(t.state));
   }
 
+  // Two answers can overtake each other on their way to the popup; the later stamp is the
+  // newer state. Taken from the clock, so that it also grows when the worker restarts.
+  let lastStamp = 0;
+
   function viewResult(tasks, connected) {
-    return { tasks, connected, summariesSupported, actionsSupported, hasPollable: isPollable(tasks) };
+    lastStamp = Math.max(lastStamp + 1, Date.now());
+    return { stamp: lastStamp, tasks, connected, summariesSupported, actionsSupported, hasPollable: isPollable(tasks) };
   }
 
   async function status() {
@@ -501,15 +510,18 @@ export function createTaskStore({
   async function refreshAll() {
     const snapshot = await serialize(async () => {
       const { profileId, items } = await loadRawState(false);
-      return { items: validItemsForProfile(items, profileId) };
+      const valid = validItemsForProfile(items, profileId);
+      // Stamped while it holds, not after something else had its turn.
+      return { items: valid, empty: valid.length ? null : viewResult([], lastConnected) };
     });
-    if (snapshot.items.length === 0) return viewResult([], lastConnected);
+    if (snapshot.empty) return snapshot.empty;
 
     const targets = orderSummaries(
       snapshot.items.map((it) => ({ ...it, state: it.summary.state })),
     ).slice(0, MAX_ACTIVE_BATCH);
     const updates = new Map();
     const missing = new Set();
+    const question = questions += 1;
     let connected = true;
 
     if (summariesSupported) {
@@ -549,15 +561,28 @@ export function createTaskStore({
     }
 
     lastConnected = connected;
-    if (!connected) return viewResult(publicOrdered(snapshot.items), false);
+    if (!connected) {
+      // Read again: something may have been done while no answer came.
+      return serialize(async () => {
+        const { profileId, items } = await loadRawState(false);
+        return viewResult(publicOrdered(validItemsForProfile(items, profileId)), false);
+      });
+    }
 
-    const merged = await serialize(async () => {
+    return serialize(async () => {
       const { profileId, items } = await loadRawState(false);
       const valid = validItemsForProfile(items, profileId);
       const ts = now();
       const next = [];
       for (const item of valid) {
-        if (missing.has(item.ref)) continue;
+        if (question < (answeredBy.get(item.ref) ?? 0)) {
+          next.push(item);
+          continue;
+        }
+        if (missing.has(item.ref)) {
+          answeredBy.delete(item.ref);
+          continue;
+        }
         const fresh = updates.get(item.ref);
         if (!fresh) {
           // A persisted in-flight action with no live result (e.g. worker restart) becomes unknown.
@@ -574,6 +599,7 @@ export function createTaskStore({
           next.push(item);
           continue;
         }
+        answeredBy.set(item.ref, question);
         const rev = revOf(item);
         const projected = toTaskSummary(fresh, item.ref, rev);
         let actionDecision = item.actionDecision;
@@ -599,9 +625,8 @@ export function createTaskStore({
       }
       const saved = await saveItems(next);
       emitChange(saved);
-      return saved;
+      return viewResult(publicOrdered(saved), true);
     });
-    return viewResult(publicOrdered(merged), true);
   }
 
   // Validates an action against the stored summary; returns the item to send or an error result.
@@ -654,6 +679,7 @@ export function createTaskStore({
     if (prepared.error) return prepared.error;
     const { item } = prepared;
     activeActionRefs.add(item.ref);
+    const question = questions += 1;
 
     try {
       const res = await sendFrame({ cmd: 'task_action', id: item.id, ref: item.ref, action });
@@ -666,6 +692,8 @@ export function createTaskStore({
         const current = valid[idx];
         const ts = now();
         const rev = revOf(current);
+        const newest = question > (answeredBy.get(ref) ?? 0);
+        if (newest) answeredBy.set(ref, question);
         const guard = action === 'confirm' ? 'confirm' : 'cancel';
 
         const markUnknown = async (decision, outcome) => {
@@ -706,7 +734,7 @@ export function createTaskStore({
           return { ok: false, outcome: 'stale', summary };
         }
         if (msg.reply === 'summary' && msg.summary) {
-          const nextSummary = toTaskSummary(msg.summary, ref, rev);
+          const nextSummary = newest ? toTaskSummary(msg.summary, ref, rev) : current.summary;
           let actionDecision = current.actionDecision;
           if (action === 'confirm' && ['ok', 'stale', 'already_done'].includes(msg.outcome)) {
             actionDecision = 'confirm_done';
