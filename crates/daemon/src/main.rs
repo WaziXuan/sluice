@@ -6,6 +6,8 @@ mod args;
 mod awake;
 mod daemon;
 mod factory;
+#[cfg(test)]
+mod factory_tests;
 mod hand_over;
 mod host_file;
 mod journal;
