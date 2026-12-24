@@ -1,7 +1,6 @@
 //! Keeps playlists from the internet away from this computer and the home network.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
-
+use sluice_core::local::{is_local_ip, is_local_name};
 use sluice_core::{Error, ErrorKind, Result};
 use url::{Host, Url};
 
@@ -21,8 +20,8 @@ pub(crate) fn check(from: &Url, to: &Url) -> Result<()> {
 /// leads to a private address.
 fn is_local_address(url: &Url) -> bool {
     match url.host() {
-        Some(Host::Ipv4(ip)) => is_local_v4(ip),
-        Some(Host::Ipv6(ip)) => is_local_v6(ip),
+        Some(Host::Ipv4(ip)) => is_local_ip(ip.into()),
+        Some(Host::Ipv6(ip)) => is_local_ip(ip.into()),
         Some(Host::Domain(name)) => {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
             name == "localhost" || name.ends_with(".localhost")
@@ -31,33 +30,9 @@ fn is_local_address(url: &Url) -> bool {
     }
 }
 
-fn is_local_v4(ip: Ipv4Addr) -> bool {
-    let [first, second, ..] = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || first == 0
-        || ip.is_broadcast()
-        // 100.64.0.0/10: carriers and Tailscale.
-        || (first == 100 && second & 0xc0 == 64)
-}
-
-fn is_local_v6(ip: Ipv6Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
-        || ip.to_ipv4_mapped().is_some_and(is_local_v4)
-}
-
 /// Names that only exist at home, such as `nas` or `nas.lan`.
 fn has_home_name(url: &Url) -> bool {
-    let Some(Host::Domain(name)) = url.host() else {
-        return false;
-    };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    let endings = [".local", ".lan", ".internal", ".home.arpa"];
-    !name.contains('.') || endings.iter().any(|end| name.ends_with(end))
+    matches!(url.host(), Some(Host::Domain(name)) if is_local_name(name))
 }
 
 #[cfg(test)]

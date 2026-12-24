@@ -8,7 +8,7 @@ fn is_local_v4(ip: Ipv4Addr) -> bool {
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
-        || ip.is_unspecified()
+        || ip.octets()[0] == 0
         || ip.is_broadcast()
         // 100.64.0.0/10: carriers and Tailscale.
         || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)

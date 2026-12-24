@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use sluice_core::error::PIECES_MISSING;
 use sluice_core::{Category, Error, ErrorKind, TaskId, TaskState, TaskView};
 
 use crate::i18n::Lang;
@@ -474,6 +475,8 @@ pub fn recovery_hint(lang: Lang, err: &Error) -> RecoveryHint {
                 RecoveryStep::SignIn
             }
         }
+        // The rest of the video is there, so only the missing pieces are asked for again.
+        ErrorKind::NotFound if err.message.starts_with(PIECES_MISSING) => RecoveryStep::Retry,
         ErrorKind::NotFound => RecoveryStep::FetchNewLink,
         _ => RecoveryStep::Retry,
     };
@@ -508,11 +511,23 @@ pub fn space_ops(selected: &[(TaskId, &TaskState)]) -> Vec<(TaskId, Op)> {
 /// ffmpeg is needed and not there. The engine says so in words of its own; this is the one
 /// place that knows them.
 fn ffmpeg_missing(err: &Error) -> bool {
-    err.message.contains("需要 ffmpeg") || err.message.contains("无法启动 ffmpeg")
+    err.is_needs_ffmpeg()
+        || err.message.contains("需要 ffmpeg")
+        || err.message.contains("无法启动 ffmpeg")
 }
 
 /// Why a task failed. Unlike an answer of the service, "not found" is about its file.
 pub fn failure_text(lang: Lang, err: &Error) -> String {
+    if let Some(count) = err.message.strip_prefix(PIECES_MISSING) {
+        return match lang {
+            Lang::Zh => err.message.clone(),
+            Lang::En => {
+                let number = |c: &char| c.is_ascii_digit();
+                let count: String = count.chars().take_while(number).collect();
+                format!("Couldn't download all of it: the server lacks {count} pieces")
+            }
+        };
+    }
     let gone = err.kind == ErrorKind::NotFound && err.status.is_none();
     let err = if gone {
         &err.clone().with_status(404)
@@ -1164,7 +1179,16 @@ mod tests {
                 "代理",
                 OpenProxySettings,
             ),
-            // As crates/hls says it when ffmpeg is missing, or does not start.
+            (
+                e(
+                    ErrorKind::NotFound,
+                    "无法下载完整：服务器缺少 3 个片段（共 90 个），其余的已经下载好",
+                ),
+                "缺少 3 个片段",
+                Retry,
+            ),
+            (Error::needs_ffmpeg(), "需要 ffmpeg", Retry),
+            // As crates/hls says it when ffmpeg does not start, and said it up to 0.3.1.
             (
                 e(
                     ErrorKind::InvalidInput,

@@ -1,5 +1,5 @@
-//! Builds the engine set from settings. The engines have the same proxy settings; the
-//! HTTP engine follows redirects itself, so it has a client of its own.
+//! Builds the engine set from settings. The engines share one client, so connections and
+//! proxy settings are common.
 
 use std::sync::Arc;
 
@@ -17,9 +17,8 @@ pub fn engine_factory(ffmpeg: impl Into<Ffmpeg>) -> EngineFactory {
     let ffmpeg = ffmpeg.into();
     Box::new(move |settings: &Settings| -> Result<Vec<Arc<dyn Engine>>> {
         let (proxy, fallback) = (&settings.proxy, settings.proxy_fallback);
-        let files = sluice_http::build_file_client(proxy, fallback)?;
-        let http: Arc<dyn Engine> = Arc::new(HttpEngine::new(files));
-        let client = sluice_http::build_client(proxy, fallback)?;
+        let client = sluice_http::build_file_client(proxy, fallback)?;
+        let http: Arc<dyn Engine> = Arc::new(HttpEngine::new(client.clone()));
         let hls: Arc<dyn Engine> = Arc::new(HlsEngine::new(client, ffmpeg.clone()));
         let [http, hls] = match &settings.proxy {
             ProxySetting::Manual { url } if !settings.proxy_fallback => [http, hls].map(|inner| {
