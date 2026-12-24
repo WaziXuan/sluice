@@ -9,6 +9,7 @@ import { TASK_PORT_NAME } from '../sw/tasks.js';
 
 import { initConnectionBar } from './connection.js';
 import { initDiagPanel } from './diag.js';
+import { addOptions } from '../lib/edition.js';
 import { fillSiteLabels, initSiteSection } from './sites.js';
 
 const $ = (id) => document.getElementById(id);
@@ -127,7 +128,7 @@ function render() {
   const total = currentEntries.length;
   $('count').textContent = String(total);
   $('count').hidden = total === 0;
-  $('empty').textContent = msg('empty');
+  $('empty').textContent = msg(currentState?.unavailable ? 'siteUnavailable' : 'empty');
   $('empty').hidden = total > 0;
   const media = globalThis.sluiceMedia;
   const state = Array.isArray(currentState?.current) ? currentState : { current: [], others: currentEntries };
@@ -417,6 +418,7 @@ async function init() {
     refresh();
   });
   initFeedbackMode().catch(() => {});
+  addOptions($('editionOptions'), () => showNotice(msg('settingFail'))).catch(() => {});
   const toggle = $('toggleButton');
   toggle.addEventListener('click', togglePageButton);
   try {

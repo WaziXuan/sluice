@@ -109,7 +109,7 @@ fn stamp() -> u128 {
         .unwrap_or_default()
 }
 
-fn rename(from: &Path, to: &Path) -> Result<()> {
+pub fn rename(from: &Path, to: &Path) -> Result<()> {
     for _ in 0..PATIENCE {
         match std::fs::rename(from, to) {
             Err(e) if e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) => {

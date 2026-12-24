@@ -54,6 +54,8 @@ Provide a tested Windows installer link matching the store ID. Install the compa
 
 0.1.0 · Initial draft. No upload or approval recorded here. Increase the extension manifest version for subsequent package updates.
 
+0.3.5 · No downloads are offered on YouTube.
+
 0.3.3 · A calmer popup with three tabs, and a button on videos that keeps clear of the player's own controls. File links open in Chrome first, so sites that check where a click came from work and one-time links are not used up. Many files at once all go to Sluice, and small ones no longer arrive twice. A file Sluice cannot get stays in Chrome. The media list stays when a page changes its own address, and a playlist is no longer pushed out by its pieces. The popup marks the video that is playing and says when Sluice is not running. The download button also finds players built as web components. Cookies kept separately for an embedded player are passed on. The extension no longer runs in incognito windows and no longer asks for the scripting permission.
 
 0.3.0 · Add a separate sound to a video, save only the sound, and the download button for players embedded in a page.

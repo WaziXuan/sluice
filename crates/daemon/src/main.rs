@@ -5,6 +5,7 @@
 mod args;
 mod awake;
 mod daemon;
+mod extension;
 mod factory;
 #[cfg(test)]
 mod factory_tests;

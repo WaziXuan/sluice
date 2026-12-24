@@ -17,10 +17,11 @@ use sluice_core::{Error, ErrorKind, Settings, TaskState};
 use sluice_manager::Manager;
 use tokio::sync::Notify;
 
+use crate::extension;
 use crate::hand_over::{Plan, says_version};
 use crate::launcher::WindowLauncher;
 use crate::logs::Log;
-use crate::release::{File, Release, fetch, latest};
+use crate::release::{File, Release, fetch, latest, release_of};
 use crate::swap::{self, Settled};
 use crate::words::t;
 
@@ -146,6 +147,13 @@ fn source() -> (Option<String>, Pace) {
     }
 }
 
+/// Only a source of its own may bring a key of its own.
+fn test_key() -> Option<String> {
+    std::env::var("SLUICE_UPDATE_URL")
+        .and_then(|_| std::env::var("SLUICE_UPDATE_KEY"))
+        .ok()
+}
+
 /// Finds out how the last update went; call before anything else starts.
 pub fn settle(dir: Option<&Path>, home: &Path, log: &Log) -> Settled {
     let Some(dir) = dir else {
@@ -209,7 +217,11 @@ impl Updater {
             wake: Notify::new(),
         }));
         tokio::spawn(this.clone().watch());
-        tokio::spawn(this.clone().trust(settled));
+        let this_too = this.clone();
+        tokio::spawn(async move {
+            this_too.clone().trust(settled).await;
+            this_too.bring_extension().await;
+        });
         this
     }
 
@@ -290,6 +302,60 @@ impl Updater {
         .await;
     }
 
+    /// The extension in the program folder belongs to these programs. An update replaces
+    /// only them, so the new version fetches its extension once it has proved itself.
+    async fn bring_extension(self) {
+        let inner = &self.0;
+        let (Some(source), Some(dir)) = (&inner.source, &inner.dir) else {
+            return;
+        };
+        if let Err(e) = extension::settle(dir) {
+            let text = format!("cannot put the extension back: {e}");
+            inner.log.warn(&text);
+        }
+        let mut failures = 0;
+        while extension::outdated(dir, VERSION) {
+            match self.fetch_extension(source, dir).await {
+                Ok(true) => inner.log.info("the browser extension was updated"),
+                Ok(false) => {
+                    inner.log.info("this release has no browser extension");
+                    return;
+                }
+                Err(why) => {
+                    let text = format!("cannot update the browser extension: {why}");
+                    inner.log.warn(&text);
+                    tokio::time::sleep(inner.pace.retry[failures.min(2)]).await;
+                    failures += 1;
+                }
+            }
+        }
+    }
+
+    /// False when there is nothing to fetch.
+    async fn fetch_extension(&self, source: &str, dir: &Path) -> Result<bool, String> {
+        let problem = |p: UpdateProblem| format!("{p:?}");
+        let settings = self.settings().await.ok_or("no settings")?;
+        let key = test_key();
+        let release = release_of(source, &settings, VERSION, key.as_deref())
+            .await
+            .map_err(problem)?;
+        let Some(file) = release.as_ref().and_then(Release::extension) else {
+            return Ok(false);
+        };
+        let url = format!("{source}download/v{VERSION}/{}", file.name);
+        let data = fetch(&url, &settings, file.size, |_| {})
+            .await
+            .map_err(problem)?
+            .filter(|data| file.matches(data))
+            .ok_or("the file is damaged or missing")?;
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || extension::replace(&dir, &data, VERSION))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     async fn watch(self) {
         let inner = &self.0;
         let Some(source) = inner.source.clone() else {
@@ -339,9 +405,7 @@ impl Updater {
         self.phase(UpdatePhase::Checking);
         let found = match self.settings().await {
             Some(settings) => {
-                let key = std::env::var("SLUICE_UPDATE_URL")
-                    .and_then(|_| std::env::var("SLUICE_UPDATE_KEY"))
-                    .ok();
+                let key = test_key();
                 latest(source, &settings, VERSION, key.as_deref()).await
             }
             None => Err(UpdateProblem::Unreachable),

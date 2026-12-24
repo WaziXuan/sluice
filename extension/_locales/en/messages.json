@@ -50,6 +50,9 @@
   "qualityLabel": {
     "message": "Quality"
   },
+  "siteUnavailable": {
+    "message": "Downloads are not available on this site"
+  },
   "empty": {
     "message": "No downloadable media found on this page"
   },

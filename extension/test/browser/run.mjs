@@ -1,19 +1,21 @@
 // The extension in a real, hidden Chrome with a profile of its own, against a local
 // site. Not part of `node --test`: it needs Chrome.
-//   node extension/test/browser/run.mjs [chrome.exe] [sluice.exe]
+//   node extension/test/browser/run.mjs [chrome.exe] [sluice.exe] [extension folder]
+// The third one is for the store edition; without a key it cannot reach a sluice.exe.
 // With a sluice.exe the browser's native host is told to use that copy, started here
 // with its own folder and pipe. The host itself is the one registered on this computer.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { browser } from './browser.mjs';
 
 const chrome = process.argv[2] || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const app = process.argv[3];
-const root = resolve(import.meta.dirname, '../..');
+const original = resolve(process.argv[4] || join(import.meta.dirname, '../..'));
+const storeEdition = !!process.argv[4];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(what, check, ms = 8000) {
   for (const end = Date.now() + ms; Date.now() < end; await wait(60)) {
@@ -93,6 +95,9 @@ const home = mkdtempSync(join(tmpdir(), 'sluice-e2e-'));
 execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=20:size=480x300:rate=25', '-c:v', 'libx264',
   '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-b:v', '3M', '-minrate', '3M', '-maxrate', '3M', '-bufsize', '3M',
   '-movflags', '+faststart', join(home, 'clip.mp4')], { windowsHide: true });
+// A copy, because one step changes it.
+const root = join(home, 'extension');
+cpSync(original, root, { recursive: true, filter: (from) => !/[\\/](test|store)$/.test(from) });
 const clip = readFileSync(join(home, 'clip.mp4'));
 const env = {
   SLUICE_HOME: home, SLUICE_PIPE: `sluice-e2e-${process.pid}`, SLUICE_NO_AUTOSTART: '1', SLUICE_NDM_PORT: '0',
@@ -113,6 +118,9 @@ async function step(name, body) {
 }
 try {
   const { id } = await b.send('Extensions.loadUnpacked', { path: root });
+  // As for everybody who loads a folder. Without it Chrome turns the extension off when it reloads.
+  const settings = await b.attach((await b.send('Target.createTarget', { url: 'chrome://extensions' })).targetId);
+  await until('developer mode', () => b.run(settings, `chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }).then(() => true)`).catch(() => false));
   const own = (t) => t.url.startsWith(`chrome-extension://${id}/`);
   const targets = async () => (await b.send('Target.getTargets')).targetInfos;
   const open = async (url) => {
@@ -153,6 +161,13 @@ try {
     assert.equal(await b.run(popup, `[...document.querySelectorAll('[hidden]')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => e.id).join()`), '');
     assert.equal(await b.run(popup, `document.getElementById('connOffline').hidden`), !!app);
     if (!app) assert.equal(await b.run(popup, `getComputedStyle(document.getElementById('siteSection')).display`), 'none');
+  });
+
+  await step(storeEdition ? 'the store edition has no switch for YouTube' : 'the switch for YouTube is off, and is kept', async () => {
+    if (storeEdition) return void assert.equal(await b.run(popup, `document.getElementById('editionOptions').childElementCount`), 0);
+    assert.equal(await b.run(popup, `document.getElementById('youtube').checked`), false);
+    await b.run(popup, `document.getElementById('youtube').click()`);
+    await until('kept', async () => (await stored('youtube')) === true);
   });
 
   await step('a video playlist on a page is found', async () => {
@@ -306,6 +321,29 @@ try {
     await until('ten files', () => got(join(home, 'dl')).length + got(downloads).length >= 10, 15000).catch(() => {});
     await wait(500);
     assert.deepEqual([got(join(home, 'dl')).length, got(downloads)], [10, []]);
+  });
+
+  await step(storeEdition ? 'the store edition leaves updates to Chrome' : 'a newer version in the folder is loaded, and what was chosen stays', async () => {
+    const file = join(root, 'manifest.json');
+    const manifest = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(file, JSON.stringify({ ...manifest, version: '99.0.0' }));
+    // An open popup holds it back.
+    for (const t of await targets()) if (own(t) && t.type === 'page') await b.send('Target.closeTarget', { targetId: t.targetId });
+    // The last file was handed over a moment ago; it waits until that is over.
+    await wait(app ? 11000 : 500);
+    const { targetId } = await until('worker', async () => {
+      const found = (await targets()).find((t) => own(t) && t.type === 'service_worker');
+      if (!found) await b.send('Target.createTarget', { url: `${site}/page` });
+      return found;
+    });
+    const last = await b.attach(targetId);
+    b.run(last, `void chrome.windows.onFocusChanged.dispatch(chrome.windows.WINDOW_ID_NONE)`).catch(() => {});
+    await wait(1500);
+    // The new worker sleeps until something asks for it.
+    const after = await open(`chrome-extension://${id}/popup/popup.html`);
+    const now = await b.run(after, `chrome.runtime.sendMessage({ type: 'consent' }).then(async ({ allowed }) => ({
+      allowed, version: chrome.runtime.getManifest().version, youtube: (await chrome.storage.local.get('youtube')).youtube }))`);
+    assert.deepEqual(now, storeEdition ? { allowed: true, version: manifest.version } : { allowed: true, version: '99.0.0', youtube: true });
   });
 } catch (e) {
   failed += 1;

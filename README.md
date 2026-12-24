@@ -38,7 +38,7 @@ It installs to `%LOCALAPPDATA%\Programs\Sluice`, needs no administrator rights a
 - **With the Neat Download Manager extension:** it works as it is, with nothing to set up. Neat Download Manager itself can't run at the same time, because both use the same port.
 - **With Sluice's own extension:** open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose `%LOCALAPPDATA%\Programs\Sluice\extension` (paste that into the address bar of the folder dialog). The installer puts the extension there, and always in the same place. One of the two extensions is enough.
 
-Sluice's updates replace the programs but not this folder. To update the extension, download the release again, run the installer, and press the extension's reload button in `chrome://extensions`. If you loaded the extension from another folder before, remove it there and load it from this one.
+From 0.3.5 on, Sluice also puts the new extension into this folder after an update, and the extension reloads itself when you switch to another program. Pages that are already open need a reload. Extensions up to 0.3.4 can't do that yet: press the reload button in `chrome://extensions` the first time. If you loaded the extension from another folder before, remove it there and load it from this one.
 
 ## Plugins
 

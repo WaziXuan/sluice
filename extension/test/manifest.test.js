@@ -53,7 +53,7 @@ test('manifest: MV3, exact permission set, fixed key, files exist', () => {
 test('the store package holds every file the extension runs on', () => {
   const script = fs.readFileSync(path.join(root, '../scripts/package-webstore.py'), 'utf8');
   const packed = script.match(/FILES = """([\s\S]*?)"""/)[1].trim().split(/\s+/);
-  const needed = walk('.').filter((f) => !f.startsWith('test/') && !f.endsWith('.md') && f !== 'manifest.json');
+  const needed = walk('.').filter((f) => !f.startsWith('test/') && !f.startsWith('store/') && !f.endsWith('.md') && f !== 'manifest.json');
   assert.deepEqual(packed.sort(), needed.sort());
 });
 

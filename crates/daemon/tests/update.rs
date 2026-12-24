@@ -319,6 +319,68 @@ async fn every_start_looks_but_only_tells_when_updates_are_manual() {
     assert_eq!(pc.file("sluicectl.exe"), b"old sluicectl.exe");
 }
 
+/// What an update from a version that did not know the extension leaves behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_extension_in_the_program_folder_follows_the_programs() {
+    let manifest = |v: &str| format!(r#"{{"version":"{v}"}}"#);
+    let list = |sum: &str, size: usize| {
+        let mut files: Vec<_> = PROGRAMS
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "size": 1, "sha256": sum}))
+            .collect();
+        files.push(serde_json::json!({"name": "extension.bundle", "size": size, "sha256": sum}));
+        serde_json::json!({"version": OWN, "files": files}).to_string()
+    };
+    let new = manifest(OWN);
+    let mut bundle = format!(
+        r#"[{{"name":"manifest.json","size":{}}},{{"name":"lib/a.js","size":3}}]"#,
+        new.len()
+    );
+    bundle.push('\n');
+    bundle.push_str(&new);
+    bundle.push_str("abc");
+    let text = list(&sha256(bundle.as_bytes()), bundle.len());
+    let good = key().sign(text.as_bytes()).as_ref().to_vec();
+
+    for (signature, changes) in [(good, true), (vec![1; 64], false)] {
+        let mut pc = Pc::new().await;
+        for (name, body) in [
+            ("latest.json", text.clone().into_bytes()),
+            ("latest.json.sig", signature),
+            ("extension.bundle", bundle.clone().into_bytes()),
+        ] {
+            let route = Route {
+                body: body.into(),
+                ..Route::default()
+            };
+            pc.server.set(&format!("/download/v{OWN}/{name}"), route);
+        }
+        let place = pc.app().join("extension");
+        fs::create_dir(&place).expect("folder");
+        fs::write(place.join("manifest.json"), manifest("0.0.1")).expect("manifest");
+        pc.save(&pc.settings(false));
+        pc.start();
+        let until = Instant::now() + Duration::from_secs(20);
+        let word = if changes { "was updated" } else { "NotSigned" };
+        while !pc.log().contains(word) {
+            assert!(Instant::now() < until, "{}", pc.log());
+            pause().await;
+        }
+        let now = fs::read_to_string(place.join("manifest.json")).expect("manifest");
+        assert_eq!(
+            now,
+            if changes {
+                new.clone()
+            } else {
+                manifest("0.0.1")
+            }
+        );
+        assert_eq!(place.join("lib/a.js").exists(), changes);
+        assert_eq!(leftovers(&pc.app()), ["extension"]);
+        pc.end().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recent_look_is_enough_unless_the_user_asks() {
     let mut pc = Pc::new().await;

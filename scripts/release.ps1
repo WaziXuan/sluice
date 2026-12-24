@@ -9,6 +9,7 @@
 # 发布的文件：
 #   Sluice-<版本>-windows-x64.zip    给人下载，带安装脚本和扩展
 #   四个 exe、压缩的 .gz、latest.json 和它的签名  给已经装好的 Sluice 更新用
+#   extension.bundle  程序更新后，用它换掉安装文件夹里的扩展
 #   （exe 本身给 0.3.1 和更早的版本，见 package-update.ps1）
 #
 # 签名用的私钥不在仓库里，也不能放到 GitHub 上。没有它，装好的 Sluice 不接受新版本，
@@ -62,10 +63,10 @@ if ($said -ne $version) { throw "sluice.exe 说自己是 '$said'，不是 $versi
 
 Copy-Item scripts\Install.cmd, scripts\install.ps1, scripts\uninstall.ps1, README.md, README.zh-CN.md, LICENSE, THIRD_PARTY_NOTICES.md, crates\window\fonts\GoogleSans-OFL.txt $folder
 Copy-Item extension "$folder\extension" -Recurse
-Remove-Item "$folder\extension\test" -Recurse -Force
+Remove-Item "$folder\extension\test", "$folder\extension\store" -Recurse -Force
 Compress-Archive $folder "$out\Sluice-$version-windows-x64.zip" -CompressionLevel Optimal
 
-$half = & scripts\package-update.ps1 -Folder $out -Version $version -Key $key `
+$half = & scripts\package-update.ps1 -Folder $out -Version $version -Key $key -Extension "$folder\extension" `
     -NotesZh $parts.Groups[1].Value.Trim() -NotesEn $parts.Groups[2].Value.Trim()
 if (-not (Get-Content crates\daemon\src\release.rs -Raw).Contains("`"$half`"")) { throw '这把私钥和程序里的公钥不是一对' }
 

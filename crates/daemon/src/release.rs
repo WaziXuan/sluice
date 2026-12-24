@@ -13,12 +13,14 @@ use sluice_core::protocol::UpdateProblem;
 use sluice_core::{ProxySetting, Settings};
 use sluice_http::LocalProxy;
 
+use crate::extension::BUNDLE;
 use crate::swap::PROGRAMS;
 
 const MAX_LIST: u64 = 256 * 1024;
 /// Ed25519; the other half stays with the author. See `scripts/release.ps1`.
 const KEY: &str = "f1db878baec770d7fe3886435f74fef1a0db69ec7333396f55b1c62b924e8986";
 const MAX_PROGRAM: u64 = 100 * 1024 * 1024;
+const MAX_EXTENSION: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Release {
@@ -68,6 +70,12 @@ impl Release {
     /// Only the names this version knows; anything else in the list is ignored.
     pub fn programs(&self) -> impl Iterator<Item = &File> {
         PROGRAMS.iter().filter_map(|name| self.file(name))
+    }
+
+    /// The browser extension; releases up to 0.3.4 do not list it.
+    pub fn extension(&self) -> Option<&File> {
+        self.file(BUNDLE)
+            .filter(|f| (1..=MAX_EXTENSION).contains(&f.size))
     }
 }
 
@@ -145,6 +153,24 @@ pub async fn latest(
         return Err(UpdateProblem::NotSigned);
     }
     Ok(Some(release))
+}
+
+/// The release `version` itself, for what else belongs to it. `None` when there is none.
+pub async fn release_of(
+    source: &str,
+    settings: &Settings,
+    version: &str,
+    key: Option<&str>,
+) -> Result<Option<Release>, UpdateProblem> {
+    let url = format!("{source}download/v{version}/latest.json");
+    let Some(text) = fetch(&url, settings, MAX_LIST, |_| {}).await? else {
+        return Ok(None);
+    };
+    let signature = fetch(&format!("{url}.sig"), settings, 64, |_| {}).await?;
+    if !signed(&text, &signature.unwrap_or_default(), key.unwrap_or(KEY)) {
+        return Err(UpdateProblem::NotSigned);
+    }
+    Ok(Release::read(&text).filter(|r| r.version == version))
 }
 
 /// At most `most` bytes; `None` when there is no such file.

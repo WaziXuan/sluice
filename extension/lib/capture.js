@@ -265,6 +265,7 @@ export async function cancelAccepted(api, id) {
 export function createHandovers(limit = 8000) {
   const running = new Map();
   return {
+    busy: () => running.size > 0,
     begin(id, work) {
       running.set(id, work);
       const end = () => { if (running.get(id) === work) running.delete(id); };

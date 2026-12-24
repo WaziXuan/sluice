@@ -7,6 +7,8 @@ import { countNew, findEntry, isDownloadable, newEntryId, publicEntry, soundEntr
 import { buildGroups, matchPlayerToEntry, safeTitle } from './lib/groups.js';
 import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
 import { attachTrackOptions, isRestrictedChild, readPlaylistText, trackCatalog, visibleTrackOptions } from './lib/tracks.js';
+import { allowsYouTube, followFolder } from './lib/edition.js';
+import { isYouTube } from './lib/youtube.js';
 import { contentDispositionName, normalizeHeaders, sniffResponse } from './lib/sniff.js';
 import { checkHost, hello, sendCapture } from './host.js';
 import { FEEDBACK_TTL_MS, createFeedbackRouter } from './sw/feedback.js';
@@ -195,6 +197,11 @@ function ownPopup(sender) {
   return isOwnPopupSender(sender, chrome.runtime.id, chrome.runtime.getURL(''));
 }
 
+/** Whether one of these addresses belongs to a site this edition leaves alone. */
+async function leftAlone(...addresses) {
+  return addresses.some(isYouTube) && !(await allowsYouTube());
+}
+
 // --- small helpers -----------------------------------------------------------
 
 async function getTab(tabId) {
@@ -253,7 +260,19 @@ async function tellPage(result, tabId, page) {
   task ? { name: task.file_name, state: receipt.outcome === 'awaiting' ? 'awaiting' : task.state } : null);
 }
 
-async function handOver(capture, tabId, page, options) {
+let handing = 0;
+let handedAt = 0;
+async function handOver(...args) {
+  handing += 1;
+  try {
+    return await handOverNow(...args);
+  } finally {
+    handing -= 1;
+    handedAt = Date.now();
+  }
+}
+
+async function handOverNow(capture, tabId, page, options) {
   const site = hostFromUrl(page);
   const binding = boundRelink;
   // A chosen sound asks for a file of its own, not for a new link of a waiting task.
@@ -317,7 +336,9 @@ async function groupsForTab(tabId, activePlayerId = null, pageTitleOverride = ''
     getTabGen(tabId),
     readPageTitle(tabId),
   ]);
-  const entries = all.filter((entry) => seenInFrame(entry, frameId));
+  const mine = all.filter((entry) => seenInFrame(entry, frameId));
+  const barred = await leftAlone(...mine.map((entry) => entry.url));
+  const entries = barred ? mine.filter((entry) => !isYouTube(entry.url)) : mine;
   const effectiveActive = (typeof activePlayerId === 'string' && activePlayerId)
     ? activePlayerId.slice(0, 64)
     : storedActive;
@@ -492,7 +513,7 @@ async function handleDownload(created) {
   const resolvedUrl = resolvedDownloadUrl(item);
   const workItem = resolvedUrl === item.url ? item : { ...item, url: resolvedUrl };
   const quick = decideCapture(workItem, {});
-  if (!quick.take) return undefined;
+  if (!quick.take || await leftAlone(resolvedUrl)) return undefined;
 
   const reqInfo = await lookupRequest(resolvedUrl);
   const sourceTabId = typeof item.tabId === 'number' && item.tabId >= 0
@@ -580,6 +601,7 @@ async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, se
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
     return { ok: false, outcome: 'invalid', message: msg('sendFail') };
   }
+  if (await leftAlone(url, sound?.url)) return { ok: false, outcome: 'unavailable', message: msg('siteUnavailable') };
   const describe = async (link) => {
     const reqInfo = await lookupRequest(link);
     return buildCapture(
@@ -818,9 +840,13 @@ chrome.webRequest.onHeadersReceived.addListener(
       ts: Date.now(),
     };
     const page = pageFor(tabId);
-    addTabEntry(tabId, entry)
-      .then(() => {
-        if (pages.get(tabId) !== page) return;
+    // Decided at once for all others, so that they stay in order.
+    const added = [details.url, details.initiator, details.documentUrl].some(isYouTube)
+      ? allowsYouTube().then((yes) => yes && pages.get(tabId) === page && addTabEntry(tabId, entry).then(() => true))
+      : addTabEntry(tabId, entry).then(() => true);
+    added
+      .then((yes) => {
+        if (!yes || pages.get(tabId) !== page) return;
         notifyTab(tabId);
         syncBadge(tabId).catch(() => {});
         if (sniffed.kind === 'hls') inspectPlaylist(tabId, sniffed.url, page).catch(() => {});
@@ -1037,6 +1063,7 @@ async function handleMessage(message, sender) {
         docGen,
         hidden,
         error,
+        unavailable: await leftAlone(pageUrlOf(tab)),
         host,
         site,
       };
@@ -1295,6 +1322,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     .catch(() => sendResponse({ ok: false, message: msg('sendFail') }));
   return true;
 });
+
+const lookInFolder = followFolder({
+  busy: () => handing > 0 || Date.now() - handedAt < 10_000 || handovers.busy()
+    || popupPorts.size > 0 || startingRelink || boundRelink !== null,
+});
+// Chrome is no longer in front: the best moment to be gone for a second.
+chrome.windows?.onFocusChanged.addListener((id) => { if (id === chrome.windows.WINDOW_ID_NONE) lookInFolder(); });
 
 // No native handshake runs on worker start: nothing is read before consent,
 // and no background polling/heartbeat is started.

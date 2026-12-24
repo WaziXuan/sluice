@@ -50,6 +50,9 @@
   "qualityLabel": {
     "message": "清晰度"
   },
+  "siteUnavailable": {
+    "message": "这个网站不提供下载"
+  },
   "empty": {
     "message": "此页面没有发现可下载的媒体"
   },
