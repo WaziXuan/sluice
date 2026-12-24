@@ -26,9 +26,11 @@ test('manifest: MV3, exact permission set, fixed key, files exist', () => {
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.background.type, 'module');
   assert.deepEqual([...manifest.permissions].sort(), [
-    'contextMenus', 'cookies', 'downloads', 'downloads.ui', 'nativeMessaging', 'scripting', 'storage', 'webRequest',
+    'contextMenus', 'cookies', 'downloads', 'downloads.ui', 'nativeMessaging', 'storage', 'webRequest',
   ]);
   assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
+  // One worker would serve both kinds of window, with the cookies of the ordinary one.
+  assert.equal(manifest.incognito, 'not_allowed');
   assert.ok(typeof manifest.key === 'string' && manifest.key.length > 300);
   assert.equal(manifest.default_locale, 'zh_CN');
 

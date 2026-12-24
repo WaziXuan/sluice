@@ -14,7 +14,7 @@ popup/connection.js popup/diag.js popup/popup.css popup/popup.html popup/popup.j
 sw/consent.js sw/diag.js sw/feedback.js sw/recovery.js sw/requests.js sw/sites.js sw/tabstate.js sw/tasks.js
 welcome/welcome.css welcome/welcome.html welcome/welcome.js
 """.split()
-PERMISSIONS = {"downloads", "downloads.ui", "scripting", "cookies", "webRequest", "nativeMessaging", "storage", "contextMenus"}
+PERMISSIONS = {"downloads", "downloads.ui", "cookies", "webRequest", "nativeMessaging", "storage", "contextMenus"}
 
 
 def verify(path):

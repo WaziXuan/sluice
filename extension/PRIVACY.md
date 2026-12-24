@@ -2,11 +2,11 @@
 
 Sluice Download Helper connects Chrome to Sluice for Windows. It observes download and page requests to identify downloadable resources, display media controls and hand eligible downloads to the desktop application. Nothing is observed, read or passed on until you agree on the page that opens after installation. After that, automatic capture works without a separate click on the extension.
 
-For common file links, the extension checks the clicked address in the originating page before Chrome starts a download. During attachment handoffs it may briefly hide download notifications across all windows in this Chrome profile. After a successful handoff it removes only the corresponding canceled Chrome download entry.
+Chrome starts every download itself; the extension looks at it from there. Until Sluice has answered, for at most a few seconds, Chrome waits with putting the finished file in place. During attachment handoffs it may briefly hide download notifications across all windows in this Chrome profile. After a successful handoff it removes only the corresponding canceled Chrome download entry.
 
 ## Information handled
 
-The extension processes page and resource URLs, page titles, referring pages, file names, request methods, user agent, media types, file sizes, playlist contents and interactions used to control capture. URLs can contain private access tokens. It may read cookies matching a download address, including authentication cookies, so Sluice can download resources requiring sign-in.
+The extension processes page and resource URLs, page titles, referring pages, file names, request methods, user agent, media types, file sizes, playlist contents, which video on a page is playing and interactions used to control capture. URLs can contain private access tokens. It may read cookies matching a download address, including authentication cookies, so Sluice can download resources requiring sign-in. It does not run in incognito windows.
 
 ## Where data goes
 
