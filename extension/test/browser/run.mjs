@@ -122,6 +122,13 @@ try {
     await until('mode', async () => (await stored('feedbackMode')) === 'quiet');
   });
 
+  await step('the popup shows nothing that is hidden, and says when Chrome does the downloading', async () => {
+    await until('connection', () => b.run(popup, `!['', 'unchecked'].includes(document.getElementById('connWrap').dataset.status ?? '')`));
+    assert.equal(await b.run(popup, `[...document.querySelectorAll('[hidden]')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => e.id).join()`), '');
+    assert.equal(await b.run(popup, `document.getElementById('connOffline').hidden`), !!app);
+    if (!app) assert.equal(await b.run(popup, `getComputedStyle(document.getElementById('siteSection')).display`), 'none');
+  });
+
   await step('a video playlist on a page is found', async () => {
     page = await open(`${site}/watch`);
     await b.run(page, `fetch('/list.m3u8?token=1').then((r) => r.text())`);

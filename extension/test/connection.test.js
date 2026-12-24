@@ -475,6 +475,20 @@ test('connectionState: outcome=error never unwraps a nested hello reply into rea
   assert.equal(state.reason, 'error');
 });
 
+test('popup connection bar: says in plain sight that Chrome does the downloading when Sluice cannot be reached', async () => {
+  const { initConnectionBar } = await loadPopupConnection();
+  const els = { connOffline: makeElement('p') };
+  const bar = initConnectionBar({
+    getEl: (id) => els[id], msg: (k) => k, getExtensionVersion: () => '0.1.5', sendMessage: async () => ({}),
+  });
+  bar.render({ status: 'unreachable', reason: 'daemon_stopped' });
+  assert.deepEqual([els.connOffline.hidden, els.connOffline.textContent], [false, 'connOfflineStopped']);
+  bar.render({ status: 'unreachable', reason: 'missing_host' });
+  assert.deepEqual([els.connOffline.hidden, els.connOffline.textContent], [false, 'connOffline']);
+  bar.render({ status: 'ready', features: [], checkedAt: 5 });
+  assert.equal(els.connOffline.hidden, true);
+});
+
 test('popup connection bar: never displays ready without a numeric checkedAt', async () => {
   const { initConnectionBar } = await loadPopupConnection();
   const els = {

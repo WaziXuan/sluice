@@ -27,6 +27,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 html, body {
   margin: 0;
@@ -268,7 +269,6 @@ html, body {
   background: var(--card);
   font-size: 12px;
 }
-.conn[hidden] { display: none; }
 .conn-summary {
   display: flex;
   flex-wrap: wrap;
@@ -322,8 +322,6 @@ html, body {
 }
 .conn-check:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .conn-check[disabled] { color: var(--muted); cursor: default; text-decoration: none; }
-.conn-check[hidden] { display: none; }
-.ask[hidden], .foot[hidden], .panel[hidden], .tabs[hidden] { display: none; }
 
 body { max-width: 100vw; min-width: 280px; }
 
@@ -570,10 +568,8 @@ body { max-width: 100vw; min-width: 280px; }
 
 /* Full diagnosis panel (Task 06 batch 2): flat, keyboard accessible, no motion. */
 .diag { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
-.diag[hidden] { display: none; }
 .diag-run { font-size: 12px; }
 .diag-run:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.diag-run[hidden] { display: none; }
 .diag-run[disabled] { color: var(--muted); cursor: default; text-decoration: none; }
 .diag-meta { margin: 6px 0 0; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .diag-checks { margin-top: 6px; font-size: 11px; overflow-wrap: anywhere; }
@@ -596,7 +592,8 @@ body { max-width: 100vw; min-width: 280px; }
   background: var(--card);
   font-size: 12px;
 }
-.site[hidden] { display: none; }
+/* A choice for this site means nothing while Chrome does the downloading. */
+.conn[data-status="unreachable"] ~ .site { display: none; }
 .site-heading {
   margin: 0 0 4px;
   font-size: 11px;
@@ -615,7 +612,6 @@ body { max-width: 100vw; min-width: 280px; }
   color: var(--muted);
   overflow-wrap: anywhere;
 }
-.site-reason[hidden] { display: none; }
 .site-row {
   display: flex;
   align-items: center;
@@ -641,8 +637,6 @@ body { max-width: 100vw; min-width: 280px; }
   gap: 10px;
   margin-top: 8px;
 }
-.site-actions .link[hidden] { display: none; }
 .site-actions .link:disabled { color: var(--muted); cursor: default; text-decoration: none; }
 .site-pause-info { margin: 6px 0 0; font-variant-numeric: tabular-nums; }
-.site-pause-info[hidden] { display: none; }
 .site-hint { margin: 6px 0 0; color: var(--muted); overflow-wrap: anywhere; }

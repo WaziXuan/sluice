@@ -212,6 +212,12 @@
   "connHintMalformed": {
     "message": "Received an unrecognized reply from Sluice desktop. Restart or update Sluice, then select Check again."
   },
+  "connOffline": {
+    "message": "Sluice cannot be reached. Chrome does the downloading"
+  },
+  "connOfflineStopped": {
+    "message": "Sluice is not running. Chrome does the downloading"
+  },
   "connHintError": {
     "message": "Could not check the connection. Chrome downloads continue normally."
   },

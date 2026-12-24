@@ -212,6 +212,12 @@
   "connHintMalformed": {
     "message": "收到的桌面端返回无法识别，重启或更新 Sluice 后再点“重新检查”。"
   },
+  "connOffline": {
+    "message": "连不上 Sluice，下载由 Chrome 完成"
+  },
+  "connOfflineStopped": {
+    "message": "Sluice 没有运行，下载由 Chrome 完成"
+  },
   "connHintError": {
     "message": "连接检查失败，Chrome 下载仍可正常进行。"
   },

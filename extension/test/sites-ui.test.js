@@ -245,7 +245,7 @@ test('07 popup: site CSS is flat, keyboard focusable, wraps long hosts and respe
   assert.ok(css.includes('.site-select:focus-visible'));
   assert.ok(css.includes('.site-actions .link:focus-visible') || css.includes('.link:focus-visible'));
   assert.ok(/\.site-host\s*\{[^}]*overflow-wrap:\s*anywhere/.test(css));
-  assert.ok(css.includes('.site[hidden] { display: none; }'));
+  assert.ok(css.includes('[hidden] { display: none !important; }'));
   assert.ok(css.includes('@media (prefers-reduced-motion: reduce)') || read('popup/popup.css').includes('prefers-reduced-motion'));
   // The section sits outside the footer: hiding the floating button control
   // cannot hide or disable the site rules.
