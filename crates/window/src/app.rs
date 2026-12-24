@@ -62,6 +62,8 @@ pub enum Intent {
     Relink,
     AwaitLink,
     Remove(TaskId),
+    /// A removed task pauses, or goes on after an undo.
+    Hold,
     Settings,
     Bridge,
     Update,
@@ -396,6 +398,18 @@ pub struct App {
     pub row_focus: Option<egui::Id>,
     /// That row stays in view while the details open.
     pub keep_shown: bool,
+    /// The chosen row is on the screen in full.
+    pub in_sight: bool,
+    /// Until when the details stay as they are, for the second half of a double click.
+    pub details_wait: Option<f64>,
+    /// Whether they were open, and at full height, before that.
+    pub details_was: (bool, bool),
+    /// What they showed last, for the moment in which they close.
+    pub details_last: Vec<TaskId>,
+    /// The row whose menu was opened with the keyboard, and for how many frames it is open.
+    pub menu_at: Option<(TaskId, u8)>,
+    /// A text field had the keyboard in the last frame.
+    typing: bool,
     pub tuning: Option<Tuning>,
     pub new_panel: Option<NewPanel>,
     clipboard: Clipboard,
@@ -432,6 +446,10 @@ pub struct Pull {
 }
 
 pub const SEARCH_ID: &str = "search";
+
+/// Notes without an undo that are kept, and notes of any kind on the screen.
+const MAX_NOTES: usize = 3;
+const MAX_SHOWN: usize = 5;
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, opt: Options) -> Self {
@@ -495,6 +513,12 @@ impl App {
             scroll_to: None,
             row_focus: None,
             keep_shown: false,
+            in_sight: false,
+            details_wait: None,
+            details_was: (false, false),
+            details_last: Vec::new(),
+            menu_at: None,
+            typing: false,
             tuning: None,
             new_panel: None,
             clipboard: Clipboard::Left,
@@ -586,9 +610,26 @@ impl App {
             until: self.now + secs,
             undo,
         });
-        if self.toasts.len() > 4 {
-            self.drop_toast(0);
+        // The oldest makes room, but never one with an undo: that would remove its tasks.
+        let plain = |t: &Toast| t.undo.is_none();
+        if self.toasts.iter().filter(|t| plain(t)).count() > MAX_NOTES
+            && let Some(oldest) = self.toasts.iter().position(plain)
+        {
+            self.toasts.remove(oldest);
         }
+    }
+
+    /// The notes there is room for. Of many undos the newest are shown; the others wait
+    /// behind them, still on offer.
+    pub fn notes_shown(&self) -> Vec<usize> {
+        let undos = self.toasts.iter().filter(|t| t.undo.is_some()).count();
+        let mut skip = undos.saturating_sub(MAX_SHOWN - (self.toasts.len() - undos));
+        let shown = self.toasts.iter().enumerate().filter(|(_, t)| {
+            let behind = t.undo.is_some() && skip > 0;
+            skip -= usize::from(behind);
+            !behind
+        });
+        shown.map(|(i, _)| i).collect()
     }
 
     /// The note goes, and with it the chance to undo.
@@ -657,14 +698,14 @@ impl App {
 
     fn refresh_visible(&mut self) {
         let (sort, reverse) = (self.sort, self.reverse);
+        let old = std::mem::take(&mut self.visible);
         self.visible = model::arrange(&self.tasks, self.filter, &self.search, sort, reverse);
         if !self.hidden.is_empty() {
             let hidden = &self.hidden;
             self.visible.retain(|id| !hidden.contains(id));
         }
         self.dirty_list = false;
-        self.selection
-            .retain(&self.visible.iter().copied().collect());
+        self.selection.follow(&old, &self.visible);
     }
 
     pub fn show(&mut self, filter: Filter) {
@@ -958,6 +999,9 @@ impl App {
             Intent::Bridge | Intent::Update | Intent::Resolve | Intent::Size => return,
             Intent::Plugin | Intent::Allow => "",
             Intent::Other => "",
+            // It ended or failed just before: there is nothing left to pause or go on with.
+            Intent::Hold if e.kind == ErrorKind::InvalidInput => return,
+            Intent::Hold => "",
         };
         let text = if what.is_empty() {
             reason
@@ -1010,17 +1054,7 @@ impl App {
                 self.open_settings();
                 self.section = crate::settings::NETWORK;
             }
-            Act::Relink(id) => {
-                self.relink = Some(RelinkDialog {
-                    id,
-                    link: String::new(),
-                    invalid: false,
-                    busy: false,
-                    waiting: false,
-                    error: None,
-                    focus: true,
-                });
-            }
+            Act::Relink(id) => self.ask_link(id),
             Act::Again(ids) => {
                 for id in ids {
                     self.request(Command::Again { id }, Intent::Add);
@@ -1031,6 +1065,18 @@ impl App {
             Act::Remove(ids) => self.remove(ids),
             Act::RemoveFiles(ids) => self.confirm_delete = Some(ids),
         }
+    }
+
+    fn ask_link(&mut self, id: TaskId) {
+        self.relink = Some(RelinkDialog {
+            id,
+            link: String::new(),
+            invalid: false,
+            busy: false,
+            waiting: false,
+            error: None,
+            focus: true,
+        });
     }
 
     fn pause_or_resume(&mut self, ids: &[TaskId], op: Op) {
@@ -1086,12 +1132,15 @@ impl App {
             .collect()
     }
 
-    /// Opens a finished file; a stopped task goes on.
+    /// Opens a finished file; a stopped task goes on, one with a dead link gets a new one.
     pub fn open(&mut self, id: TaskId) {
         let Some(t) = self.task(id) else {
             return;
         };
-        if t.state == TaskState::Done {
+        use model::RecoveryStep::{FetchNewLink, SignIn};
+        if matches!(model::next_step(&t.state), Some(SignIn | FetchNewLink)) {
+            self.ask_link(id);
+        } else if t.state == TaskState::Done {
             let file = t.dir.join(&t.file_name);
             if !file.exists() || !crate::win::shell_open(&file) {
                 self.toast(self.lang.err_open(), Tone::Red);
@@ -1113,9 +1162,25 @@ impl App {
             .copied()
             .filter(|id| self.task(*id).is_some_and(|t| model::can_pause(&t.state)))
             .collect();
-        self.pause_or_resume(&resume, Op::Pause);
+        for &id in &resume {
+            self.request(Command::Pause { id }, Intent::Hold);
+            if self.demo {
+                self.demo_state(id, TaskState::Paused);
+            }
+        }
+        // All that was chosen goes: the keys and the details go on with the next one.
+        let all = self.selection.ids().all(|id| ids.contains(&id));
+        let from = self.selection.focus().or(self.selection.primary());
+        let next = from
+            .filter(|_| all)
+            .and_then(|id| model::neighbour(&self.visible, id, |id| !ids.contains(&id)));
+        self.pull = None;
         self.hidden.extend(&ids);
-        self.dirty_list = true;
+        self.refresh_visible();
+        if let Some(id) = next.filter(|id| self.visible.contains(id)) {
+            self.selection.select_only(id);
+            self.scroll_to = Some(id);
+        }
         let text = self.lang.removed(ids.len());
         self.note(text, Tone::Gray, Some(Removal { ids, resume }));
     }
@@ -1125,8 +1190,32 @@ impl App {
             for id in &removal.ids {
                 self.hidden.remove(id);
             }
-            self.dirty_list = true;
-            self.pause_or_resume(&removal.resume, Op::Resume);
+            for &id in &removal.resume {
+                // Whether the pause was heard of yet does not matter: they stay in order.
+                if self.task(id).is_none_or(|t| t.state.is_finished()) {
+                    continue;
+                }
+                self.request(Command::Resume { id }, Intent::Hold);
+                if self.demo {
+                    self.demo_state(id, TaskState::Queued);
+                }
+            }
+            self.pull = None;
+            self.refresh_visible();
+            let back = removal.ids.into_iter();
+            let back: BTreeSet<TaskId> = back.filter(|id| self.visible.contains(id)).collect();
+            if !back.is_empty() {
+                self.selection.select_all(&self.visible);
+                self.selection.narrow(back);
+                self.scroll_to = self.selection.primary();
+            }
+        }
+    }
+
+    /// Takes back the newest removal that is still on offer.
+    fn undo_last(&mut self) {
+        if let Some(i) = self.toasts.iter().rposition(|t| t.undo.is_some()) {
+            self.undo(i);
         }
     }
 
@@ -1454,6 +1543,7 @@ impl App {
 
     pub fn open_settings(&mut self) {
         if self.view != View::Settings {
+            self.pull = None;
             self.view = View::Settings;
             self.form = SettingsForm::new(&self.settings);
             self.bridge_at = 0.0;
@@ -1531,6 +1621,19 @@ impl App {
     // ------------------------------------------------------------ keyboard
 
     pub fn handle_keys(&mut self, ctx: &egui::Context) {
+        let was = self.pull.is_some().then(|| self.selection.clone());
+        self.keys(ctx);
+        // A key chose something else: the box would take it back in the next frame.
+        if was.is_some_and(|was| was != self.selection) {
+            self.pull = None;
+        }
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        let focused = ctx.memory(|m| m.focused());
+        let search = egui::Id::new(SEARCH_ID);
+        let typing = focused == Some(search) || ctx.text_edit_focused();
+        let left_field = std::mem::replace(&mut self.typing, typing) && !typing;
         let dialog =
             self.new_panel.is_some() || self.relink.is_some() || self.confirm_delete.is_some();
         if dialog || egui::Popup::is_any_open(ctx) {
@@ -1546,6 +1649,12 @@ impl App {
         if hit(Modifiers::COMMAND, Key::Num5) {
             self.open_settings();
         }
+        if hit(Modifiers::COMMAND, Key::Comma) {
+            self.open_settings();
+        }
+        if hit(Modifiers::COMMAND, Key::Num6) {
+            self.open_plugins();
+        }
         if hit(Modifiers::COMMAND, Key::N) {
             self.open_new("");
             return;
@@ -1556,20 +1665,30 @@ impl App {
                 return;
             }
             self.show(self.filter);
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_ID)));
-        }
-        let focused = ctx.memory(|m| m.focused());
-        if focused == Some(egui::Id::new(SEARCH_ID)) && hit(Modifiers::NONE, Key::Escape) {
-            self.search.clear();
-            self.dirty_list = true;
-            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(SEARCH_ID)));
+            ctx.memory_mut(|m| m.request_focus(search));
+            self.typing = true;
             return;
         }
-        // A row with the focus is the list's; anything else needs its keys itself.
+        // egui has taken the focus from the field already; that is all Esc does there.
+        if left_field && hit(Modifiers::NONE, Key::Escape) {
+            return;
+        }
+        if typing {
+            let on = [Key::ArrowDown, Key::Enter];
+            let found = !self.visible.is_empty() && focused == Some(search);
+            if found && on.into_iter().any(|k| hit(Modifiers::NONE, k)) {
+                self.scroll_to = self.selection.reach(&self.visible, 0, false);
+                self.keep_shown = true;
+                self.focus_row(ctx);
+            }
+            return;
+        }
+        if hit(Modifiers::COMMAND, Key::Z) {
+            self.undo_last();
+        }
+        // A button with the focus keeps the keys that press it and that move on from it.
         let in_list = focused.is_some() && focused == self.row_focus;
-        if focused.is_some() && !in_list {
-            return;
-        }
+        let on_button = focused.is_some() && !in_list;
         if self.view != View::List {
             if hit(Modifiers::NONE, Key::Escape) {
                 self.show(self.filter);
@@ -1586,19 +1705,33 @@ impl App {
             self.open_new(&text);
             return;
         }
+        // A key held down must not go through the list doing the same to every task.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                let held = matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::Delete | Key::Space | Key::Enter,
+                        repeat: true,
+                        ..
+                    }
+                );
+                !held
+            })
+        });
         let chosen: Vec<TaskId> = self.selection.ids().collect();
         if ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
             self.act(ctx, Act::CopyLinks(chosen.clone()));
         }
         if self.priorities.is_some() {
             if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp) {
-                self.act(ctx, Act::Priority(chosen.clone(), true));
+                self.prioritize(ctx, &chosen, true);
             } else if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowDown) {
-                self.act(ctx, Act::Priority(chosen.clone(), false));
+                self.prioritize(ctx, &chosen, false);
             }
         }
         // With nothing chosen they are left for the row with the focus: they choose it.
-        if !chosen.is_empty() && hit(Modifiers::NONE, Key::Space) {
+        if !on_button && !chosen.is_empty() && hit(Modifiers::NONE, Key::Space) {
             let states: Vec<(TaskId, TaskState)> = chosen
                 .iter()
                 .filter_map(|id| Some((*id, self.task(*id)?.state.clone())))
@@ -1613,10 +1746,15 @@ impl App {
         } else if hit(Modifiers::NONE, Key::Delete) {
             self.remove(chosen);
         }
-        if let Some(id) = self.selection.primary()
+        if let Some(id) = self.selection.primary().filter(|_| !on_button)
             && hit(Modifiers::NONE, Key::Enter)
         {
             self.open(id);
+        }
+        if let Some(id) = self.selection.focus().or(self.selection.primary())
+            && hit(Modifiers::SHIFT, Key::F10)
+        {
+            (self.menu_at, self.scroll_to) = (Some((id, 0)), Some(id));
         }
         if hit(Modifiers::COMMAND, Key::A) {
             self.selection.select_all(&self.visible);
@@ -1631,29 +1769,27 @@ impl App {
                 (Key::PageUp, -page),
             ];
             for (key, by) in moves {
-                if hit(mods, key) {
+                if !on_button && hit(mods, key) {
                     let to = self.selection.step(&self.visible, by, extend);
                     self.scroll_to = to.or(self.scroll_to);
                 }
             }
             for (key, at) in [(Key::Home, 0), (Key::End, self.visible.len().max(1) - 1)] {
-                if hit(mods, key) {
+                if !on_button && hit(mods, key) {
                     let to = self.selection.reach(&self.visible, at, extend);
                     self.scroll_to = to.or(self.scroll_to);
                 }
             }
         }
         self.keep_shown |= self.scroll_to.is_some();
-        if let Some(id) = self.scroll_to.filter(|_| in_list) {
-            ctx.memory_mut(|m| {
-                m.request_focus(crate::views::row_id(id));
-                // The arrow is used up: a row that got the focus just now does not hold it yet.
-                m.move_focus(egui::FocusDirection::None);
-            });
+        if in_list {
+            self.focus_row(ctx);
         }
         if hit(Modifiers::NONE, Key::Escape) {
             if let Some(pull) = self.pull.take() {
                 self.selection = pull.before;
+                let visible = &self.visible;
+                self.selection.follow(visible, visible);
             } else if !self.selection.is_empty() {
                 self.selection.clear();
             } else if !self.search.is_empty() {
@@ -1663,6 +1799,27 @@ impl App {
                 self.show(Filter::All);
             }
         }
+    }
+}
+
+impl App {
+    /// The row that is being scrolled to gets the keyboard.
+    fn focus_row(&self, ctx: &egui::Context) {
+        let Some(id) = self.scroll_to else { return };
+        ctx.memory_mut(|m| {
+            m.request_focus(crate::views::row_id(id));
+            // The arrow is used up: a row that got the focus just now does not hold it yet.
+            m.move_focus(egui::FocusDirection::None);
+        });
+    }
+
+    /// The shortcut says why when it does nothing; the menu only offers what works.
+    fn prioritize(&mut self, ctx: &egui::Context, ids: &[TaskId], first: bool) {
+        if !ids.is_empty() && ids.iter().all(|id| self.priority_tier(*id).is_none()) {
+            let text = crate::priority_ui::label(self.lang, "priority.only_queued");
+            return self.toast(text, Tone::Gray);
+        }
+        self.act(ctx, Act::Priority(ids.to_vec(), first));
     }
 }
 
@@ -2013,3 +2170,7 @@ pub(crate) mod tests {
         assert_eq!(new.capture_skip_ext, ["exe", "msi", "zip"]);
     }
 }
+
+#[cfg(test)]
+#[path = "feel_tests.rs"]
+mod feel_tests;

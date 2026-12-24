@@ -362,6 +362,15 @@ pub fn menu_item(ui: &mut Ui, code: char, label: &str) -> Response {
     hand(resp)
 }
 
+/// A line of a menu with the keys that do the same.
+pub fn menu_item_keys(ui: &mut Ui, code: char, label: &str, keys: &str) -> Response {
+    let r = menu_item(ui, code, label);
+    let at = r.rect.right_center() - vec2(10.0, 0.0);
+    ui.painter()
+        .text(at, Align2::RIGHT_CENTER, keys, plain(11.0), text3());
+    r
+}
+
 pub fn menu_line(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::hover());
     ui.painter().hline(

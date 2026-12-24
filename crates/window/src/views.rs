@@ -20,6 +20,11 @@ use crate::widgets::*;
 pub const ROW_H: f32 = 56.0;
 const PAD: f32 = 12.0;
 const GAP: f32 = 14.0;
+/// The details: with everything, and only their first line.
+pub const DETAILS_H: f32 = 236.0;
+pub const DETAILS_BAR_H: f32 = 56.0;
+/// So far inside the edge of the list a box begins to move it along.
+const EDGE: f32 = 20.0;
 
 /// Where the columns of a row are: name, progress, speed, time left, size, buttons.
 struct Columns([egui::Rangef; 6]);
@@ -206,7 +211,7 @@ impl App {
                         0,
                         Tone::Gray,
                         self.view == View::Plugins,
-                        "",
+                        "Ctrl+6",
                     );
                     if offer {
                         let label = lang.update_ready();
@@ -530,6 +535,7 @@ impl App {
         let mut area = ScrollArea::vertical()
             .id_salt("tasks")
             .auto_shrink([false, false]);
+        let menu_at = self.menu_at;
         if let Some(i) = self
             .scroll_to
             .take()
@@ -557,7 +563,7 @@ impl App {
         let sole = self.selection.ids().nth(1).is_none();
         let at = self.selection.focus().or(self.selection.primary());
         let focus = self.selection.focus().filter(|_| !sole);
-        let mut focused = None;
+        let (mut focused, mut clicked_at, mut menu_open) = (None, None, false);
         let out = area.show_rows(ui, ROW_H, visible.len(), |ui, range| {
             // Tab stops at the list once, at the row the keys go on from.
             let first = visible.get(range.start).copied();
@@ -581,30 +587,68 @@ impl App {
                 if resp.has_focus() {
                     focused = Some(resp.id);
                 }
-                if resp.clicked() || (resp.secondary_clicked() && !selected) {
+                if resp.clicked() {
                     let mods = ui.input(|i| Mods {
                         ctrl: i.modifiers.command,
                         shift: i.modifiers.shift,
                     });
                     picked = Some((id, mods));
+                    clicked_at = Some((resp.rect, resp.double_clicked()));
+                } else if resp.secondary_clicked() && !selected {
+                    // The menu is for this row, whatever keys are held.
+                    picked = Some((id, Mods::default()));
                 }
                 if resp.double_clicked() {
                     acts.push(Act::Open(id));
                 }
-                resp.context_menu(|ui| {
+                let mut menu = egui::Popup::context_menu(&resp);
+                let mut fresh = false;
+                if let Some((_, frames)) = menu_at.filter(|(at, _)| *at == id) {
+                    let popup = egui::Popup::default_response_id(&resp);
+                    if frames == 0 {
+                        egui::Popup::open_id(ui.ctx(), popup);
+                    }
+                    // In its first frame a menu is only measured and holds no focus.
+                    fresh = frames < 3;
+                    menu_open = egui::Popup::is_id_open(ui.ctx(), popup);
+                    menu = menu.at_position(resp.rect.left_center() + vec2(52.0, 0.0));
+                }
+                menu.show(|ui| {
+                    if fresh {
+                        // The keyboard goes on in the menu, from its first line.
+                        let first = ui.next_auto_id();
+                        ui.memory_mut(|m| m.request_focus(first));
+                    }
                     let ids: Vec<TaskId> = if selected {
                         self.selection.ids().collect()
                     } else {
                         vec![id]
                     };
                     let tiers = ids.iter().filter_map(|id| self.priority_tier(*id));
-                    task_menu(ui, task, ids.clone(), lang, &mut acts, tiers);
+                    let fits = self.fitting(&ids);
+                    task_menu(ui, task, ids.clone(), fits, lang, &mut acts, tiers);
                 });
             }
         });
         self.row_focus = focused;
+        if let Some((id, frames)) = menu_at {
+            self.menu_at = menu_open.then_some((id, frames.saturating_add(1)));
+            if !menu_open && acts.is_empty() {
+                ui.memory_mut(|m| m.request_focus(row_id(id)));
+            }
+        }
+        let primary = self.selection.focus().or(self.selection.primary());
+        self.in_sight = primary
+            .and_then(|id| visible.iter().position(|x| *x == id))
+            .is_some_and(|i| {
+                let top = i as f32 * ROW_H - out.state.offset.y;
+                top > -1.0 && top + ROW_H < list.height() + 1.0
+            });
         if let Some((id, mods)) = picked {
             self.selection.click(id, &visible, mods);
+            if let Some((row, double)) = clicked_at {
+                self.make_way(ui, row, double, list);
+            }
         } else if ground.clicked() && ui.input(|i| i.modifiers.is_none()) {
             self.selection.clear();
         }
@@ -631,6 +675,34 @@ impl App {
         for act in acts {
             self.act(&ctx, act);
         }
+    }
+
+    /// The details that open after a click must not cover the row. But neither may the row
+    /// move away from under a double click, so low in the list they wait that long.
+    fn make_way(&mut self, ui: &Ui, row: Rect, double: bool, list: Rect) {
+        if double {
+            self.details_wait = None;
+            return;
+        }
+        let height = match self.selection.ids().take(2).count() {
+            0 => 0.0,
+            1 if self.details_open => DETAILS_H,
+            _ => DETAILS_BAR_H,
+        };
+        if row.bottom() > list.bottom() - (height - self.details_height) {
+            let second = ui.options(|o| o.input_options.max_double_click_delay);
+            self.details_wait = Some(self.now + second + 0.02);
+            self.keep_shown = true;
+        }
+    }
+
+    /// How many of these can be paused, and how many started.
+    fn fitting(&self, ids: &[TaskId]) -> (usize, usize) {
+        let count = |fits: fn(&TaskState) -> bool| {
+            let tasks = ids.iter().filter_map(|id| self.task(*id));
+            tasks.filter(|t| fits(&t.state)).count()
+        };
+        (count(model::can_pause), count(model::can_start))
     }
 
     /// How many tasks the box has, and how large they are, next to the pointer.
@@ -695,7 +767,14 @@ impl App {
             pull.to = at;
         }
         let y = pull.to.y;
-        let out = (y - list.bottom()).max(0.0) - (list.top() - y).max(0.0);
+        // Inside the edge it goes slowly: a maximized window has nothing beyond it. Not
+        // where the box began, only when pulled towards the edge.
+        let start = pull.from.y - offset + list.top();
+        let near = |depth: f32, moved: f32| match moved > EDGE {
+            true => (EDGE + depth).max(0.0),
+            false => depth.max(0.0),
+        };
+        let out = near(y - list.bottom(), y - start) - near(list.top() - y, start - y);
         let to = (offset + out.clamp(-120.0, 120.0) * 10.0 * ui.input(|i| i.stable_dt.min(0.05)))
             .clamp(0.0, most);
         if out == 0.0 || to == offset {
@@ -788,31 +867,42 @@ impl App {
 
     fn details_panel(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let chosen: Vec<TaskId> = self.selection.ids().collect();
-        let one = chosen.len() == 1;
+        let mut chosen: Vec<TaskId> = self.selection.ids().collect();
         // It keeps its size while a box is pulled, so the list stays still under the pointer.
         let (open, large) = match &self.pull {
             Some(pull) => (!pull.before.is_empty(), pull.before.ids().count() == 1),
-            None => (!chosen.is_empty(), one),
+            None => (!chosen.is_empty(), chosen.len() == 1),
         };
+        let waits = self.details_wait.filter(|until| *until > self.now);
+        self.details_wait = waits;
+        let (open, large) = match waits {
+            Some(until) => {
+                crate::app::wake(&ctx, until - self.now);
+                self.details_was
+            }
+            None => (open, large),
+        };
+        self.details_was = (open, large);
         let full = motion::opening(&ctx, Id::new("details-full"), large && self.details_open);
         let shown = motion::opening(&ctx, Id::new("details"), open);
-        let height = shown * egui::lerp(56.0..=236.0, full);
+        let height = shown * egui::lerp(DETAILS_BAR_H..=DETAILS_H, full);
         self.details_height = height;
-        if self.keep_shown {
-            // The panel that opens must not cover the row the keys went to. A clicked row
-            // stays under the pointer instead.
+        if self.keep_shown && waits.is_none() {
+            // The panel that opens must not cover the row that was chosen.
             self.keep_shown = open && (shown < 1.0 || (large && self.details_open && full < 1.0));
             self.scroll_to = self.selection.focus().or(self.scroll_to);
         }
         if height <= 0.0 {
             return;
         }
-        let task = self
-            .selection
-            .primary()
-            .and_then(|id| self.task(id))
-            .cloned();
+        // While it closes it still shows what it did, but takes no more clicks.
+        let closing = chosen.is_empty() && !open;
+        if closing {
+            chosen = std::mem::take(&mut self.details_last);
+        }
+        let one = chosen.len() == 1;
+        let first = self.selection.primary().or(chosen.first().copied());
+        let task = first.and_then(|id| self.task(id)).cloned();
         let mut acts = Vec::new();
         egui::Panel::bottom("details")
             .exact_size(height)
@@ -829,14 +919,23 @@ impl App {
                 ui.set_clip_rect(r);
                 ui.painter()
                     .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, border()));
-                // While it closes there is nothing left to show.
                 let Some(task) = task else { return };
+                // Laid out at its own height and cut off by the panel: were it to push the
+                // panel larger, the list would run on below it.
+                let place =
+                    Rect::from_min_size(ui.max_rect().min, vec2(ui.max_rect().width(), DETAILS_H));
+                let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(place));
+                if closing {
+                    ui.visuals_mut().disabled_alpha = 1.0;
+                    ui.disable();
+                }
                 ui.add_space(12.0);
                 self.details_head(ui, &task, &chosen, &mut acts);
                 if one && full > 0.0 {
                     self.details_body(ui, &task, &mut acts);
                 }
             });
+        self.details_last = chosen;
         for act in acts {
             self.act(&ctx, act);
         }
@@ -859,6 +958,8 @@ impl App {
                     };
                     if icon_button(ui, icon, tip).clicked() {
                         self.details_open = !self.details_open;
+                        // A row that was scrolled away stays there.
+                        self.keep_shown = self.in_sight;
                     }
                 }
                 more_menu(ui, lang.more(), |ui| {
@@ -866,6 +967,7 @@ impl App {
                         ui,
                         t,
                         ids.to_vec(),
+                        self.fitting(ids),
                         lang,
                         acts,
                         ids.iter().filter_map(|id| self.priority_tier(*id)),
@@ -942,10 +1044,21 @@ impl App {
                     let font = FontId::new(14.0, semibold());
                     let g = cut(ui.painter(), &name, font, text(), room);
                     let elided = g.elided;
-                    let (r, resp) = ui.allocate_exact_size(g.size(), Sense::hover());
+                    let (r, resp) = ui.allocate_exact_size(g.size(), Sense::click());
                     ui.painter().galley(r.min, g, text());
-                    if elided {
-                        resp.on_hover_text(name);
+                    if resp.has_focus() {
+                        focus_ring(ui.painter(), r.expand2(vec2(4.0, 2.0)), 4);
+                    }
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let find = lang.t("在列表中定位", "Show in the list");
+                    let resp = if elided {
+                        resp.on_hover_text(format!("{name}\n{find}"))
+                    } else {
+                        resp.on_hover_text(find)
+                    };
+                    if resp.clicked() {
+                        // Its row may have been scrolled away.
+                        self.scroll_to = self.selection.focus().or(self.selection.primary());
                     }
                     if !one {
                         self.state_counts(ui, ids);
@@ -1118,12 +1231,13 @@ impl App {
             View::List => self.details_height,
             View::Settings | View::Plugins => 0.0,
         };
-        let (mut undo, mut close) = (None, None);
+        let (mut undo, mut close, mut held) = (None, None, false);
         let area = egui::Area::new(Id::new("toasts"))
             .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -20.0 - above))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                for (i, toast) in self.toasts.iter().enumerate() {
+                for i in self.notes_shown() {
+                    let toast = &self.toasts[i];
                     let frame = Frame::new()
                         .fill(popup())
                         .stroke(Stroke::new(1.0, border_strong()))
@@ -1140,10 +1254,15 @@ impl App {
                             };
                             ui.label(ico(icon, 17.0, toast.tone.solid()));
                             ui.add(egui::Label::new(txt(&toast.text, 13.0, text())).wrap());
-                            if toast.undo.is_some() && button(ui, self.lang.act_undo()).clicked() {
-                                undo = Some(i);
+                            if toast.undo.is_some() {
+                                let r = button(ui, self.lang.act_undo()).on_hover_text("Ctrl+Z");
+                                held |= r.has_focus();
+                                if r.clicked() {
+                                    undo = Some(i);
+                                }
                             }
-                            if icon_button(ui, I_CLOSE, "").clicked() {
+                            let tip = self.lang.t("关闭", "Dismiss");
+                            if icon_button(ui, I_CLOSE, tip).clicked() {
                                 close = Some(i);
                             }
                         });
@@ -1151,7 +1270,7 @@ impl App {
                     ui.add_space(8.0);
                 }
             });
-        self.toast_hover = area.response.contains_pointer();
+        self.toast_hover = area.response.contains_pointer() || held;
         if let Some(i) = undo {
             self.undo(i);
         } else if let Some(i) = close {
@@ -1474,7 +1593,9 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         ui.scope_builder(builder, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let more = more_menu(ui, lang.more(), |ui| {
-                task_menu(ui, t, vec![t.id], lang, acts, look.priority);
+                let fits = [model::can_pause(&t.state), model::can_start(&t.state)];
+                let [pause, start] = fits.map(usize::from);
+                task_menu(ui, t, vec![t.id], (pause, start), lang, acts, look.priority);
             });
             if more.clicked() {
                 let popup = egui::Popup::default_response_id(&more);
@@ -1532,41 +1653,63 @@ fn task_menu(
     ui: &mut Ui,
     t: &TaskView,
     ids: Vec<TaskId>,
+    (pausable, startable): (usize, usize),
     lang: Lang,
     acts: &mut Vec<Act>,
     tiers: impl IntoIterator<Item = sluice_core::protocol::QueueTier>,
 ) {
     menu_space(ui);
+    // Room for the keys beside the words.
+    ui.set_max_width(264.0);
     let one = ids.len() == 1;
     let copy_all = format!("{} ({})", lang.act_copy_links(), ids.len());
     let done = t.state == TaskState::Done;
     let stopped = model::can_resume(&t.state);
-    let mut item = |ui: &mut Ui, icon, label, act: Act| {
-        if menu_item(ui, icon, label).clicked() {
+    let mut item = |ui: &mut Ui, icon, label: &str, keys: &str, act: Act| {
+        if menu_item_keys(ui, icon, label, keys).clicked() {
             acts.push(act);
             ui.close();
         }
     };
     if one && done {
-        item(ui, I_OPEN, lang.act_open(), Act::Open(t.id));
+        item(ui, I_OPEN, lang.act_open(), "Enter", Act::Open(t.id));
+    }
+    // What helps comes first; trying a dead link again would only fail again.
+    use model::RecoveryStep::{FetchNewLink, SignIn};
+    let step = model::next_step(&t.state);
+    let dead = one && matches!(step, Some(SignIn | FetchNewLink));
+    if dead {
+        item(ui, I_LINK, lang.act_relink(), "Enter", Act::Relink(t.id));
     }
     if one && t.state == TaskState::AwaitingConfirm {
-        item(ui, I_PLAY, lang.act_download(), Act::Resume(ids.clone()));
+        let act = Act::Resume(ids.clone());
+        item(ui, I_PLAY, lang.act_download(), "Space", act);
     }
     if one && t.retry.is_some() {
-        item(ui, I_PLAY, lang.act_retry_now(), Act::Resume(ids.clone()));
+        item(
+            ui,
+            I_PLAY,
+            lang.act_retry_now(),
+            "",
+            Act::Resume(ids.clone()),
+        );
     }
-    if !one || model::can_pause(&t.state) {
-        item(ui, I_PAUSE, lang.act_pause(), Act::Pause(ids.clone()));
+    // Space pauses as long as there is something to pause.
+    let space = |on: bool| if on { "Space" } else { "" };
+    if pausable > 0 {
+        let label = lang.for_some(lang.act_pause(), pausable, ids.len());
+        item(ui, I_PAUSE, &label, "Space", Act::Pause(ids.clone()));
     }
-    if !one || stopped {
+    if stopped && one || !one && startable > 0 {
         let failed = one && matches!(t.state, TaskState::Failed { .. });
         let label = if failed {
             lang.act_retry()
         } else {
             lang.act_resume()
         };
-        item(ui, I_PLAY, label, Act::Resume(ids.clone()));
+        let label = lang.for_some(label, startable, ids.len());
+        let act = Act::Resume(ids.clone());
+        item(ui, I_PLAY, &label, space(pausable == 0), act);
     }
     use sluice_core::protocol::QueueTier;
     let (mut normal, mut priority) = (false, false);
@@ -1579,6 +1722,7 @@ fn task_menu(
             ui,
             I_CHEVRON_UP,
             crate::priority_ui::label(lang, "priority.set_next"),
+            "Ctrl+Shift+↑",
             Act::Priority(ids.clone(), true),
         );
     }
@@ -1587,24 +1731,34 @@ fn task_menu(
             ui,
             I_CHEVRON_DOWN,
             crate::priority_ui::label(lang, "priority.restore_normal"),
+            "Ctrl+Shift+↓",
             Act::Priority(ids.clone(), false),
         );
     }
     if one {
-        item(ui, I_FOLDER, lang.act_open_folder(), Act::OpenFolder(t.id));
-        item(ui, I_COPY, lang.act_copy_link(), Act::CopyLinks(vec![t.id]));
-        if stopped {
-            item(ui, I_LINK, lang.act_relink(), Act::Relink(t.id));
+        let act = Act::OpenFolder(t.id);
+        item(ui, I_FOLDER, lang.act_open_folder(), "", act);
+        let act = Act::CopyLinks(vec![t.id]);
+        item(ui, I_COPY, lang.act_copy_link(), "Ctrl+C", act);
+        if stopped && !dead {
+            item(ui, I_LINK, lang.act_relink(), "", Act::Relink(t.id));
         }
     } else {
-        item(ui, I_COPY, &copy_all, Act::CopyLinks(ids.clone()));
+        item(ui, I_COPY, &copy_all, "Ctrl+C", Act::CopyLinks(ids.clone()));
     }
     if t.state.is_finished() || !one {
-        item(ui, I_REFRESH, lang.act_again(), Act::Again(ids.clone()));
+        item(ui, I_REFRESH, lang.act_again(), "", Act::Again(ids.clone()));
     }
     menu_line(ui);
-    item(ui, I_CLOSE, lang.act_remove(), Act::Remove(ids.clone()));
-    item(ui, I_DELETE, lang.act_remove_file(), Act::RemoveFiles(ids));
+    item(
+        ui,
+        I_CLOSE,
+        lang.act_remove(),
+        "Del",
+        Act::Remove(ids.clone()),
+    );
+    let act = Act::RemoveFiles(ids);
+    item(ui, I_DELETE, lang.act_remove_file(), "Shift+Del", act);
 }
 
 /// How far each part of the file is.
