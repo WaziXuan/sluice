@@ -93,6 +93,8 @@ AwaitingConfirm ─确认─> Queued ─> Probing ─> Running ─(HLS)─> Merg
 
 - 自动重试在引擎里做；用完才到 `Failed`。
 - 进程意外退出后，活动中的任务回到 `Queued`；`Paused` 保持暂停；`AwaitingConfirm` 保留。
+- Windows 注销或关机时，先停下并保存，再回答“可以结束”（最多 4.5 秒）。只是询问时不停：关机可能被别的程序取消。
+- 有任务在下载时不让电脑睡眠（屏幕照常关闭）；都在等网络或没有任务时放开。
 - `Done` 的任务 `Resume` 是错误，不重新下载。
 
 ## 6. 界面

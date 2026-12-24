@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod args;
+mod awake;
 mod daemon;
 mod factory;
 mod hand_over;

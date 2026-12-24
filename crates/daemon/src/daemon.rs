@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::args::Args;
+use crate::awake::Awake;
 use crate::launcher::WindowLauncher;
 use crate::logs::Log;
 use crate::ndm::{self, Bridge};
@@ -358,6 +359,7 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
         // Reconcile restored tasks: open confirm windows for AwaitingConfirm,
         // and seed `finished_seen` with already-Done tasks so we do not re-notify them.
         if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
+            state.awake.see_all(&tasks);
             for task in tasks {
                 match &task.state {
                     TaskState::Done => {
@@ -373,11 +375,13 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
         loop {
             match events.recv().await {
                 Ok(Event::Task { task }) => {
+                    state.awake.see(&task);
                     handle_task_event(*task, &windows, &log, &mut state, &live);
                 }
                 Ok(Event::Removed { id }) => {
                     state.confirm_opened.remove(&id);
                     state.finished_seen.remove(&id);
+                    state.awake.forget(id);
                 }
                 Ok(Event::Settings { settings }) => {
                     live.apply(&settings);
@@ -386,6 +390,7 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
                     // Events were lost: re-list tasks and settings so tray and
                     // confirm windows stay in sync.
                     if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
+                        state.awake.see_all(&tasks);
                         for task in tasks {
                             handle_task_event(task, &windows, &log, &mut state, &live);
                         }
@@ -605,6 +610,7 @@ struct WatchState {
     finished_seen: HashSet<TaskId>,
     /// Tasks that were on their way this session, so that their failure is news.
     under_way: HashSet<TaskId>,
+    awake: Awake,
 }
 
 fn handle_task_event(
