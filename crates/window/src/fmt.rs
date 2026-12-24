@@ -33,6 +33,11 @@ pub fn fmt_speed(bytes_per_sec: u64) -> String {
     }
 }
 
+/// The speed of everything together: nothing yet is "0 B/s" there.
+pub fn total_speed(bytes_per_sec: u64) -> String {
+    format!("{}/s", fmt_size(bytes_per_sec))
+}
+
 pub fn fmt_eta(lang: Lang, eta_secs: Option<u64>) -> String {
     let Some(secs) = eta_secs else {
         return "—".to_string();
@@ -98,6 +103,12 @@ pub fn percent_text(view: &TaskView) -> String {
         return format!("{done}/{all}");
     }
     "—".to_string()
+}
+
+/// The percentage of a row; none while it cannot be known.
+pub fn row_percent(view: &TaskView) -> Option<String> {
+    let known = view.total.is_some_and(|t| t > 0) || view.pieces_done.is_some_and(|(_, n)| n > 0);
+    known.then(|| format!("{:.0}%", progress_fraction(view) * 100.0))
 }
 
 /// Size column: total size, or bytes downloaded so far when the total is unknown.
@@ -214,6 +225,8 @@ mod tests {
         hls.pieces_done = Some((3, 12));
         assert!((progress_fraction(&hls) - 0.25).abs() < 1e-6);
         assert_eq!(percent_text(&hls), "3/12");
+        assert_eq!(row_percent(&hls).as_deref(), Some("25%"));
+        assert_eq!(row_percent(&unknown), None);
 
         // A zero total must not divide by zero.
         let zero = view(TaskState::Running, Some(0), 0);

@@ -1,29 +1,32 @@
 //! Palette and egui styling: Windows 11 restraint, mica material when available,
 //! follows the system light/dark setting. Accent is deep teal, never blue or purple.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 
 pub use crate::glyphs::*;
 use eframe::egui::{self, Color32, FontFamily, FontId, Margin, Stroke, TextStyle, Theme, vec2};
 
-static DARK: AtomicBool = AtomicBool::new(false);
-static GLASS: AtomicBool = AtomicBool::new(false);
+// Only the thread that draws asks for colours.
+thread_local! {
+    static DARK: Cell<bool> = const { Cell::new(false) };
+    static GLASS: Cell<bool> = const { Cell::new(false) };
+}
 
 pub fn set_dark(dark: bool) {
-    DARK.store(dark, Ordering::Relaxed);
+    DARK.set(dark);
 }
 
 pub fn is_dark() -> bool {
-    DARK.load(Ordering::Relaxed)
+    DARK.get()
 }
 
 /// On the mica material, surfaces are thin layers of white or black instead of solid fills.
 pub fn set_glass(on: bool) {
-    GLASS.store(on, Ordering::Relaxed);
+    GLASS.set(on);
 }
 
 pub fn is_glass() -> bool {
-    GLASS.load(Ordering::Relaxed)
+    GLASS.get()
 }
 
 /// (light, dark)
@@ -52,7 +55,7 @@ pub fn sidebar() -> Color32 {
 }
 
 pub fn surface() -> Color32 {
-    layer((0xFCFCFB, 0x1A1F1D), (0xFFFFFF, 190), (0xE6F0EB, 13))
+    layer((0xFCFCFB, 0x1D2320), (0xFFFFFF, 190), (0xE6F0EB, 18))
 }
 
 pub fn raised() -> Color32 {
@@ -74,7 +77,7 @@ pub fn border() -> Color32 {
 
 /// Outline of a field: at least 3:1 contrast, like `outline`.
 pub fn border_strong() -> Color32 {
-    c(0x7D8882, 0x6E7873)
+    c(0x757F7A, 0x7E8883)
 }
 
 pub fn field_bg() -> Color32 {
@@ -203,21 +206,17 @@ pub fn icons() -> FontFamily {
     FontFamily::Name("icons".into())
 }
 
-/// The symbol of a kind of file, and its colour on a soft tile of the same hue.
-pub fn category_icon(category: sluice_core::Category) -> (char, Color32, Color32) {
+/// The symbol of a kind of file. Kinds differ by shape only: colour is kept for states.
+pub fn category_icon(category: sluice_core::Category) -> char {
     use sluice_core::Category::*;
     match category {
-        Video => (I_KIND_VIDEO, c(0x8A3D2B, 0xDFA08C), c(0xF4E7E3, 0x33231E)),
-        Audio => (I_KIND_AUDIO, c(0x3D6438, 0x9FC697), c(0xE6EDE4, 0x202B1F)),
-        Image => (I_KIND_IMAGE, c(0x7A5616, 0xD8B776), c(0xF3ECDE, 0x2E271A)),
-        Document => (
-            I_KIND_DOCUMENT,
-            c(0x4D4D42, 0xC4C3B4),
-            c(0xEAEAE5, 0x282823),
-        ),
-        Archive => (I_KIND_ARCHIVE, c(0x6D4E35, 0xCEAA89), c(0xEFE8E1, 0x2C241D)),
-        Program => (I_KIND_PROGRAM, c(0x165E53, 0x7AC7B3), c(0xDFEBE8, 0x1A2D28)),
-        Other => (I_KIND_OTHER, c(0x4F5A55, 0xB1BBB6), c(0xE6E9E7, 0x252A28)),
+        Video => I_KIND_VIDEO,
+        Audio => I_KIND_AUDIO,
+        Image => I_KIND_IMAGE,
+        Document => I_KIND_DOCUMENT,
+        Archive => I_KIND_ARCHIVE,
+        Program => I_KIND_PROGRAM,
+        Other => I_KIND_OTHER,
     }
 }
 
@@ -333,7 +332,7 @@ fn style_for(ctx: &egui::Context, dark: bool) {
         .into();
         s.spacing.item_spacing = vec2(8.0, 6.0);
         s.spacing.button_padding = vec2(10.0, 4.0);
-        s.spacing.interact_size.y = 30.0;
+        s.spacing.interact_size.y = 32.0;
         s.spacing.window_margin = Margin::same(24);
         s.spacing.menu_margin = Margin::same(6);
         s.spacing.scroll.fade.strength = 0.0;
@@ -444,5 +443,102 @@ mod typography_tests {
                     .any(|a| a.tag == "wght" && a.range.contains(weight))
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    fn over(top: Color32, below: [f64; 3]) -> [f64; 3] {
+        let [r, g, b, a] = top.to_srgba_unmultiplied();
+        let a = f64::from(a) / 255.0;
+        let mix = |i: usize, c: u8| f64::from(c) / 255.0 * a + below[i] * (1.0 - a);
+        [mix(0, r), mix(1, g), mix(2, b)]
+    }
+
+    fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let light = |c: [f64; 3]| {
+            let part = |x: f64| {
+                if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(c[0]) + 0.7152 * part(c[1]) + 0.0722 * part(c[2])
+        };
+        let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+        a.max(b) / a.min(b)
+    }
+
+    /// Every pair that is drawn, in both themes, solid and on the window's material. That is
+    /// taken as what Windows shows for a grey desktop: the wallpaper tints it a little.
+    #[test]
+    fn every_text_and_outline_can_be_read() {
+        let mut bad = Vec::new();
+        for (dark, glass) in [(false, false), (true, false), (false, true), (true, true)] {
+            set_dark(dark);
+            set_glass(glass);
+            let base = if dark { [0.125; 3] } else { [0.953; 3] };
+            let page = over(bg(), base);
+            let side = over(sidebar(), base);
+            let panel = over(surface(), page);
+            let menu = over(popup(), base);
+            let grounds = [
+                ("page", page),
+                ("sidebar", side),
+                ("panel", panel),
+                ("menu", menu),
+                ("row under the pointer", over(hover(), page)),
+                ("selected row", over(selected_bg(), page)),
+                ("item under the pointer", over(hover(), side)),
+                ("selected item", over(selected_bg(), side)),
+                ("menu line", over(hover(), menu)),
+            ];
+            let inks = [
+                ("text", text(), 4.5),
+                ("text2", text2(), 4.5),
+                ("text3", text3(), 4.5),
+                ("accent", accent(), 4.5),
+                ("success", success(), 4.5),
+                ("warning", warning(), 4.5),
+                ("danger", danger(), 4.5),
+                ("outline", outline(), 3.0),
+            ];
+            let mut check = |ink: &str, top: Color32, ground: &str, below, least: f64| {
+                let got = contrast(over(top, below), below);
+                if got < least {
+                    bad.push(format!(
+                        "{ink} on {ground}: {got:.2} dark={dark} glass={glass}"
+                    ));
+                }
+            };
+            for (ground, below) in grounds {
+                for (ink, top, least) in inks {
+                    check(ink, top, ground, below, least);
+                }
+            }
+            let button = over(accent_fill(), page);
+            check("on_accent", on_accent(), "accent", button, 4.5);
+            for (name, below) in [("switch", panel), ("switch on the page", page)] {
+                check("outline", outline(), name, over(raised(), below), 3.0);
+            }
+            for tone in [
+                Tone::Green,
+                Tone::Yellow,
+                Tone::Red,
+                Tone::Gray,
+                Tone::Accent,
+            ] {
+                check("chip", tone.fg(), "its plate", over(tone.bg(), menu), 4.5);
+            }
+            let field = over(field_bg(), page);
+            check("text", text(), "field", field, 4.5);
+            check("hint", text3(), "field", field, 4.5);
+        }
+        set_dark(false);
+        set_glass(false);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }

@@ -18,30 +18,41 @@ use crate::widgets::*;
 
 /// Height of one list row; the virtual list depends on it being constant.
 pub const ROW_H: f32 = 56.0;
+const HEAD_H: f32 = 28.0;
 const PAD: f32 = 12.0;
-const GAP: f32 = 14.0;
+const GAP: f32 = 16.0;
+/// From the start of a row to its text: the symbol of the file stands in between.
+const TEXT_AT: f32 = 36.0;
+/// What the percentage takes of the progress column.
+const PERCENT_W: f32 = 44.0;
+/// Two buttons with a gap.
+const BUTTONS_W: f32 = 2.0 * ICON_BUTTON.x + 4.0;
+/// The two lines of a row, from its middle.
+const LINE: f32 = 10.0;
 
-/// Where the columns of a row are: name, progress, speed, time left, size, buttons.
-struct Columns([egui::Rangef; 6]);
+/// Where the columns of a row are: name, progress, size, buttons. Speed and time left stand
+/// under the bar: as columns they were empty for every task that does not run.
+struct Columns([egui::Rangef; 4]);
 
 impl Columns {
     fn new(rect: Rect) -> Self {
-        // A narrow window does without the time left.
-        let eta = if rect.width() < 700.0 { 0.0 } else { 84.0 };
-        let progress = if rect.width() < 700.0 { 104.0 } else { 136.0 };
-        let widths = [progress, 82.0, eta, 72.0, 60.0];
-        let mut columns = [egui::Rangef::NOTHING; 6];
+        let progress = (rect.width() * 0.06).floor() * 4.0;
+        let widths = [progress.clamp(152.0, 264.0), 72.0, BUTTONS_W];
+        let mut columns = [egui::Rangef::NOTHING; 4];
         let mut right = rect.right() - PAD + 4.0;
         for (i, w) in widths.iter().enumerate().rev() {
             columns[i + 1] = egui::Rangef::new(right - w, right);
-            if *w > 0.0 {
-                right -= w + GAP;
-            }
+            right -= w + GAP;
         }
         columns[0] = egui::Rangef::new(rect.left() + PAD, right);
         Columns(columns)
     }
 }
+
+/// Height of the panel below the list: only the head, and all of it.
+const DETAILS_H: (f32, f32) = (56.0, 180.0);
+/// One line of facts in it.
+const FACT_H: f32 = 28.0;
 
 fn categories_open(choice: Option<bool>, height: f32) -> bool {
     choice.unwrap_or(height >= 700.)
@@ -78,7 +89,7 @@ impl App {
                 let margin = Margin {
                     left: 28,
                     right: 28,
-                    top: 22,
+                    top: 20,
                     bottom: if self.view == View::List { 0 } else { 16 },
                 };
                 egui::CentralPanel::default()
@@ -115,7 +126,7 @@ impl App {
         let frame = Frame::new().fill(sidebar()).inner_margin(Margin {
             left: 12,
             right: 12,
-            top: 18,
+            top: 20,
             bottom: 12,
         });
         let panel = egui::Panel::left("nav")
@@ -125,7 +136,7 @@ impl App {
             .frame(frame)
             .show(ui, |ui| {
                 self.brand(ui);
-                ui.add_space(18.0);
+                ui.add_space(16.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let (mut bar, mut pushed) = (None, 0.0f32);
                 let mut item = |ui: &mut Ui, icon, label, n: usize, tone, on, tip: &str| {
@@ -147,7 +158,8 @@ impl App {
                     let (icon, tone) = match f {
                         Filter::Active => (I_ACTIVE, active),
                         Filter::Done => (I_DONE, Tone::Gray),
-                        Filter::Failed => (I_FAILED, Tone::Red),
+                        Filter::Failed if n > 0 => (I_FAILED, Tone::Red),
+                        Filter::Failed => (I_FAILED, Tone::Gray),
                         _ => (I_ALL, Tone::Gray),
                     };
                     let tip = format!("Ctrl+{}", i + 1);
@@ -158,45 +170,34 @@ impl App {
                 ui.add_space(12.0);
 
                 let open = categories_open(self.categories, ctx.content_rect().height());
-                let active =
-                    matches!(self.filter, Filter::Kind(_)) && self.view == View::List && !open;
-                let label = if active {
-                    self.filter.label(lang)
-                } else {
-                    lang.kinds()
-                };
-                let icon = if open { I_CHEVRON_DOWN } else { I_FOLDER };
-                if item(
-                    ui,
-                    icon,
-                    label,
-                    0,
-                    Tone::Gray,
-                    active,
-                    lang.t("展开或收起文件分类", "Expand or collapse file types"),
-                ) {
+                if kinds_head(ui, lang.kinds(), open)
+                    .on_hover_text(lang.t("展开或收起文件分类", "Expand or collapse file types"))
+                    .clicked()
+                {
                     self.categories = Some(!open);
                 }
-                if open {
-                    ui.indent("file-kinds", |ui| {
-                        for (f, n) in kinds {
-                            let Filter::Kind(category) = f else { continue };
-                            let (icon, ..) = category_icon(category);
-                            if item(ui, icon, f.label(lang), n, Tone::Gray, on(f), "") {
-                                go = Some(f);
-                            }
-                        }
-                    });
+                for (f, n) in kinds {
+                    let Filter::Kind(category) = f else { continue };
+                    // Closed, it still shows the kind that is on the page.
+                    if (open || on(f))
+                        && item(
+                            ui,
+                            category_icon(category),
+                            f.label(lang),
+                            n,
+                            Tone::Gray,
+                            on(f),
+                            "",
+                        )
+                    {
+                        go = Some(f);
+                    }
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     if self.traffic(ui) {
                         go = Some(Filter::Active);
                     }
-                    ui.add_space(8.0);
-                    let size = vec2(ui.available_width(), 1.0);
-                    let (line, _) = ui.allocate_exact_size(size, Sense::hover());
-                    ui.painter().rect_filled(line, 0, border());
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     let on = self.view == View::Settings;
                     settings = item(ui, I_SETTINGS, lang.settings(), 0, Tone::Gray, on, "Ctrl+5");
                     plugins = item(
@@ -283,8 +284,7 @@ impl App {
         } else if running == 0 {
             (Tone::Gray, lang.idle().to_string(), String::new())
         } else {
-            let first = fmt::fmt_speed(speed).replace('—', "0 B/s");
-            (Tone::Accent, first, lang.running(running))
+            (Tone::Accent, fmt::total_speed(speed), lang.running(running))
         };
         let second = match self.settings.speed_limit {
             0 => second,
@@ -317,8 +317,12 @@ impl App {
             p.text(at, Align2::CENTER_CENTER, icon, font, tone.solid());
             let left = r.left() + 40.0;
             let room = r.right() - left - 6.0;
-            let g = cut(p, &first, FontId::new(12.0, semibold()), text2(), room);
-            p.galley(egui::pos2(left, r.top() + y - g.size().y / 2.0), g, text2());
+            let (font, color) = match tone {
+                Tone::Accent => (FontId::new(13.0, semibold()), text()),
+                _ => (plain(12.0), text2()),
+            };
+            let g = cut_tabular(p, &first, font, color, room);
+            p.galley(egui::pos2(left, r.top() + y - g.size().y / 2.0), g, color);
             let g = cut(p, &second, plain(11.0), text3(), room);
             p.galley(
                 egui::pos2(left, r.top() + 32.0 - g.size().y / 2.0),
@@ -330,6 +334,7 @@ impl App {
         feel(ui, Feel::Tile, paint)
             .0
             .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(lang.t("查看未完成的任务", "Show unfinished downloads"))
             .clicked()
     }
 
@@ -343,12 +348,21 @@ impl App {
             n => n.to_string(),
         };
         let narrow = ui.available_width() < 640.0;
+        // Without a single task there is nothing to search or sort, and the button to begin
+        // with stands in the middle.
+        let nothing = self.tasks.is_empty() && self.search.is_empty();
         page_header(ui, title, &n, |ui| {
+            if nothing && self.filter == Filter::All {
+                return;
+            }
             if primary_ico_button(ui, I_ADD, lang.act_new())
                 .on_hover_text("Ctrl+N")
                 .clicked()
             {
                 self.open_new("");
+            }
+            if nothing {
+                return;
             }
             self.list_menu(ui);
             let (sort, reverse) = (self.sort, self.reverse);
@@ -364,7 +378,7 @@ impl App {
                     self.sort_by(sort, !reverse);
                 }
             });
-            self.search_field(ui, if narrow { 130.0 } else { 190.0 });
+            self.search_field(ui, if narrow { 140.0 } else { 200.0 });
         });
         if !self.connected {
             self.offline_banner(ui);
@@ -423,21 +437,37 @@ impl App {
 
     fn search_field(&mut self, ui: &mut Ui, width: f32) {
         let lang = self.lang;
-        let edit =
-            line_edit(&mut self.search, SEARCH_ID, lang.search()).desired_width(width - 24.0);
+        let edit = line_edit(&mut self.search, SEARCH_ID, lang.search()).desired_width(width);
         let r = ui
             .scope(|ui| {
                 let w = &mut ui.visuals_mut().widgets;
                 w.inactive.bg_stroke = Stroke::new(1.0, border_strong());
                 w.hovered.bg_stroke = Stroke::new(1.0, text3());
-                ui.add(edit.margin(Margin {
+                let margin = Margin {
                     left: 30,
-                    right: 8,
+                    right: 30,
                     top: 7,
                     bottom: 7,
-                }))
+                };
+                let height = vec2(0.0, CONTROL_H);
+                ui.add(
+                    edit.margin(margin)
+                        .min_size(height)
+                        .vertical_align(Align::Center),
+                )
             })
             .inner;
+        if !self.search.is_empty() {
+            let place = r.rect.right_center() - vec2(18.0, 0.0);
+            let place = Rect::from_center_size(place, ICON_BUTTON);
+            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(place));
+            let tip = lang.t("清除搜索", "Clear search");
+            if icon_button(&mut inside, I_CLOSE, tip).clicked() {
+                self.search.clear();
+                self.dirty_list = true;
+                r.request_focus();
+            }
+        }
         ui.painter().text(
             r.rect.left_center() + vec2(16.0, 0.0),
             Align2::CENTER_CENTER,
@@ -479,20 +509,11 @@ impl App {
     fn rows(&mut self, ui: &mut Ui) {
         let lang = self.lang;
         ui.spacing_mut().item_spacing.y = 0.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEAD_H), Sense::hover());
         let columns = Columns::new(rect);
-        let names = [
-            lang.col_name(),
-            lang.col_progress(),
-            lang.col_speed(),
-            lang.col_eta(),
-            lang.col_size(),
-        ];
+        let names = [lang.col_name(), lang.col_progress(), lang.col_size()];
         for (i, name) in names.into_iter().enumerate() {
             let range = columns.0[i];
-            if range.span() <= 0.0 {
-                continue;
-            }
             let (x, align) = if i < 2 {
                 (range.min, Align2::LEFT_CENTER)
             } else {
@@ -501,7 +522,7 @@ impl App {
             let at = egui::pos2(x, rect.center().y);
             match i {
                 0 => self.heading(ui, at, align, name, Sort::Name),
-                4 => self.heading(ui, at, align, name, Sort::Size),
+                2 => self.heading(ui, at, align, name, Sort::Size),
                 _ => {
                     ui.painter().text(at, align, name, plain(12.0), text3());
                 }
@@ -565,13 +586,11 @@ impl App {
                 let id = visible[i];
                 let Some(task) = self.task(id) else { continue };
                 let selected = self.selection.contains(id);
-                let next = visible.get(i + 1);
                 let look = Look {
                     selected,
                     sole,
                     focus: focus == Some(id),
                     stop: stop == Some(id),
-                    line: !next.is_some_and(|id| self.selection.contains(*id)),
                     priority: self.priority_tier(id),
                 };
                 let resp = row(ui, task, look, lang, &mut acts);
@@ -761,8 +780,8 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.36 - 40.0).max(12.0));
             let icon = if searching { I_SEARCH } else { I_EMPTY };
-            ui.label(ico(icon, 60.0, text3()));
-            ui.add_space(8.0);
+            ui.label(ico(icon, 40.0, text3()));
+            ui.add_space(12.0);
             ui.label(sbt(title, 15.0, text()));
             ui.label(txt(body, 13.0, text3()));
             if searching || self.filter != Filter::All {
@@ -773,8 +792,11 @@ impl App {
                     self.show(Filter::All);
                 }
             } else {
-                ui.add_space(12.0);
-                if ico_button(ui, I_ADD, lang.act_new()).clicked() {
+                ui.add_space(16.0);
+                if primary_ico_button(ui, I_ADD, lang.act_new())
+                    .on_hover_text("Ctrl+N")
+                    .clicked()
+                {
                     self.open_new("");
                 }
             }
@@ -794,7 +816,7 @@ impl App {
         };
         let full = motion::opening(&ctx, Id::new("details-full"), large && self.details_open);
         let shown = motion::opening(&ctx, Id::new("details"), open);
-        let height = shown * egui::lerp(56.0..=236.0, full);
+        let height = shown * egui::lerp(DETAILS_H.0..=DETAILS_H.1, full);
         self.details_height = height;
         if self.keep_shown {
             // The panel that opens must not cover the row the keys went to. A clicked row
@@ -828,6 +850,7 @@ impl App {
                     .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, border()));
                 // While it closes there is nothing left to show.
                 let Some(task) = task else { return };
+                ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(12.0);
                 self.details_head(ui, &task, &chosen, &mut acts);
                 if one && full > 0.0 {
@@ -845,7 +868,7 @@ impl App {
         // A narrow window does without the button: Esc and a click beside the rows do it too.
         let roomy = ui.available_width() > 760.0;
         ui.horizontal(|ui| {
-            ui.set_min_height(CONTROL_H);
+            ui.set_height(CONTROL_H);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if one {
@@ -993,115 +1016,87 @@ impl App {
 
     fn details_body(&mut self, ui: &mut Ui, t: &TaskView, acts: &mut Vec<Act>) {
         let lang = self.lang;
-        let done = t.state == TaskState::Done;
-        ui.add_space(2.0);
-        let mut facts = Vec::new();
-        match &t.state {
-            TaskState::Failed { error } => {
-                let text = model::failure_text(lang, error);
-                facts.push(text.trim_end_matches('.').to_string());
-            }
-            state => facts.push(
-                waiting_retry(ui.ctx(), lang, t)
-                    .unwrap_or_else(|| model::status_of(state).label(lang).to_string()),
-            ),
-        }
-        match t.total {
-            Some(total) if !done => facts.push(format!(
-                "{} / {}",
-                fmt::fmt_size(t.done),
-                fmt::fmt_size(total)
-            )),
-            _ => facts.push(fmt::size_text(t)),
-        }
-        if let Some((n, all)) = t.pieces_done.filter(|_| !done) {
-            facts.push(format!("{} {n}/{all}", lang.segments()));
-        }
-        if t.kind == TaskKind::Http && !done {
-            facts.push(if t.resumable {
-                lang.resumable().into()
-            } else {
-                lang.not_resumable().into()
-            });
-        }
-        let failed = matches!(t.state, TaskState::Failed { .. });
-        let color = if failed { danger() } else { text2() };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let tone = tone_of(&t.state);
-            ui.label(ico(state_icon(&t.state), 15.0, tone.solid()));
-            one_line(ui, &facts.join(" · "), 12.0, color);
-        });
         ui.add_space(4.0);
-        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-        paint_pieces(ui.painter(), bar, t);
+        in_line(ui, 16.0, |ui| details_facts(ui, lang, t));
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            // As high as the fields from the start, or the first words sit higher.
-            ui.set_min_height(if done { 28.0 } else { CONTROL_H });
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if done {
-                ui.label(ico(I_CLOCK, 15.0, text3()));
-                let at = t.finished_unix.unwrap_or(t.created_unix);
-                ui.label(txt(lang.finished_at(), 12.0, text3()));
-                ui.label(txt(lang.moment(at), 12.0, text2()));
-                return;
-            }
-            let mut tune = match &self.tuning {
-                Some(x) if x.id == t.id => (x.connections, x.speed_limit),
-                _ => (t.connections, t.speed_limit),
-            };
-            ui.label(ico(I_CONNECTIONS, 15.0, text3()));
-            ui.label(txt(lang.connections(), 12.0, text3()));
-            let drag = egui::DragValue::new(&mut tune.0).range(1..=32).speed(0.1);
-            let mut changed = number(ui, drag).changed();
-            ui.add_space(12.0);
-            ui.label(ico(I_LIMIT, 15.0, text3()));
-            ui.label(txt(lang.speed_limit(), 12.0, text3()));
-            changed |= limit_number(ui, &mut tune.1, lang.no_limit()).changed();
-            if changed {
-                self.tuning = Some(Tuning {
-                    id: t.id,
-                    connections: tune.0,
-                    speed_limit: tune.1,
-                    due: self.now + 0.5,
-                });
-                ui.ctx().request_repaint();
-            }
-            ui.add_space(12.0);
-            ui.label(ico(I_CLOCK, 15.0, text3()));
-            ui.label(txt(lang.added_at(), 12.0, text3()));
-            ui.label(txt(lang.moment(t.created_unix), 12.0, text2()));
-        });
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.add_space(2.0);
-        let dir = t.dir.display().to_string();
-        let lines = [
-            (lang.link(), t.url.as_str(), I_COPY, lang.act_copy_link()),
-            (lang.saved_to(), &dir, I_FOLDER, lang.act_open_folder()),
+        let labels = [
+            lang.connections(),
+            lang.link(),
+            lang.saved_to(),
+            lang.added_at(),
         ];
-        for (i, (label, value, icon, tip)) in lines.into_iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.set_height(28.0);
-                ui.allocate_ui_with_layout(
-                    vec2(60.0, 28.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.set_min_width(60.0);
-                        ui.label(txt(label, 12.0, text3()));
-                    },
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, icon, tip).clicked() {
-                        acts.push([Act::CopyLinks(vec![t.id]), Act::OpenFolder(t.id)][i].clone());
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        one_line(ui, value, 12.0, text2());
-                    });
-                });
+        let wide = |label: &str| {
+            let font = plain(12.0);
+            let g = ui.painter().layout_no_wrap(label.to_owned(), font, text3());
+            g.size().x
+        };
+        let label_w = labels.map(wide).into_iter().fold(0.0, f32::max).ceil() + 16.0;
+        if t.state == TaskState::Done {
+            fact(ui, label_w, lang.added_at(), |ui| {
+                ui.label(txt(lang.moment(t.created_unix), 12.0, text2()));
+            });
+        } else {
+            let size = vec2(ui.available_width(), 8.0);
+            let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
+            paint_pieces(ui.painter(), bar, t);
+            ui.add_space(8.0);
+            fact(ui, label_w, lang.connections(), |ui| self.tune(ui, t));
+        }
+        let dir = t.dir.display().to_string();
+        let copy = Act::CopyLinks(vec![t.id]);
+        let lines = [
+            (lang.link(), &t.url, I_COPY, lang.act_copy_link(), copy),
+            (
+                lang.saved_to(),
+                &dir,
+                I_FOLDER,
+                lang.act_open_folder(),
+                Act::OpenFolder(t.id),
+            ),
+        ];
+        for (label, value, icon, tip, act) in lines {
+            fact(ui, label_w, label, |ui| {
+                // The button stands right behind the text and keeps its room when that is long.
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let room = ui.available_width() - ICON_BUTTON.x - 4.0;
+                let g = cut(ui.painter(), value, plain(12.0), text2(), room);
+                let elided = g.elided;
+                let (r, resp) = ui.allocate_exact_size(g.size(), Sense::hover());
+                ui.painter().galley(r.min, g, text2());
+                if elided {
+                    resp.on_hover_text(value);
+                }
+                if icon_button(ui, icon, tip).clicked() {
+                    acts.push(act);
+                }
             });
         }
+    }
+
+    /// Connections and speed limit of a task, and when it was added.
+    fn tune(&mut self, ui: &mut Ui, t: &TaskView) {
+        let lang = self.lang;
+        let mut tune = match &self.tuning {
+            Some(x) if x.id == t.id => (x.connections, x.speed_limit),
+            _ => (t.connections, t.speed_limit),
+        };
+        let drag = egui::DragValue::new(&mut tune.0).range(1..=32).speed(0.1);
+        let mut changed = inline_number(ui, drag).changed();
+        ui.add_space(24.0);
+        ui.label(txt(lang.speed_limit(), 12.0, text3()));
+        changed |= inline_limit(ui, &mut tune.1, lang.no_limit()).changed();
+        if changed {
+            self.tuning = Some(Tuning {
+                id: t.id,
+                connections: tune.0,
+                speed_limit: tune.1,
+                due: self.now + 0.5,
+            });
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(24.0);
+        ui.label(txt(lang.added_at(), 12.0, text3()));
+        ui.label(txt(lang.moment(t.created_unix), 12.0, text2()));
     }
 
     // ------------------------------------------------------------ notes
@@ -1157,6 +1152,107 @@ impl App {
     }
 }
 
+/// A line that is exactly this high, whatever is in it.
+fn in_line(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) {
+    let size = vec2(ui.available_width(), height);
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    let line = egui::UiBuilder::new()
+        .max_rect(r)
+        .layout(Layout::left_to_right(Align::Center));
+    add(&mut ui.new_child(line));
+}
+
+/// One line of the details: what it is in a fixed column, then the value.
+fn fact(ui: &mut Ui, label_w: f32, label: &str, value: impl FnOnce(&mut Ui)) {
+    in_line(ui, FACT_H, |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (r, _) = ui.allocate_exact_size(vec2(label_w - 8.0, FACT_H), Sense::hover());
+        ui.painter().text(
+            r.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            plain(12.0),
+            text3(),
+        );
+        value(ui);
+    });
+}
+
+/// State, size and whether it can be resumed, in one line under the name.
+fn details_facts(ui: &mut Ui, lang: Lang, t: &TaskView) {
+    let done = t.state == TaskState::Done;
+    let mut facts = Vec::new();
+    match &t.state {
+        TaskState::Failed { error } => {
+            let text = model::failure_text(lang, error);
+            facts.push(text.trim_end_matches('.').to_string());
+        }
+        state => facts.push(
+            waiting_retry(ui.ctx(), lang, t)
+                .unwrap_or_else(|| model::status_of(state).label(lang).to_string()),
+        ),
+    }
+    if done {
+        facts.push(lang.moment(t.finished_unix.unwrap_or(t.created_unix)));
+    }
+    match t.total {
+        Some(total) if !done => facts.push(format!(
+            "{} / {}",
+            fmt::fmt_size(t.done),
+            fmt::fmt_size(total)
+        )),
+        _ => facts.push(fmt::size_text(t)),
+    }
+    if let Some((n, all)) = t.pieces_done.filter(|_| !done) {
+        facts.push(format!("{} {n}/{all}", lang.segments()));
+    }
+    if t.kind == TaskKind::Http && !done {
+        facts.push(if t.resumable {
+            lang.resumable().into()
+        } else {
+            lang.not_resumable().into()
+        });
+    }
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let tone = tone_of(&t.state);
+    ui.label(ico(row_icon(t), 15.0, tone.solid()));
+    let line = facts.join(" · ");
+    let live = !done && !matches!(t.state, TaskState::Failed { .. });
+    let fit = if live { cut_tabular } else { cut };
+    let room = ui.available_width();
+    let g = fit(ui.painter(), &line, plain(12.0), text2(), room);
+    let elided = g.elided;
+    let (r, resp) = ui.allocate_exact_size(g.size(), Sense::hover());
+    ui.painter().galley(r.min, g, text2());
+    if elided {
+        resp.on_hover_text(line);
+    }
+}
+
+/// The heading over the kinds of files; a click opens and closes them.
+fn kinds_head(ui: &mut Ui, label: &str, open: bool) -> Response {
+    let paint = |ui: &mut Ui| {
+        let size = vec2(ui.available_width(), 28.0);
+        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+        let p = ui.painter();
+        let color = if resp.hovered() { text() } else { text3() };
+        if resp.has_focus() {
+            focus_ring(p, r.shrink(1.0), 6);
+        }
+        let at = r.left_center() + vec2(12.0, 0.0);
+        p.text(at, Align2::LEFT_CENTER, label, plain(12.0), color);
+        let icon = if open { I_CHEVRON_UP } else { I_CHEVRON_DOWN };
+        let at = r.right_center() - vec2(16.0, 0.0);
+        let font = FontId::new(12.0, icons());
+        p.text(at, Align2::CENTER_CENTER, icon, font, color);
+        resp
+    };
+    feel(ui, Feel::Tile, paint)
+        .0
+        .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// An item of a list of pages. Its symbol has the colour of `tone`, its count stays quiet.
 /// Also says how far it is pushed down.
 pub fn nav_item(
     ui: &mut Ui,
@@ -1192,7 +1288,11 @@ pub fn nav_item(
             Align2::CENTER_CENTER,
             icon,
             FontId::new(18.0, icons()),
-            if on { accent() } else { text2() },
+            match tone {
+                Tone::Gray if on => accent(),
+                Tone::Gray => text2(),
+                _ => tone.solid(),
+            },
         );
         let (family, color) = if on {
             (semibold(), text())
@@ -1207,13 +1307,8 @@ pub fn nav_item(
             color,
         );
         if n > 0 {
-            p.text(
-                rect.right_center() - vec2(10.0, 0.0),
-                Align2::RIGHT_CENTER,
-                n,
-                FontId::new(12.0, semibold()),
-                tone.solid(),
-            );
+            let at = rect.right_center() - vec2(10.0, 0.0);
+            p.text(at, Align2::RIGHT_CENTER, n, plain(12.0), text3());
         }
         resp
     };
@@ -1265,6 +1360,15 @@ fn status_icon(s: Status) -> char {
     }
 }
 
+/// The symbol of a task: one that tries again by itself waits, it is not in the queue.
+fn row_icon(t: &TaskView) -> char {
+    if t.retry.is_some() {
+        I_CLOCK
+    } else {
+        state_icon(&t.state)
+    }
+}
+
 /// How a row stands among the others.
 #[derive(Clone, Copy, Default)]
 struct Look {
@@ -1277,15 +1381,13 @@ struct Look {
     focus: bool,
     /// The one row that Tab stops at.
     stop: bool,
-    /// A line under it: not towards a selected row.
-    line: bool,
 }
 
 pub fn row_id(id: TaskId) -> Id {
     Id::new(("task", id.0))
 }
 
-/// One task: file and state, progress, speed, time left, size and two buttons.
+/// One task: file and state, progress over speed and time left, size and two buttons.
 fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -> Response {
     let Look { selected, sole, .. } = look;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
@@ -1328,10 +1430,6 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         } else if fade > 0.0 {
             outline(0.3 * fade);
         }
-    } else if look.line {
-        let line = Stroke::new(1.0, border().gamma_multiply((1.0 - fade) * (1.0 - lit)));
-        let from = rect.left() + PAD + 46.0;
-        p.hline(from..=rect.right() - PAD, rect.bottom() - 0.5, line);
     }
     if resp.has_focus() {
         focus_ring(p, back.shrink(1.0), 8);
@@ -1344,110 +1442,129 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     }
     let y = rect.center().y;
     let name = columns.0[0];
-    let tile = Rect::from_center_size(egui::pos2(name.min + 17.0, y), vec2(34.0, 34.0));
-    file_tile(p, tile, model::category_of(t));
+    let symbol = egui::pos2(name.min + 12.0, y);
     let ticked = ui.ctx().animate_bool_with_time(
         resp.id.with("tick"),
         selected && !sole,
         motion::secs(0.08),
     );
-    if ticked > 0.0 {
-        tick(p, tile, selected_bg(), ticked);
+    if ticked < 1.0 {
+        let icon = category_icon(model::category_of(t));
+        let color = if t.state == TaskState::Done {
+            text3()
+        } else {
+            text2()
+        };
+        let color = color.gamma_multiply(1.0 - ticked);
+        let font = FontId::new(20.0, icons());
+        p.text(symbol, Align2::CENTER_CENTER, icon, font, color);
     }
-    let left = tile.right() + 12.0;
+    if ticked > 0.0 {
+        tick(p, symbol, ticked);
+    }
+    let left = name.min + TEXT_AT;
     let room = name.max - left;
+    let (upper, lower) = (y - LINE, y + LINE);
 
+    // What moves or waits for the user is heavier than what only lies there.
+    let status = model::status_of(&t.state);
+    let moving = matches!(
+        status,
+        Status::Running | Status::Probing | Status::Merging | Status::Awaiting
+    );
+    let done = status == Status::Done;
     let title = if t.file_name.is_empty() {
         t.url.as_str()
     } else {
         &t.file_name
     };
-    let g = cut(p, title, FontId::new(13.0, semibold()), text(), room);
-    p.galley(egui::pos2(left, y - 10.0 - g.size().y / 2.0), g, text());
+    let family = if moving {
+        semibold()
+    } else {
+        FontFamily::Proportional
+    };
+    let color = if done { text2() } else { text() };
+    let g = cut(p, title, FontId::new(13.0, family), color, room);
+    p.galley(egui::pos2(left, upper - g.size().y / 2.0), g, color);
 
-    let tone = tone_of(&t.state);
     let state = waiting_retry(ui.ctx(), lang, t)
         .or_else(|| {
             crate::priority_ui::waiting_text(lang, &t.state, look.priority).map(str::to_string)
         })
         .unwrap_or_else(|| match &t.state {
             TaskState::Failed { error } => model::failure_text(lang, error),
-            state => model::status_of(state).label(lang).to_string(),
+            TaskState::Done => {
+                let at = lang.moment(t.finished_unix.unwrap_or(t.created_unix));
+                format!("{} · {at}", status.label(lang))
+            }
+            _ => status.label(lang).to_string(),
         });
-    let color = match tone {
-        Tone::Red | Tone::Yellow => tone.solid(),
-        _ => text2(),
+    // Only the symbol has a colour. A finished one is quiet: there may be hundreds.
+    let (mark, color) = if done {
+        (text3(), text3())
+    } else {
+        (tone_of_status(status).solid(), text2())
     };
-    let at = egui::pos2(left + 7.0, y + 10.5);
+    let at = egui::pos2(left + 7.0, lower);
     let font = FontId::new(15.0, icons());
-    let icon = state_icon(&t.state);
-    p.text(at, Align2::CENTER_CENTER, icon, font, tone.solid());
-    let mut g = cut(p, &state, plain(12.0), color, room - 20.0);
-    // A reason too long for its column goes on below the bar, which then stands beside
-    // the name. No speed or time is in the way.
-    let long = g.elided && (tone == Tone::Red || t.retry.is_some());
-    if long {
-        let room = columns.0[4].min - GAP - left - 20.0;
-        g = cut(p, &state, plain(12.0), color, room);
-    }
+    p.text(at, Align2::CENTER_CENTER, row_icon(t), font, mark);
+    // The bar stands beside the name. Below it is room for a long reason, unless speed and
+    // time left are there.
+    let end = if status == Status::Running {
+        name.max
+    } else {
+        columns.0[2].max
+    };
+    let fit = if t.retry.is_some() { cut_tabular } else { cut };
+    let g = fit(p, &state, plain(12.0), color, end - left - 20.0);
     let resp = if g.elided {
         resp.on_hover_text(&state)
     } else {
         resp
     };
-    p.galley(
-        egui::pos2(left + 20.0, y + 10.5 - g.size().y / 2.0),
-        g,
-        color,
-    );
+    p.galley(egui::pos2(left + 20.0, lower - g.size().y / 2.0), g, color);
 
     let progress = columns.0[1];
-    let level = if long { y - 10.0 } else { y };
-    let moving = matches!(t.state, TaskState::Running | TaskState::Merging);
-    let nothing = !moving && fmt::progress_fraction(t) == 0.0;
-    if t.state == TaskState::Done {
-        let at = lang.moment(t.finished_unix.unwrap_or(t.created_unix));
-        let at_left = egui::pos2(progress.min, y);
-        p.text(at_left, Align2::LEFT_CENTER, at, plain(12.0), text3());
-    } else if nothing {
-        // An empty bar would look like a download that hangs.
-        let end = egui::pos2(progress.max, level);
-        p.text(end, Align2::RIGHT_CENTER, "—", plain(12.0), text3());
-    } else {
-        let fill = match model::status_of(&t.state) {
-            Status::Paused | Status::Queued | Status::Failed => text3(),
-            _ => accent(),
+    // An empty bar would look like a download that hangs.
+    let started = status == Status::Running || fmt::progress_fraction(t) > 0.0;
+    if let Some(percent) = fmt::row_percent(t).filter(|_| started && !done) {
+        let (fill, color) = match status {
+            Status::Paused | Status::Queued | Status::Failed => (border_strong(), text3()),
+            _ => (accent(), text()),
         };
         let bar = Rect::from_min_size(
-            egui::pos2(progress.min, level - 3.0),
-            vec2(progress.span() - 50.0, 6.0),
+            egui::pos2(progress.min, upper - 3.0),
+            vec2(progress.span() - PERCENT_W, 6.0),
         );
         let bed = if selected { track_selected() } else { track() };
         progress_bar_in(p, bar, fmt::progress_fraction(t), fill, bed);
-        let percent = fmt::percent_text(t);
-        let end = egui::pos2(progress.max, level);
-        p.text(end, Align2::RIGHT_CENTER, percent, plain(12.0), text2());
+        let end = egui::pos2(progress.max, upper);
+        paint_tabular(p, end, Align2::RIGHT_CENTER, &percent, plain(12.0), color);
     }
-    let cell = |i: usize, value: String, color: Color32| {
-        if columns.0[i].span() > 0.0 {
-            let end = egui::pos2(columns.0[i].max, y);
-            p.text(end, Align2::RIGHT_CENTER, value, plain(12.0), color);
+    if status == Status::Running {
+        let mut from = progress.min;
+        if t.bytes_per_sec > 0 {
+            let speed = fmt::fmt_speed(t.bytes_per_sec);
+            let at = egui::pos2(from, lower);
+            let font = plain(12.0);
+            from = paint_tabular(p, at, Align2::LEFT_CENTER, &speed, font, text2()).right() + 8.0;
         }
-    };
-    if t.bytes_per_sec > 0 {
-        cell(2, fmt::fmt_speed(t.bytes_per_sec), text2());
+        if t.eta_secs.is_some() {
+            let left = fmt::fmt_eta(lang, t.eta_secs);
+            let g = cut_tabular(p, &left, plain(12.0), text3(), progress.max - from);
+            let at = egui::pos2(progress.max - g.size().x, lower - g.size().y / 2.0);
+            p.galley(at, g, text3());
+        }
     }
-    if t.eta_secs.is_some() {
-        cell(3, fmt::fmt_eta(lang, t.eta_secs), text2());
-    }
-    cell(4, fmt::size_text(t), text2());
-    if !over && !selected {
-        // Where the buttons will be: there is more to do here.
-        let at = egui::pos2(columns.0[5].max - 18.5, y);
-        let color = text2().gamma_multiply(0.4 * (1.0 - fade));
-        let font = FontId::new(17.0, icons());
-        p.text(at, Align2::CENTER_CENTER, I_MORE, font, color);
-    }
+    let at = egui::pos2(columns.0[2].max, upper);
+    let color = if done { text3() } else { text2() };
+    p.text(
+        at,
+        Align2::RIGHT_CENTER,
+        fmt::size_text(t),
+        plain(12.0),
+        color,
+    );
 
     // The popup owns the pointer once it opens. Keep its anchor alive even on an unselected row.
     let anchor = Id::new("task-menu-anchor");
@@ -1455,7 +1572,7 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         .data(|d| d.get_temp::<(TaskId, Id)>(anchor))
         .is_some_and(|(task, popup)| task == t.id && egui::Popup::is_id_open(ui.ctx(), popup));
     if (over && !selected) || (selected && sole) || menu_open {
-        let place = Rect::from_x_y_ranges(columns.0[5], rect.y_range());
+        let place = Rect::from_x_y_ranges(columns.0[3], rect.y_range());
         let builder = egui::UiBuilder::new()
             .id_salt(("buttons", t.id.0))
             .max_rect(place)
@@ -1601,7 +1718,7 @@ pub fn paint_pieces(p: &egui::Painter, rect: Rect, t: &TaskView) {
     let fill = match model::status_of(&t.state) {
         Status::Done => success(),
         // What is there is not what is wrong: the symbol and the words are red.
-        Status::Paused | Status::Queued | Status::Failed => text3(),
+        Status::Paused | Status::Queued | Status::Failed => border_strong(),
         _ => accent(),
     };
     if t.pieces.is_empty() || t.state == TaskState::Done {
@@ -1621,7 +1738,7 @@ pub fn paint_pieces(p: &egui::Painter, rect: Rect, t: &TaskView) {
             egui::pos2(a, rect.top()),
             egui::pos2((b - gap).max(a + 1.0), rect.bottom()),
         );
-        let r = if block.width() > 6.0 { 3 } else { 0 };
+        let r = if block.width() > 6.0 { 2 } else { 0 };
         p.rect_filled(block, r, track());
         let part = piece.done as f32 / piece.end.saturating_sub(piece.start).max(1) as f32;
         if part > 0.0 {
@@ -1664,13 +1781,110 @@ mod tests {
     }
 
     #[test]
-    fn columns_do_not_overlap_in_a_small_window() {
-        for width in [560.0, 700.0, 1400.0] {
-            let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, ROW_H));
+    fn columns_do_not_overlap_at_any_width() {
+        // The smallest window leaves 572; the sidebar and the margins take the rest.
+        for width in 560..=4000 {
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(width as f32, ROW_H));
             let columns = Columns::new(rect).0;
-            assert!(columns[0].span() > 120.0, "{width}");
+            assert!(columns[0].span() - TEXT_AT > 140.0, "{width}");
+            assert!(columns[1].span() - PERCENT_W > 100.0, "{width}");
             for pair in columns.windows(2) {
-                assert!(pair[0].max <= pair[1].min + 0.1 || pair[0].span() == 0.0);
+                assert!((pair[1].min - pair[0].max - GAP).abs() < 0.01, "{width}");
+            }
+            assert!(columns[3].max <= rect.right() - 8.0);
+        }
+    }
+
+    /// Long names, every state, both languages: what is written never lies on something else.
+    #[test]
+    fn no_text_lies_on_another_at_any_size_and_scale() {
+        for (scale, lang) in [1.0, 1.25, 1.5, 1.75, 2.0]
+            .into_iter()
+            .flat_map(|s| [(s, Lang::En), (s, Lang::Zh)])
+        {
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let shot = Some(".".into());
+            let options = crate::app::Options {
+                shot,
+                ..Default::default()
+            };
+            let mut app = App::new(&cc, options);
+            app.lang = lang;
+            ctx.set_pixels_per_point(scale);
+            let mut tasks =
+                crate::demo::demo_tasks(r"C:\Downloads\a folder\with a long path\that goes on");
+            for (i, t) in tasks.iter_mut().enumerate() {
+                if i % 2 == 0 {
+                    t.file_name =
+                        format!("{}-很长的文件名-{}", "long-name".repeat(12), t.file_name);
+                }
+                if t.state == TaskState::Running {
+                    t.bytes_per_sec = 1023 * 1024;
+                    t.eta_secs = Some(3599 + i as u64 * 86_000_000);
+                }
+            }
+            let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+            app.replace_tasks(tasks);
+            let mut time = 0.0;
+            for size in [
+                [820., 640.],
+                [959., 640.],
+                [961., 700.],
+                [1120., 740.],
+                [2560., 1400.],
+            ] {
+                for (n, chosen) in ids.iter().map(Some).chain([None]).enumerate() {
+                    match chosen {
+                        Some(id) => app.selection.select_only(*id),
+                        None => app.selection.clear(),
+                    }
+                    app.search = if n % 2 == 0 {
+                        "e".into()
+                    } else {
+                        String::new()
+                    };
+                    app.dirty_list = true;
+                    let mut out = None;
+                    for _ in 0..4 {
+                        time += 1.0;
+                        let input = egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                            time: Some(time),
+                            ..Default::default()
+                        };
+                        out = Some(ctx.run_ui(input, |ui| app.main_ui(ui)));
+                    }
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, size.into());
+                    let written: Vec<_> = out
+                        .unwrap()
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) => {
+                                let r = t.visual_bounding_rect();
+                                let seen = r.intersect(s.clip_rect).shrink(0.75);
+                                let what = t.galley.text().to_owned();
+                                let there = seen.is_positive() && !what.trim().is_empty();
+                                there.then_some((what, r, seen))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(written.len() > 20);
+                    for (i, (a, whole, at)) in written.iter().enumerate() {
+                        assert!(
+                            whole.left() >= -0.5 && whole.right() <= screen.right() + 0.5,
+                            "{a} leaves the window, {size:?} x{scale}"
+                        );
+                        for (b, _, other) in &written[i + 1..] {
+                            assert!(
+                                !at.intersects(*other),
+                                "{a} {at:?} lies on {b} {other:?}, {size:?} x{scale}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1745,9 +1959,9 @@ mod tests {
         }
     }
 
-    /// The middle of a row on the screen: the header is 26 high.
+    /// The middle of a row on the screen.
     fn middle(row: usize) -> f32 {
-        26.0 + (row as f32 + 0.5) * ROW_H
+        HEAD_H + (row as f32 + 0.5) * ROW_H
     }
 
     #[test]
@@ -1992,7 +2206,7 @@ mod tests {
             .collect();
         let why = model::failure_text(Lang::En, error);
         assert!(said.contains(&why.as_str()), "{said:?}");
-        assert!(said.contains(&"—") && !said.contains(&"0%"), "{said:?}");
+        assert!(!said.contains(&"—") && !said.contains(&"0%"), "{said:?}");
     }
 
     #[test]

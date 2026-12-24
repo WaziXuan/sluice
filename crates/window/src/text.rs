@@ -109,7 +109,6 @@ texts! {
     // List
     col_name: "名称", "Name";
     col_progress: "进度", "Progress";
-    col_speed: "速度", "Speed";
     col_eta: "剩余时间", "Time left";
     col_size: "大小", "Size";
     empty_all: "没有下载任务", "No downloads yet";
@@ -140,7 +139,6 @@ texts! {
     link: "链接", "Link";
     saved_to: "保存位置", "Saved to";
     added_at: "添加时间", "Added";
-    finished_at: "完成时间", "Completed";
     quality: "清晰度", "Quality";
     expand: "显示详细信息", "Show details";
     collapse: "隐藏详细信息", "Hide details";

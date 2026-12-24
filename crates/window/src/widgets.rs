@@ -51,6 +51,60 @@ pub fn cut(
     p.layout_job(job)
 }
 
+/// Text whose digits all take the same room, so that a number that changes does not move
+/// itself or what stands beside it. Units and words keep their own widths.
+pub fn tabular(p: &egui::Painter, text: &str, font: FontId, color: Color32) -> LayoutJob {
+    let widths: [f32; 10] = p.fonts_mut(|fonts| {
+        std::array::from_fn(|n| fonts.glyph_width(&font, char::from(b'0' + n as u8)))
+    });
+    let slot = widths.iter().copied().fold(0.0, f32::max);
+    let format = egui::TextFormat::simple(font, color);
+    let mut job = LayoutJob::default();
+    // Half of the spare room goes before a digit, the other half before what follows it.
+    let (mut spare, mut from) = (0.0, 0);
+    for (i, c) in text.char_indices().filter(|(_, c)| c.is_ascii_digit()) {
+        if from < i {
+            job.append(&text[from..i], spare, format.clone());
+            spare = 0.0;
+        }
+        let half = (slot - widths[c as usize - '0' as usize]) / 2.0;
+        job.append(&text[i..i + 1], spare + half, format.clone());
+        (spare, from) = (half, i + 1);
+    }
+    if from < text.len() {
+        job.append(&text[from..], spare, format);
+    }
+    job
+}
+
+/// Draws changing numbers at a place; returns where they are.
+pub fn paint_tabular(
+    p: &egui::Painter,
+    at: egui::Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let galley = p.layout_job(tabular(p, text, font, color));
+    let r = align.anchor_size(at, galley.size());
+    p.galley(r.min, galley, color);
+    r
+}
+
+/// Like `cut`, for a text with a number that counts.
+pub fn cut_tabular(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = tabular(p, text, font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(w.max(10.0));
+    p.layout_job(job)
+}
+
 /// One cut line in the layout; the whole text under the pointer when it didn't fit.
 pub fn one_line(ui: &mut Ui, text: &str, size: f32, color: Color32) -> Response {
     let galley = cut(ui.painter(), text, plain(size), color, ui.available_width());
@@ -86,11 +140,11 @@ pub fn page_header(ui: &mut Ui, title: &str, note: &str, right: impl FnOnce(&mut
         }
         ui.with_layout(Layout::right_to_left(Align::Center), right);
     });
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 }
 
 /// Symbol, title and description on the left, the control on the right. Without a symbol
-/// the row belongs to the one above it.
+/// the row belongs to the one above it, whose text it lines up with.
 pub fn setting_row(
     ui: &mut Ui,
     icon: char,
@@ -106,15 +160,11 @@ pub fn setting_row(
             ui.horizontal(|ui| {
                 ui.set_min_height(36.0);
                 ui.spacing_mut().item_spacing.x = 12.0;
-                let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                let p = ui.painter();
-                if icon == '\0' {
-                    let line = Stroke::new(2.0, border());
-                    p.vline(r.center().x, r.y_range().expand(4.0), line);
-                } else {
-                    p.rect_filled(r, 7, raised());
+                let (r, _) = ui.allocate_exact_size(vec2(20.0, 32.0), Sense::hover());
+                if icon != '\0' {
                     let font = FontId::new(18.0, icons());
-                    p.text(r.center(), Align2::CENTER_CENTER, icon, font, text2());
+                    ui.painter()
+                        .text(r.center(), Align2::CENTER_CENTER, icon, font, text2());
                 }
                 let id = ui.id().with(("setting", title));
                 // The control's width on the last frame leaves the rest to the text.
@@ -274,11 +324,29 @@ pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
     filled(ui, bold(label, tone.fg()), tone.bg(), line)
 }
 
-pub fn icon_button(ui: &mut Ui, code: char, tip: &str) -> Response {
-    let b = egui::Button::new(ico(code, 17.0, text2()))
+/// Size of a button that is only a symbol.
+pub const ICON_BUTTON: egui::Vec2 = vec2(32.0, 28.0);
+
+fn symbol(code: char) -> egui::Button<'static> {
+    egui::Button::new(ico(code, 17.0, text2()))
         .frame_when_inactive(false)
-        .min_size(vec2(28.0, 28.0));
-    let r = hand(feel(ui, Feel::Icon, |ui| ui.add(b)).0);
+        .min_size(ICON_BUTTON)
+}
+
+/// The room round a symbol comes from `ICON_BUTTON`; the style's would make it wider.
+fn snug<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let space = ui.spacing_mut();
+    let usual = (space.button_padding, space.interact_size);
+    (space.button_padding, space.interact_size) = (egui::Vec2::ZERO, ICON_BUTTON);
+    let r = add(ui);
+    let space = ui.spacing_mut();
+    (space.button_padding, space.interact_size) = usual;
+    r
+}
+
+pub fn icon_button(ui: &mut Ui, code: char, tip: &str) -> Response {
+    let b = symbol(code);
+    let r = hand(feel(ui, Feel::Icon, |ui| snug(ui, |ui| ui.add(b))).0);
     let r = ringed(ui, r);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
     if tip.is_empty() {
@@ -290,10 +358,14 @@ pub fn icon_button(ui: &mut Ui, code: char, tip: &str) -> Response {
 
 /// Symbol button with a menu behind it.
 pub fn more_menu(ui: &mut Ui, tip: &str, add: impl FnOnce(&mut Ui)) -> Response {
-    let b = egui::Button::new(ico(I_MORE, 17.0, text2()))
-        .frame_when_inactive(false)
-        .min_size(vec2(28.0, 28.0));
-    menu(ui, Feel::Icon, b, tip, add)
+    let usual = ui.spacing().clone();
+    snug(ui, |ui| {
+        menu(ui, Feel::Icon, symbol(I_MORE), tip, |ui| {
+            *ui.spacing_mut() = usual;
+            menu_space(ui);
+            add(ui);
+        })
+    })
 }
 
 /// Button that says what is chosen and opens a menu.
@@ -406,10 +478,14 @@ pub fn line_edit<'t>(value: &'t mut String, id: &str, hint: &str) -> egui::TextE
 
 /// A number that can be typed or dragged, outlined like the other fields.
 pub fn number(ui: &mut Ui, drag: egui::DragValue<'_>) -> Response {
+    number_in(ui, drag, CONTROL_H)
+}
+
+fn number_in(ui: &mut Ui, drag: egui::DragValue<'_>, height: f32) -> Response {
     ui.scope(|ui| {
         let w = &mut ui.visuals_mut().widgets.inactive;
         (w.bg_stroke, w.weak_bg_fill) = (Stroke::new(1.0, border_strong()), field_bg());
-        ui.spacing_mut().interact_size = vec2(76.0, CONTROL_H);
+        ui.spacing_mut().interact_size = vec2(76.0, height);
         ui.add(drag)
     })
     .inner
@@ -417,8 +493,24 @@ pub fn number(ui: &mut Ui, drag: egui::DragValue<'_>) -> Response {
 
 /// A speed limit in KB/s, kept in bytes; 0 = none.
 pub fn limit_number(ui: &mut Ui, bytes: &mut u64, none: &'static str) -> Response {
+    limit_number_in(ui, bytes, none, CONTROL_H)
+}
+
+/// Height of a number in a line of text.
+pub const INLINE_H: f32 = 24.0;
+
+/// A number that stands in a line of text.
+pub fn inline_number(ui: &mut Ui, drag: egui::DragValue<'_>) -> Response {
+    number_in(ui, drag, INLINE_H)
+}
+
+pub fn inline_limit(ui: &mut Ui, bytes: &mut u64, none: &'static str) -> Response {
+    limit_number_in(ui, bytes, none, INLINE_H)
+}
+
+fn limit_number_in(ui: &mut Ui, bytes: &mut u64, none: &'static str, height: f32) -> Response {
     let mut kb = *bytes / 1024;
-    let r = number(
+    let r = number_in(
         ui,
         egui::DragValue::new(&mut kb)
             .range(0..=4_000_000)
@@ -436,6 +528,7 @@ pub fn limit_number(ui: &mut Ui, bytes: &mut u64, none: &'static str) -> Respons
                 let n = digits.parse::<f64>().ok().or(Some(0.0))?;
                 Some(if unit.starts_with('m') { n * 1024.0 } else { n })
             }),
+        height,
     );
     if r.changed() {
         *bytes = kb * 1024;
@@ -634,15 +727,13 @@ pub fn progress_bar_in(
     }
 }
 
-/// A tick on the corner of a file's tile: selected, also without seeing the colour.
-/// `shown` fades it in; `behind` is the colour of the row.
-pub fn tick(p: &egui::Painter, tile: Rect, behind: Color32, shown: f32) {
-    let at = tile.right_bottom() - vec2(3.0, 3.0);
-    let badge = Rect::from_center_size(at, vec2(14.0, 14.0));
-    p.rect_filled(badge.expand(1.5), 5, behind.gamma_multiply(shown));
-    p.rect_filled(badge, 4, accent_fill().gamma_multiply(shown));
+/// The ticked box of a selected row: selected, also without seeing the colour.
+/// `shown` fades it in.
+pub fn tick(p: &egui::Painter, at: egui::Pos2, shown: f32) {
+    let r = Rect::from_center_size(at, vec2(16.0, 16.0));
+    p.rect_filled(r, 4, accent_fill().gamma_multiply(shown));
     let color = on_accent().gamma_multiply(shown);
-    let font = FontId::new(12.0, icons());
+    let font = FontId::new(14.0, icons());
     p.text(at, Align2::CENTER_CENTER, I_CHECK, font, color);
 }
 
@@ -674,10 +765,64 @@ pub fn count_chip(ui: &mut Ui, icon: char, label: &str, tone: Tone, tip: &str) -
     hand(resp).on_hover_text(tip)
 }
 
-/// The symbol of a file's kind on a soft tile.
+/// The symbol of a file's kind, as large as fits well in `rect`.
 pub fn file_tile(p: &egui::Painter, rect: Rect, category: sluice_core::Category) {
-    let (icon, color, back) = category_icon(category);
-    p.rect_filled(rect, rect.width() * 0.22, back);
-    let font = FontId::new((rect.width() * 0.6).round(), icons());
-    p.text(rect.center(), Align2::CENTER_CENTER, icon, font, color);
+    let font = FontId::new((rect.width() * 0.8).round(), icons());
+    let icon = category_icon(category);
+    p.text(rect.center(), Align2::CENTER_CENTER, icon, font, text2());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_painter(scale: f32, look: impl Fn(&egui::Painter)) {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.set_pixels_per_point(scale);
+        for _ in 0..2 {
+            let _ = ctx.run_ui(Default::default(), |ui| look(ui.painter()));
+        }
+    }
+
+    /// Where the ink of a text is, from its left edge.
+    fn ink(g: &egui::Galley) -> Rect {
+        g.rows[0].visuals.mesh_bounds
+    }
+
+    #[test]
+    fn numbers_that_change_keep_their_width() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            with_painter(scale, |p| {
+                for family in [FontFamily::Proportional, semibold()] {
+                    let width = |s: &str| {
+                        let font = FontId::new(12.0, family.clone());
+                        p.layout_job(tabular(p, s, font, text())).size().x
+                    };
+                    for (a, b) in [
+                        ("1.1 MB/s", "8.8 MB/s"),
+                        ("11%", "40%"),
+                        ("11 分 11 秒", "48 分 50 秒"),
+                        ("trying again in 11 s", "trying again in 48 s"),
+                    ] {
+                        assert!((width(a) - width(b)).abs() <= 1.0 / scale, "{a} {b}");
+                    }
+                    let all = "a1b22c".to_owned();
+                    let job = tabular(p, &all, plain(12.0), text());
+                    assert_eq!(job.text, all);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn symbols_stand_in_the_middle_of_their_place() {
+        with_painter(2.0, |p| {
+            for code in [I_ADD, I_CLOSE, I_PAUSE, I_MORE, I_CHEVRON_DOWN, I_FAILED] {
+                let g = p.layout_no_wrap(code.to_string(), FontId::new(20.0, icons()), text());
+                let off = ink(&g).center().x - g.size().x / 2.0;
+                assert!(off.abs() < 1.0, "{code:?} is off by {off}");
+            }
+        });
+    }
 }
