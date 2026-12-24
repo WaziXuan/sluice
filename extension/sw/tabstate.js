@@ -68,7 +68,7 @@ export async function isTabProtected(tabId) {
 
 function refreshBadge(tabId, count) {
   try {
-    chrome.action.setBadgeBackgroundColor({ tabId, color: '#1F6F63' }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ tabId, color: '#0F6256' }).catch(() => {});
     chrome.action.setBadgeTextColor({ tabId, color: '#FFFFFF' }).catch(() => {});
     chrome.action.setBadgeText({ tabId, text: count > 0 ? String(count) : '' }).catch(() => {});
   } catch {
@@ -82,7 +82,7 @@ export function setBadgeCount(tabId, count) {
 
 export function flashBadgeError(tabId, count) {
   try {
-    chrome.action.setBadgeBackgroundColor({ tabId, color: '#B3261E' }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ tabId, color: '#9E2E2B' }).catch(() => {});
     chrome.action.setBadgeTextColor({ tabId, color: '#FFFFFF' }).catch(() => {});
     chrome.action.setBadgeText({ tabId, text: '!' }).catch(() => {});
     setTimeout(() => refreshBadge(tabId, count || 0), 3000);

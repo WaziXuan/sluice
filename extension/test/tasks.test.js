@@ -602,7 +602,7 @@ test('03D: popup tasks view preserves DOM row identity across 10-task updates an
     assert.equal(firstRow.children[2].hidden, true);
     assert.equal(percentOf(tasks1[0]), null);
     assert.equal(formatMetaText(tasks1[0]).includes('%'), false);
-    assert.equal(formatEta(3665), '1h 1m');
+    assert.equal(formatEta(3665), '1 h 1 min');
     // Merging row hides actions; unknown row exposes only check.
     assert.equal(container.children[1].children[3].hidden, true);
     assert.equal(container.children[2].children[3].children[0].dataset.action, 'check');

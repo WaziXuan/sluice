@@ -68,6 +68,15 @@ const server = createServer((req, res) => {
         this.attachShadow({ mode: location.search.slice(1) }).innerHTML = '<div><video muted autoplay loop width="480" height="300" src="/clip.mp4"></video></div>';
       } })</script>`);
   }
+  if (req.url.startsWith('/covered')) {
+    // Controls of every kind in the corners; one of them comes later, one is a plain element.
+    return res.end(`<body style="margin:0"><div id="player" style="position:relative;width:640px;height:360px;margin:20px">
+      <video muted autoplay loop width="640" height="360" src="/clip.mp4"></video><style>.c{position:absolute}</style>
+      <button class="c" style="left:4px;top:4px;width:80px;height:36px">Back</button>
+      <div class="c" style="right:4px;top:4px;width:90px;height:36px;cursor:pointer">Share</div>
+      <a class="c" id="late" href="#x" style="left:90px;top:4px;width:200px;height:36px;display:none">Title</a>
+      <button class="c" style="left:4px;bottom:4px;width:40px;height:30px">Play</button></div>`);
+  }
   if (req.url.startsWith('/outer')) {
     // Another site as far as Chrome is concerned, so the frame gets a process of its own.
     return res.end(`<title>Outer</title><iframe id="f" width="500" height="320" src="${site.replace('127.0.0.1', 'localhost')}/inner"></iframe>`);
@@ -194,6 +203,25 @@ try {
       await popupList(`${site}/player?${mode}`, (s) => s.current.length === 1);
       assert.equal(await b.run(page, `document.getElementById('sluice-page-button-host').getBoundingClientRect().left`), 110);
     }
+  });
+
+  await step('the button keeps clear of the controls of a player, also of one that comes later', async () => {
+    page = await open(`${site}/covered`);
+    const over = () => b.run(page, `(() => {
+      const box = (e) => e.getBoundingClientRect();
+      const host = document.getElementById('sluice-page-button-host');
+      if (host?.style.display !== 'block') return null;
+      const [own, player] = [box(host), box(document.getElementById('player'))];
+      if (own.left < player.left || own.right > player.right || own.top < player.top || own.bottom > player.bottom) return 'the edge';
+      return [...document.querySelectorAll('.c')].filter((e) => { const r = box(e);
+        return r.width && own.left < r.right && own.right > r.left && own.top < r.bottom && own.bottom > r.top; }).map((e) => e.textContent).join();
+    })()`);
+    await until('button', async () => (await over()) !== null);
+    await wait(300);
+    assert.equal(await over(), '');
+    await b.run(page, `void (document.getElementById('late').style.display = 'block')`);
+    await wait(300);
+    assert.equal(await over(), '');
   });
 
   await step('a video in an embedded page gets its button, which downloads that video', async () => {

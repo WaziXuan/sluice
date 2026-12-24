@@ -318,7 +318,120 @@
         rect.bottom = Math.min(rect.bottom, clip.bottom);
       }
     }
-    return globalThis.sluiceMedia.placement(rect, document.documentElement.clientWidth, window.innerHeight);
+    const [width, height] = [document.documentElement.clientWidth, window.innerHeight];
+    const { placement } = globalThis.sluiceMedia;
+    const narrow = rect.right - rect.left < 240;
+    // Out of sight, or too small in any case: nothing to look for.
+    if (!placement(rect, width, height, [], ICON_ONLY)) return null;
+    const box = playerBox(video);
+    const controls = controlBoxes(box, video);
+    const size = `${video.offsetWidth}x${video.offsetHeight}`;
+    const before = lastSpot && lastSpot.video === video && lastSpot.size === size ? lastSpot : null;
+    // Under a header the place is only good for this scroll position.
+    let outside = false;
+    for (const compact of narrow ? [true] : [false, true]) {
+      const button = compact ? ICON_ONLY : { width: buttonWidth, height: 28 };
+      const keep = before && before.compact === compact ? before : null;
+      for (let tries = 0; tries < 6; tries += 1) {
+        const pos = placement(rect, width, height, controls, button, keep);
+        if (!pos) break;
+        const { boxes, header } = coveredBy(pos, button, box, video);
+        outside ||= header;
+        if (!boxes.length) {
+          const corner = { x: pos.x - Math.ceil(Math.max(0, rect.left) + 10), y: pos.y - Math.ceil(Math.max(0, rect.top) + 10) };
+          return { ...pos, compact, spot: outside ? null : { video, size, compact, ...corner } };
+        }
+        controls.push(...boxes);
+      }
+    }
+    return null;
+  }
+
+  // --- the player's own controls -----------------------------------------------
+
+  const ICON_ONLY = { width: 28, height: 28 };
+  const CONTROLS = ['button', 'a[href]', 'input', 'select', 'summary', '[onclick]', '[tabindex]:not([tabindex="-1"])',
+    ...['button', 'link', 'slider', 'menuitem', 'switch', 'checkbox', 'tab'].map((role) => `[role="${role}"]`)].join();
+  const MAX_CONTROLS = 200;
+  const watchedControls = new WeakSet();
+  let buttonWidth = 104;
+  let lastSpot = null;
+
+  /** The outermost elements around a video that are about as large as it, one per shadow root. */
+  function playerBox(video) {
+    const own = video.getBoundingClientRect();
+    const [width, height] = [own.right - own.left, own.bottom - own.top];
+    const tops = new Map();
+    let node = video;
+    for (let level = 0; level < 12; level += 1) {
+      node = node.assignedSlot || node.parentElement || node.getRootNode?.().host;
+      if (!node || node === document.documentElement || node === document.body) break;
+      const r = node.getBoundingClientRect();
+      // Wrappers without a height of their own are common; the next one tells.
+      if (r.right - r.left > width * 1.25 || r.bottom - r.top > height * 1.25 + 80) break;
+      tops.set(node.getRootNode?.() ?? document, node);
+    }
+    return [...tops.values()];
+  }
+
+  function controlBoxes(box, video) {
+    const own = video.getBoundingClientRect();
+    const large = (own.right - own.left) * (own.bottom - own.top) / 3;
+    const found = [];
+    for (const top of box) {
+      for (const node of [...top.querySelectorAll(CONTROLS)].slice(0, MAX_CONTROLS)) {
+        if (node === host) continue;
+        const r = node.getBoundingClientRect();
+        const area = (r.right - r.left) * (r.bottom - r.top);
+        // Not laid out yet: it says so itself when it appears.
+        if (!area && !watchedControls.has(node)) {
+          watchedControls.add(node);
+          resizeObserver.observe(node);
+        }
+        // Something that spans the picture catches clicks for play and pause; it is no control to keep clear of.
+        if (area && area < large) found.push(r);
+      }
+    }
+    return found;
+  }
+
+  /** What lies over a place: controls that only look like one, and headers that stay while the page scrolls. */
+  function coveredBy({ x, y }, button, box, video) {
+    const root = video.getRootNode?.();
+    const roots = new Set([document, root].filter((r) => typeof r?.elementsFromPoint === 'function'));
+    const own = video.getBoundingClientRect();
+    const large = (own.right - own.left) * (own.bottom - own.top) / 3;
+    const hits = new Set();
+    let header = false;
+    const across = Math.max(2, Math.ceil(button.width / 16));
+    for (const from of roots) {
+      for (let i = 0; i <= across; i += 1) {
+        for (const down of [1, button.height / 2, button.height - 1]) {
+          for (const node of from.elementsFromPoint(Math.min(x + button.width - 1, x + 1 + i * (button.width - 2) / across), y + down)) {
+            if (node === host) continue;
+            if (node === video || node.contains(video) || node.shadowRoot?.contains(video) || box.includes(node)) break;
+            if (box.some((top) => top.contains(node))) {
+              const r = node.getBoundingClientRect();
+              if (getComputedStyle(node).cursor === 'pointer' && (r.right - r.left) * (r.bottom - r.top) < large) hits.add(node);
+            } else {
+              const fixed = fixedAround(node);
+              if (fixed && !fixed.contains(video)) {
+                hits.add(fixed);
+                header = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    return { boxes: [...hits].map((node) => node.getBoundingClientRect()), header };
+  }
+
+  function fixedAround(node) {
+    for (let at = node; at && at !== document.documentElement; at = at.parentElement) {
+      if (/^(fixed|sticky)$/.test(getComputedStyle(at).position)) return at;
+    }
+    return null;
   }
 
   function dismiss(restoreFocus = false) {
@@ -332,6 +445,7 @@
 
   // --- shadow DOM UI ----------------------------------------------------------
 
+  // Colours as in the popup and the desktop window (crates/window/src/theme.rs).
   const STYLE = `
     :host {
       all: initial;
@@ -339,116 +453,127 @@
       inset: auto;
       width: max-content;
       z-index: 2147483647;
-      font: 12px/1.4 "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      font: 12px/18px "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
     }
     * { box-sizing: border-box; }
     .wrap {
-      --bg: #ffffff;
+      color-scheme: light dark;
+      --popup: #FFFFFF;
+      --button: #FFFFFF;
+      --button-line: #C2CAC4;
+      --button-hover: #DAE0DB;
+      --button-active: #CED6D0;
+      --hover: #E8ECE8;
+      --line: #D4DAD4;
+      --outline: #757F7A;
       --text: #161E1B;
       --muted: #58645F;
-      --line: #D4DAD4;
+      --link: #0E5A4F;
       --accent: #0F6256;
-      --accent-text: #ffffff;
+      --accent-text: #FFFFFF;
+      --success: #1D6942;
       --danger: #9E2E2B;
       color: var(--text);
-      display: flex;
-      flex-direction: column;
-      align-items: flex-end;
-      gap: 6px;
     }
     @media (prefers-color-scheme: dark) {
       .wrap {
-        --bg: #1A1F1D;
+        --popup: #1F2522;
+        --button: #28302C;
+        --button-line: #404B46;
+        --button-hover: #343D39;
+        --button-active: #3F4945;
+        --hover: #222926;
+        --line: #2B332F;
+        --outline: #7E8883;
         --text: #E7ECE9;
         --muted: #96A19C;
-        --line: #2B332F;
+        --link: #63C7AD;
         --accent: #63C7AD;
         --accent-text: #0E1F1B;
+        --success: #68C785;
         --danger: #E5807A;
       }
     }
     [hidden] { display: none !important; }
-    .tags { align-items: center; }
-    .quality {
-      font: inherit;
-      font-weight: 600;
-      color: var(--accent);
-      background: var(--bg);
-      border: 1px solid var(--line);
-      padding: 3px 5px;
-      border-radius: 5px;
-      cursor: pointer;
-    }
-    .quality:focus-visible { outline: 2px solid var(--accent); }
+    button, select { font: inherit; cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
     .pill {
-      display: inline-flex;
+      display: flex;
       align-items: center;
+      justify-content: center;
       gap: 6px;
-      padding: 5px 10px;
-      border: 1px solid var(--line);
-      border-radius: 999px;
-      background: var(--bg);
+      min-width: 28px;
+      height: 28px;
+      padding: 0 7px;
+      border: 1px solid var(--button-line);
+      border-radius: 6px;
+      background: var(--button);
       color: var(--text);
-      font: inherit;
       font-weight: 600;
-      cursor: pointer;
+      white-space: nowrap;
+      box-shadow: 0 1px 4px rgb(0 0 0 / 24%);
+      transition: background-color 80ms ease;
     }
-    .pill:hover { border-color: var(--accent); }
-    .pill:focus-visible, .close:focus-visible, .action:focus-visible, .hide:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: 2px;
-    }
-    .dot {
-      color: var(--accent);
-      font: 700 16px/1 system-ui;
-    }
+    .pill:hover, .pill[aria-expanded="true"] { background: var(--button-hover); }
+    .pill:active { background: var(--button-active); }
+    /* An arrow above a line, drawn here: a page may forbid pictures from elsewhere. */
+    .dot { position: relative; width: 12px; height: 12px; color: var(--accent); }
+    .dot::before, .dot::after { content: ""; position: absolute; background: currentcolor; }
+    .dot::before { inset: 0 0 3px; clip-path: polygon(42% 0, 58% 0, 58% 52%, 78% 32%, 90% 44%, 50% 88%, 10% 44%, 22% 32%, 42% 52%); }
+    .dot::after { right: 0; bottom: 0; left: 0; height: 1.5px; }
+
     .panel {
       position: absolute;
       width: min(320px, calc(100vw - 16px));
-      box-shadow: 0 6px 24px #0003;
       max-height: 380px;
       display: flex;
       flex-direction: column;
       border: 1px solid var(--line);
       border-radius: 8px;
-      background: var(--bg);
+      background: var(--popup);
+      box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
       overflow: hidden;
+      transition: opacity 120ms ease;
     }
-    .head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 8px 10px 6px;
-    }
+    @starting-style { .panel { opacity: 0; } }
+    .head { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 4px 4px 0 12px; }
     .head-title { font-size: 13px; font-weight: 600; }
     .close {
+      position: relative;
+      width: 28px;
+      height: 28px;
+      padding: 0;
       border: 0;
+      border-radius: 6px;
       background: transparent;
       color: var(--muted);
-      font: inherit;
-      padding: 2px 6px;
-      border-radius: 4px;
-      cursor: pointer;
     }
-    .close:hover { color: var(--text); }
-    .body {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      padding: 0 8px 6px;
-      overflow-y: auto;
+    .close:hover { background: var(--hover); color: var(--text); }
+    .close:focus-visible { outline-offset: -2px; }
+    .close::before, .close::after {
+      content: "";
+      position: absolute;
+      top: 13px;
+      left: 8px;
+      width: 12px;
+      height: 1.5px;
+      background: currentcolor;
+      transform: rotate(45deg);
     }
-    .item {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 8px;
-      border: 1px solid var(--line);
-      border-radius: 6px;
-    }
-    .item-protected { opacity: 0.72; }
+    .close::after { transform: rotate(-45deg); }
+
+    .body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 4px; scrollbar-width: thin; scrollbar-color: var(--outline) transparent; }
+    .group-heading { padding: 4px 12px; color: var(--muted); font-weight: 600; }
+    .group-others > summary { cursor: pointer; }
+    .group-others > summary:hover { background: var(--hover); }
+    .group-others > summary:focus-visible { outline-offset: -2px; }
+    .item { display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
+    .item:hover { background: var(--hover); }
+    .item-protected .name { color: var(--muted); }
     .meta { min-width: 0; flex: 1; }
     .name {
+      font-size: 13px;
       font-weight: 500;
       overflow-wrap: anywhere;
       display: -webkit-box;
@@ -456,43 +581,75 @@
       -webkit-box-orient: vertical;
       overflow: hidden;
     }
-    .tags {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 5px;
-      margin-top: 1px;
-      color: var(--muted);
-      font-size: 11px;
-    }
-    .badge {
-      border: 1px solid var(--line);
-      border-radius: 4px;
+    .item-current .name { font-weight: 600; }
+    .tags { display: flex; flex-wrap: wrap; align-items: center; margin-left: -12px; clip-path: inset(-8px -8px -8px 8px); color: var(--muted); font-variant-numeric: tabular-nums; }
+    .tags > span::before { content: "·"; display: inline-block; width: 12px; text-align: center; }
+    .tags:has(.quality)::after { content: ""; order: 1; flex-basis: 100%; }
+    .group-note { color: var(--muted); }
+    .quality {
+      order: 2;
+      min-width: 0;
+      max-width: calc(100% - 12px);
+      height: 28px;
+      margin: 4px -4px 0 12px;
       padding: 0 4px;
+      border: 1px solid var(--outline);
+      border-radius: 6px;
+      background: var(--button);
+      color: var(--text);
     }
-    .badge-protected { color: var(--danger); border-color: var(--danger); }
-    .group-heading {
-      padding: 6px 4px 2px;
-      font-size: 11px;
+    .quality:hover { background: var(--button-hover); }
+
+    .actions { flex: none; display: flex; flex-direction: column; gap: 4px; }
+    .action {
+      flex: none;
+      min-height: 32px;
+      padding: 0 12px;
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      background: var(--accent);
+      color: var(--accent-text);
       font-weight: 600;
-      color: var(--muted);
+      transition: background-color 80ms ease;
     }
-    .group-heading-current { color: var(--text); }
-    .item-current { border-color: var(--accent); }
-    .group-note {
-      margin-top: 2px;
-      font-size: 11px;
+    .action:hover { background: color-mix(in srgb, var(--accent) 88%, var(--text)); }
+    .action:active { background: color-mix(in srgb, var(--accent) 76%, var(--text)); transform: translateY(1px); }
+    .action-quiet { border-color: var(--button-line); background: var(--button); color: var(--text); font-weight: 400; }
+    .action-quiet:hover { background: var(--button-hover); }
+    .action-quiet:active { background: var(--button-active); }
+    .action:is([disabled], [aria-disabled="true"]) {
+      border-color: var(--line);
+      background: transparent;
       color: var(--muted);
+      transform: none;
+      cursor: default;
     }
-    .group-others {
+    .empty { padding: 12px; color: var(--muted); }
+
+    .foot {
+      flex: none;
       display: flex;
-      flex-direction: column;
-      gap: 4px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 36px;
+      padding: 4px 12px;
+      border-top: 1px solid var(--line);
     }
-    .group-others > summary { cursor: pointer; }
-    .group-others > summary:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: 2px;
+    .notice { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .notice:not(:empty)::before {
+      content: "";
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      margin-right: 8px;
+      border-radius: 50%;
+      background: var(--danger);
     }
+    .notice[data-tone="ok"]::before { background: var(--success); }
+    .hide { flex: none; padding: 0; border: 0; border-radius: 2px; background: transparent; color: var(--link); }
+    .hide:hover { text-decoration: underline; }
+
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
         animation: none !important;
@@ -500,45 +657,6 @@
         scroll-behavior: auto !important;
       }
     }
-    .action {
-      flex: none;
-      padding: 4px 10px;
-      border: 1px solid var(--accent);
-      border-radius: 5px;
-      background: var(--accent);
-      color: var(--accent-text);
-      font: inherit;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .actions { flex: none; display: flex; flex-direction: column; gap: 4px; }
-    .action-quiet { background: transparent; color: var(--accent); }
-    .action[disabled] {
-      background: transparent;
-      color: var(--muted);
-      border-color: var(--line);
-      cursor: default;
-    }
-    .empty { padding: 8px 4px 10px; color: var(--muted); }
-    .foot {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 6px 10px 8px;
-      border-top: 1px solid var(--line);
-    }
-    .notice { color: var(--muted); font-size: 11px; flex: 1; min-width: 0; }
-    .hide {
-      border: 0;
-      background: transparent;
-      color: var(--accent);
-      font: inherit;
-      cursor: pointer;
-      padding: 0;
-      flex: none;
-    }
-    .hide:hover { text-decoration: underline; }
   `;
 
   function el(tag, className, text) {
@@ -566,9 +684,10 @@
     pill.type = 'button';
     pill.title = 'Sluice · ' + msg('floatingLabel');
     pill.setAttribute('aria-label', pill.title);
-    pill.appendChild(el('span', 'dot', '↓'));
-    pill.appendChild(el('span', '', msg('download')));
-    pill.addEventListener('click', () => {
+    pill.appendChild(el('span', 'dot'));
+    const label = el('span', '', msg('download'));
+    pill.appendChild(label);
+    pill.addEventListener('click', (event) => {
       panelOpen = !panelOpen;
       if (panelOpen) {
         lockedPlayerId = anchor ? playerIdFor(anchor) : null;
@@ -580,6 +699,8 @@
       }
       render();
       updateVisibility();
+      // Opened with the keyboard: go on inside the panel.
+      if (panelOpen && event?.detail === 0) (ui.body.querySelector?.('select, button:not([disabled])') ?? ui.close).focus?.();
     });
     wrap.appendChild(pill);
 
@@ -590,16 +711,11 @@
 
     const head = el('div', 'head');
     head.appendChild(el('div', 'head-title', msg('panelLabel', 'Sluice')));
-    const close = el('button', 'close', msg('panelHide'));
+    const close = el('button', 'close');
     close.type = 'button';
-    close.addEventListener('click', () => {
-      panelOpen = false;
-      buttonHidden = true;
-      // The service worker owns the per-site preference (chrome.storage.local).
-      send({ type: 'setHidden', hidden: true });
-      applyHidden();
-      updateVisibility();
-    });
+    close.title = msg('close', 'Close');
+    close.setAttribute('aria-label', close.title);
+    close.addEventListener('click', () => dismiss(true));
     head.appendChild(close);
     panel.appendChild(head);
 
@@ -608,14 +724,29 @@
 
     const foot = el('div', 'foot');
     const notice = el('span', 'notice');
+    notice.setAttribute('role', 'status');
     foot.appendChild(notice);
+    const hide = el('button', 'hide', msg('panelHide'));
+    hide.type = 'button';
+    hide.addEventListener('click', () => {
+      panelOpen = false;
+      buttonHidden = true;
+      // The service worker owns the per-site preference (chrome.storage.local).
+      send({ type: 'setHidden', hidden: true });
+      applyHidden();
+      updateVisibility();
+    });
+    foot.appendChild(hide);
     panel.appendChild(foot);
 
     wrap.appendChild(panel);
     shadow.appendChild(wrap);
 
-    ui = { wrap, pill, panel, body, notice };
+    ui = { wrap, pill, label, panel, body, notice, close };
+    host.style.visibility = 'hidden';
     (document.documentElement || document.body).appendChild(host);
+    buttonWidth = Math.ceil(pill.offsetWidth || buttonWidth);
+    host.style.visibility = '';
     render();
   }
 
@@ -624,84 +755,51 @@
     ui.wrap.hidden = buttonHidden && !panelOpen;
   }
 
-  function typeLabel(entry) {
-    if (entry.typeKey) return msg(entry.typeKey, entry.kind || '');
-    return entry.kind || '';
-  }
-
+  let shown = '';
   function render() {
     if (!ui) return;
-    const { panel, body, notice } = ui;
+    const { panel, body } = ui;
     ui.pill.setAttribute('aria-expanded', String(panelOpen));
     panel.hidden = !panelOpen;
-    if (!panelOpen) return;
-    body.textContent = '';
-    if (globalThis.sluiceMedia?.renderGroupedList && currentGroups && (Array.isArray(currentGroups.current) || Array.isArray(currentGroups.others))) {
-      globalThis.sluiceMedia.renderGroupedList(body, currentGroups, {
-        msg,
-        onDownload: (group, choice, _action, sound) => {
-          notice.textContent = '';
-          if (lockedPlayerId && (!anchor || !anchor.isConnected || playerIdFor(anchor) !== lockedPlayerId)) {
-            dismiss();
-            return;
-          }
-          send({
-            type: 'downloadEntry',
-            id: group.entryId || group.groupId || group.id,
-            choice,
-            docGen: group.docGen || currentDocGen,
-            playerId: lockedPlayerId || '',
-            ...(sound ? { sound } : {}),
-          }).then((result) => {
-            if (result && result.ok) notice.textContent = msg('sendOk');
-            else notice.textContent = (result && result.message) || msg('sendFail');
-            refreshState();
-          });
-        },
-      });
-      return;
-    }
-    if (!Array.isArray(entries) || entries.length === 0) {
-      body.appendChild(el('div', 'empty', msg('empty')));
-      return;
-    }
-    for (const entry of entries) {
-      const row = el('div', entry.protected ? 'item item-protected' : 'item');
-      const meta = el('div', 'meta');
-      const name = el('div', 'name', entry.name || entry.host || '');
-      name.title = entry.name || entry.host || '';
-      meta.appendChild(name);
-      const tags = el('div', 'tags');
-      tags.appendChild(el('span', 'badge', typeLabel(entry)));
-      if (entry.sizeLabel) tags.appendChild(el('span', '', entry.sizeLabel));
-      const quality = globalThis.sluiceMedia.picker(entry, msg);
-      if (quality) tags.appendChild(quality);
-      if (entry.protected) {
-        const prot = el('span', 'badge badge-protected', msg('protected'));
-        prot.title = msg('protectedHint');
-        tags.appendChild(prot);
-      }
-      meta.appendChild(tags);
-      row.appendChild(meta);
+    if (!panelOpen) { shown = ''; return; }
+    const media = globalThis.sluiceMedia;
+    const state = currentGroups && (Array.isArray(currentGroups.current) || Array.isArray(currentGroups.others))
+      ? currentGroups : { docGen: currentDocGen, current: [], others: entries };
+    const now = JSON.stringify([state, media.sendsChanged()]);
+    if (now === shown) return;
+    media.redraw(body, shadow, () => {
+      shown = now;
+      media.renderGroupedList(body, state, { msg, onDownload: download });
+    });
+  }
 
-      const action = el('button', 'action', msg('download'));
-      action.type = 'button';
-      if (entry.protected) {
-        action.disabled = true;
-        action.title = msg('protectedHint');
-      } else {
-        action.addEventListener('click', () => {
-          notice.textContent = '';
-          send({ type: 'downloadEntry', id: entry.id, choice: quality?.value }).then((result) => {
-            if (result && result.ok) notice.textContent = msg('sendOk');
-            else notice.textContent = (result && result.message) || msg('sendFail');
-            refreshState();
-          });
-        });
-      }
-      row.appendChild(action);
-      body.appendChild(row);
+  function say(text, ok = false) {
+    ui.notice.textContent = text;
+    ui.notice.setAttribute('data-tone', ok ? 'ok' : 'danger');
+  }
+
+  function download(group, choice, _action, sound, finish) {
+    say('');
+    if (lockedPlayerId && (!anchor || !anchor.isConnected || playerIdFor(anchor) !== lockedPlayerId)) {
+      finish(false);
+      dismiss();
+      return;
     }
+    send({
+      type: 'downloadEntry',
+      id: group.entryId || group.groupId || group.id,
+      choice,
+      docGen: group.docGen || currentDocGen,
+      playerId: lockedPlayerId || '',
+      ...(sound ? { sound } : {}),
+    }).then((result) => {
+      const ok = result?.ok === true;
+      finish(ok);
+      // The row says that it worked; only a problem needs words of its own.
+      say(ok && result.outcome !== 'reused' ? '' : result?.message || msg('sendFail'), ok);
+      render();
+      refreshState();
+    });
   }
 
   function updateVisibility() {
@@ -734,9 +832,16 @@
       return;
     }
     anchor = best.video;
-    const { x, y, menuX, above, height } = best.pos;
+    if (!ui) {
+      // How wide the button is, is known once it is there; only then is its place final.
+      ensureUi();
+      return updateVisibility();
+    }
+    const { x, y, menuX, above, height, compact, spot } = best.pos;
+    lastSpot = spot;
     ensureUi();
     applyHidden();
+    ui.label.hidden = compact;
     Object.assign(host.style, { display: 'block', left: x + 'px', top: y + 'px' });
     Object.assign(ui.panel.style, {
       left: (menuX - x) + 'px',
@@ -792,6 +897,9 @@
     window.addEventListener('pageshow', (event) => { if (event.persisted) refreshState().then(() => reportPlayers()); });
     window.addEventListener('scroll', schedulePlacement, { capture: true, passive: true });
     window.addEventListener('resize', schedulePlacement, { passive: true });
+    // Controls that slide in, or appear under the pointer.
+    document.addEventListener('transitionend', schedulePlacement, { capture: true, passive: true });
+    document.addEventListener('pointerover', schedulePlacement, { capture: true, passive: true });
     document.addEventListener('fullscreenchange', schedulePlacement);
     document.addEventListener('pointerdown', (event) => {
       const path = typeof event.composedPath === 'function' ? event.composedPath() : [];

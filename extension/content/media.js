@@ -7,8 +7,79 @@ globalThis.sluiceMedia = (() => {
     const next = typeof docGen === 'string' ? docGen : '';
     if (next !== currentDocGen) {
       selections.clear();
+      sends.clear();
       currentDocGen = next;
     }
+  }
+
+  // What was asked for in this list and what came of it. A row is drawn from this
+  // alone, so it says the same however often, and in whatever order, it is redrawn.
+  const sends = new Map();
+  let sendCount = 0;
+  let changes = 0;
+
+  function sendKey(group, sound) { return (group.groupId || group.id) + (sound === 'only' ? ':only' : ''); }
+
+  /** Starts a download once; null while the same one is still on its way. */
+  function begin(group, sound = '') {
+    const key = sendKey(group, sound);
+    if (sends.get(key)?.state === 'busy') return null;
+    const run = ++sendCount;
+    sends.set(key, { state: 'busy', run });
+    changes += 1;
+    return (ok) => {
+      // The list may belong to another page by now, or the row to a newer attempt.
+      if (sends.get(key)?.run !== run) return;
+      changes += 1;
+      if (ok) sends.set(key, { state: 'sent', run });
+      else sends.delete(key);
+    };
+  }
+
+  /** Another number whenever a row may have to look different. */
+  function sendsChanged() { return changes; }
+
+  function sendState(group, sound = '') { return sends.get(sendKey(group, sound))?.state || ''; }
+
+  function wasSent(group) { return sendState(group) === 'sent' || sendState(group, 'only') === 'sent'; }
+
+  /** Another quality is another download: the row offers it as if new. */
+  function choose(group, id, value) {
+    if (selections.size >= 50) selections.delete(selections.keys().next().value);
+    selections.set(id, value);
+    for (const sound of ['', 'only']) {
+      if (sendState(group, sound) !== 'sent') continue;
+      sends.delete(sendKey(group, sound));
+      changes += 1;
+    }
+  }
+
+  /** Redraws a list and leaves the keyboard focus, an open group and an open menu as they were. */
+  function redraw(container, root, draw) {
+    const had = root?.activeElement;
+    const inside = !!had?.dataset?.part && !!container.contains?.(had);
+    let menuOpen = false;
+    try { menuOpen = inside && had.matches('select:open'); } catch { /* an older Chrome */ }
+    if (menuOpen) {
+      const events = ['change', 'blur', 'keyup', 'click'];
+      const again = () => {
+        for (const event of events) had.removeEventListener(event, again);
+        redraw(container, root, draw);
+      };
+      for (const event of events) had.addEventListener(event, again);
+      return;
+    }
+    const row = inside ? had.closest('[data-group-id]')?.dataset.groupId : undefined;
+    const opened = container.querySelector?.('details')?.open === true;
+    draw();
+    if (opened) {
+      const details = container.querySelector('details');
+      if (details) details.open = true;
+    }
+    if (!inside) return;
+    const place = row === undefined ? container
+      : [...container.querySelectorAll('[data-group-id]')].find((el) => el.dataset.groupId === row);
+    place?.querySelector(`[data-part="${had.dataset.part}"]`)?.focus({ preventScroll: true });
   }
 
   function chooseAnchor(candidates, opts = {}) {
@@ -30,11 +101,12 @@ globalThis.sluiceMedia = (() => {
     return el;
   }
 
-  function picker(entry, msg) {
+  function picker(entry, msg, onChange) {
     const choices = entry.nativeChoices?.length ? entry.nativeChoices : (entry.autoOnlyReason ? [] : entry.choices);
     if (entry.protected || !choices?.length) return null;
     const id = entry.groupId || entry.id;
     const select = node('select', 'quality');
+    select.setAttribute('data-part', 'quality');
     select.setAttribute('aria-label', msg('qualityLabel') + ' · ' + (entry.name || ''));
     for (const choice of [{ id: '', label: msg('qualityAuto') }, ...choices]) {
       const option = node('option', '', choice.label);
@@ -42,17 +114,15 @@ globalThis.sluiceMedia = (() => {
       option.selected = selections.get(id) === choice.id;
       select.appendChild(option);
     }
-    select.addEventListener('change', () => {
-      if (selections.size >= 50) selections.delete(selections.keys().next().value);
-      selections.set(id, select.value);
-    });
+    select.addEventListener('change', () => { choose(entry, id, select.value); onChange?.(); });
     return select;
   }
 
-  function soundPicker(group, msg) {
+  function soundPicker(group, msg, onChange) {
     if (!group.sounds?.length) return null;
     const id = 'sound:' + (group.groupId || group.id);
     const select = node('select', 'quality');
+    select.setAttribute('data-part', 'sound');
     select.setAttribute('aria-label', msg('soundLabel') + ' · ' + (group.name || ''));
     for (const sound of [{ id: '', label: msg('soundNone') }, ...group.sounds]) {
       const option = node('option', '', sound.id ? msg('soundAdd', '+ $1').replace('$1', () => sound.label) : sound.label);
@@ -60,10 +130,7 @@ globalThis.sluiceMedia = (() => {
       option.selected = selections.get(id) === sound.id;
       select.appendChild(option);
     }
-    select.addEventListener('change', () => {
-      if (selections.size >= 50) selections.delete(selections.keys().next().value);
-      selections.set(id, select.value);
-    });
+    select.addEventListener('change', () => { choose(group, id, select.value); onChange?.(); });
     return select;
   }
 
@@ -74,23 +141,70 @@ globalThis.sluiceMedia = (() => {
       && entries.some((e) => !e.protected && (e.kind === 'video' || e.kind === 'hls'));
   }
 
-  // Input is the player clipped to any scrolling ancestors (viewport CSS pixels).
-  function placement(rect, width, height) {
+  const EDGE = 10;
+  const GAP = 6;
+  // Chrome's own bar with its timeline, and the bars of most sites.
+  const BOTTOM_BAR = 72;
+  const BUTTON = { width: 104, height: 28 };
+
+  /**
+   * Where the button goes: `rect` is the player clipped to any scrolling ancestors
+   * (viewport CSS pixels), `controls` are the boxes of the player's own controls and
+   * of page parts that lie over it. Top left if it is free, else top right, else the next
+   * free place from the top down, else nowhere: the toolbar can still download. `keep` is where it
+   * was (from the corner of the player) and wins while it is free, so that the button
+   * does not jump back and forth as the controls come and go.
+   */
+  function placement(rect, width, height, controls = [], button = BUTTON, keep = null) {
     const left = Math.max(0, rect.left);
     const top = Math.max(0, rect.top);
-    const w = Math.min(width, rect.right) - left;
-    const h = Math.min(height, rect.bottom) - top;
-    if (w < 132 || h < 74) return null;
-    const x = Math.round(left + 10);
-    const y = Math.round(top + 10);
+    const right = Math.min(width, rect.right);
+    const bottom = Math.min(height, rect.bottom);
+    const minX = Math.ceil(left + EDGE);
+    const minY = Math.ceil(top + EDGE);
+    const maxX = Math.floor(right - EDGE - button.width);
+    const maxY = Math.floor(bottom - BOTTOM_BAR - button.height);
+    if (right - left < 132 || maxX < minX || maxY < minY) return null;
+    const near = controls.filter((c) => c.right > left && c.left < right && c.bottom > top && c.top < bottom);
+    const free = (x, y) => x >= minX && x <= maxX && y >= minY && y <= maxY
+      && !near.some((c) => x < c.right + GAP && x + button.width > c.left - GAP
+        && y < c.bottom + GAP && y + button.height > c.top - GAP);
+    const place = (x, y) => {
+      const menu = menuPlace(x, y, width, height);
+      // A frame too low for the panel would open one that shows nothing.
+      return menu.height < 120 ? null : { x, y, area: (right - left) * (bottom - top), ...menu };
+    };
+    if (keep && free(minX + keep.x, minY + keep.y)) return place(minX + keep.x, minY + keep.y);
+    const rows = [minY, ...near.map((c) => Math.ceil(c.bottom + GAP))].sort((a, b) => a - b);
+    // The corners first: a title often stands next to the control in the left one.
+    const columns = [minX, maxX, ...near.map((c) => Math.ceil(c.right + GAP)).sort((a, b) => a - b)];
+    for (const y of rows) {
+      const x = columns.find((at) => free(at, y));
+      if (x !== undefined) return place(x, y);
+    }
+    return null;
+  }
+
+  function menuPlace(x, y, width, height) {
     const menuX = Math.max(8, Math.min(x, width - 328));
     const below = height - y - 46;
     const above = below < 200 && y - 14 > below;
-    return { x, y, area: w * h, menuX, above, height: Math.min(380, above ? y - 14 : below) };
+    return { menuX, above, height: Math.min(380, above ? y - 14 : below) };
   }
 
-  function renderRows(target, items, { msg, onDownload, isCurrent }) {
-    for (const group of items) {
+  /** Draws a button from the state of its download. */
+  function paintAction(button, group, sound, primary, msg) {
+    const state = sendState(group, sound);
+    const plain = sound === 'only' ? msg('groupAudioOnly', 'Audio only') : msg('download', 'Download');
+    button.textContent = state === 'busy' ? msg('sending', 'Sending…') : state === 'sent' ? msg('downloadAgain', 'Download again') : plain;
+    button.className = primary && state !== 'sent' ? 'action' : 'action action-quiet';
+    // Not `disabled`: that would throw the keyboard focus out of the list.
+    button.setAttribute('aria-disabled', String(state === 'busy'));
+    button.setAttribute('aria-busy', String(state === 'busy'));
+  }
+
+  function renderRows(target, items, { msg, onDownload, isCurrent, primary = false }) {
+    for (const [index, group] of items.entries()) {
       const id = group.groupId || group.id;
       const row = node('div', group.protected ? 'item item-protected' : (isCurrent ? 'item item-current' : 'item'));
       row.setAttribute('data-group-id', id);
@@ -115,12 +229,22 @@ globalThis.sluiceMedia = (() => {
       if (isCurrent && group.confidence && group.confidence !== 'low') {
         tags.appendChild(node('span', 'badge', msg(group.confidence === 'high' ? 'groupConfidenceHigh' : 'groupConfidenceMedium', group.confidence)));
       }
-      const quality = picker(group, msg);
+      let sent = null;
+      if (wasSent(group)) {
+        sent = node('span', 'sent', msg('sendOk', 'Sent to Sluice'));
+        tags.appendChild(sent);
+      }
+      const buttons = [];
+      const chosen = () => {
+        if (sent) sent.hidden = !wasSent(group);
+        for (const paint of buttons) paint();
+      };
+      const quality = picker(group, msg, chosen);
       if (quality) tags.appendChild(quality);
       else if (group.autoOnlyReason === 'externalAudio' && !group.protected) {
         tags.appendChild(node('span', 'badge', msg('qualityAuto', 'Auto')));
       }
-      const sound = group.protected ? null : soundPicker(group, msg);
+      const sound = group.protected ? null : soundPicker(group, msg, chosen);
       if (sound) tags.appendChild(sound);
       if (group.protected) {
         const prot = node('span', 'badge badge-protected', msg('protected', 'Protected'));
@@ -134,23 +258,29 @@ globalThis.sluiceMedia = (() => {
       }
       row.appendChild(meta);
 
-      const action = node('button', 'action', msg('download', 'Download'));
-      action.type = 'button';
-      if (group.protected) {
-        action.disabled = true;
-        action.title = msg('protectedHint', '');
-      } else {
-        action.addEventListener('click', () => {
-          const choice = quality ? quality.value : '';
-          if (onDownload) onDownload(group, choice, action, sound ? sound.value : '');
+      const actionFor = (part, first, soundOf) => {
+        const button = node('button', '', '');
+        button.type = 'button';
+        button.setAttribute('data-part', part);
+        const paint = () => paintAction(button, group, part, first, msg);
+        buttons.push(paint);
+        paint();
+        if (group.protected) {
+          button.disabled = true;
+          button.title = msg('protectedHint', '');
+          return button;
+        }
+        button.addEventListener('click', () => {
+          const finish = begin(group, part);
+          if (!finish) return;
+          chosen();
+          if (onDownload) onDownload(group, quality ? quality.value : '', button, soundOf(), finish);
         });
-      }
+        return button;
+      };
+      const action = actionFor('get', primary && index === 0, () => (sound ? sound.value : ''));
       if (group.soundOnly && !group.protected) {
-        const only = node('button', 'action action-quiet', msg('groupAudioOnly', 'Audio only'));
-        only.type = 'button';
-        only.addEventListener('click', () => {
-          if (onDownload) onDownload(group, quality ? quality.value : '', only, 'only');
-        });
+        const only = actionFor('only', false, () => 'only');
         const actions = node('div', 'actions');
         actions.appendChild(action);
         actions.appendChild(only);
@@ -175,12 +305,14 @@ globalThis.sluiceMedia = (() => {
       const curLabel = msg('groupCurrent', 'Current player');
       container.setAttribute?.('aria-label', curLabel);
       container.appendChild(node('div', 'group-heading group-heading-current', curLabel));
-      renderRows(container, current, { msg, onDownload, isCurrent: true });
+      renderRows(container, current, { msg, onDownload, isCurrent: true, primary: true });
       if (others.length) {
         const otherLabel = msg('groupOthers', 'Other videos ($1)').replace('$1', String(others.length));
         const details = node('details', 'group-others');
         details.setAttribute('aria-label', otherLabel);
-        details.appendChild(node('summary', 'group-heading', otherLabel));
+        const summary = node('summary', 'group-heading', otherLabel);
+        summary.setAttribute('data-part', 'others');
+        details.appendChild(summary);
         renderRows(details, others, { msg, onDownload, isCurrent: false });
         container.appendChild(details);
       }
@@ -188,9 +320,9 @@ globalThis.sluiceMedia = (() => {
       const unconfirmedLabel = msg('groupUnconfirmed', 'May not be the video you are watching ($1)').replace('$1', String(others.length));
       container.setAttribute?.('aria-label', unconfirmedLabel);
       container.appendChild(node('div', 'group-heading', unconfirmedLabel));
-      renderRows(container, others, { msg, onDownload, isCurrent: false });
+      renderRows(container, others, { msg, onDownload, isCurrent: false, primary: others.length === 1 });
     }
   }
 
-  return { picker, selected, visible, placement, setDocGen, chooseAnchor, renderGroupedList };
+  return { picker, selected, visible, placement, setDocGen, chooseAnchor, begin, sendState, sendsChanged, redraw, renderGroupedList };
 })();

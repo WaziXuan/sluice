@@ -33,13 +33,13 @@
     "message": "自动"
   },
   "floatingLabel": {
-    "message": "悬浮下载按钮"
+    "message": "在网页视频上显示下载按钮"
   },
   "floatingQuestion": {
-    "message": "在网页上显示悬浮下载按钮吗？"
+    "message": "在网页视频上显示下载按钮吗？"
   },
   "floatingHint": {
-    "message": "播放可下载的视频时，点击播放器左上角的按钮选择清晰度并下载。关闭后仍可使用工具栏里的 Sluice。"
+    "message": "播放可下载的视频时，点击画面上的按钮选择清晰度并下载。按钮会避开播放器自己的控件，放不下时不显示。关闭后仍可使用工具栏里的 Sluice。"
   },
   "yes": {
     "message": "是"
@@ -69,7 +69,7 @@
     "message": "在本站隐藏"
   },
   "showButton": {
-    "message": "在本站显示"
+    "message": "在本站显示按钮"
   },
   "welcomeIntro": {
     "message": "把 Chrome 的下载和网页里的视频、音频交给电脑上的 Sluice 下载。需要先安装 Sluice 桌面版。接管附件时，同一 Chrome 配置的所有窗口可能短暂隐藏下载提示。"
@@ -123,31 +123,31 @@
     "message": "隐私与停用"
   },
   "connStatusUnauthorized": {
-    "message": "未授权"
+    "message": "未启用"
   },
   "connStatusUnchecked": {
     "message": "未检测"
   },
   "connStatusUnreachable": {
-    "message": "连接失败"
+    "message": "未连接"
   },
   "connStatusIncompatible": {
-    "message": "协议不兼容"
+    "message": "版本不匹配"
   },
   "connStatusOff": {
-    "message": "接管已关闭"
+    "message": "已连接 · 不接管下载"
   },
   "connStatusReady": {
-    "message": "可用"
+    "message": "已连接"
   },
   "connModeAsk": {
-    "message": "先确认"
+    "message": "先询问"
   },
   "connModeDirect": {
-    "message": "直接开始"
+    "message": "直接下载"
   },
   "connModeOff": {
-    "message": "关闭"
+    "message": "不接管"
   },
   "connExtLabel": {
     "message": "扩展"
@@ -159,7 +159,7 @@
     "message": "协议"
   },
   "connModeLabel": {
-    "message": "接管方式"
+    "message": "浏览器下载"
   },
   "connFeaturesLabel": {
     "message": "能力"
@@ -174,7 +174,7 @@
     "message": "重新检查"
   },
   "connChecking": {
-    "message": "检查中..."
+    "message": "正在检查…"
   },
   "connHintUnauthorized": {
     "message": "请先完成启用说明，再检测桌面端连接。"
@@ -204,22 +204,22 @@
     "message": "当前扩展未被本机 Sluice 许可，重新运行桌面端安装后再点“重新检查”。"
   },
   "connHintDaemonStopped": {
-    "message": "Sluice 后台程序未运行，启动后重试。"
+    "message": "启动 Sluice 后点“重新检查”。"
   },
   "connHintPipeUnavailable": {
-    "message": "暂时联系不上 Sluice 后台程序，稍等几秒再点“重新检查”。"
+    "message": "稍等几秒再点“重新检查”。"
   },
   "connHintMalformed": {
     "message": "收到的桌面端返回无法识别，重启或更新 Sluice 后再点“重新检查”。"
   },
   "connOffline": {
-    "message": "连不上 Sluice，下载由 Chrome 完成"
+    "message": "无法连接 Sluice，下载由 Chrome 完成"
   },
   "connOfflineStopped": {
     "message": "Sluice 没有运行，下载由 Chrome 完成"
   },
   "connHintError": {
-    "message": "连接检查失败，Chrome 下载仍可正常进行。"
+    "message": "无法检查连接，Chrome 下载仍可正常进行。"
   },
   "taskTabPage": {
     "message": "当前网页"
@@ -231,10 +231,10 @@
     "message": "还没有从此浏览器配置交给 Sluice 的下载"
   },
   "taskOpenDesktop": {
-    "message": "打开 Sluice 主窗口"
+    "message": "打开 Sluice"
   },
   "taskConnInterrupted": {
-    "message": "连接中断，以下为上次状态"
+    "message": "无法连接 Sluice，以下为上次状态"
   },
   "taskOldHost": {
     "message": "当前 Sluice 版本不支持在弹窗内操作，请打开主窗口"
@@ -246,13 +246,13 @@
     "message": "排队中"
   },
   "taskStateProbing": {
-    "message": "检查中"
+    "message": "正在获取信息"
   },
   "taskStateRunning": {
     "message": "下载中"
   },
   "taskStateMerging": {
-    "message": "合并中"
+    "message": "正在合并"
   },
   "taskStatePaused": {
     "message": "已暂停"
@@ -267,7 +267,7 @@
     "message": "状态未知"
   },
   "taskActionConfirm": {
-    "message": "确认下载"
+    "message": "下载"
   },
   "taskActionPause": {
     "message": "暂停"
@@ -294,7 +294,7 @@
     "message": "任务已完成，无需操作"
   },
   "taskActionFail": {
-    "message": "操作未完成，请稍后检查状态"
+    "message": "无法完成操作，请查看任务状态"
   },
   "taskActionDuplicate": {
     "message": "操作已提交，请等待结果"
@@ -359,10 +359,10 @@
     }
   },
   "feedbackQueued": {
-    "message": "已排队"
+    "message": "排队中"
   },
   "feedbackProbing": {
-    "message": "正在检查文件"
+    "message": "正在获取信息"
   },
   "feedbackRunning": {
     "message": "下载中"
@@ -416,10 +416,10 @@
     "message": "仅音频"
   },
   "groupAutoOnlyExternalAudio": {
-    "message": "仅自动清晰度，以保留声音。"
+    "message": "仅自动清晰度，以保留声音"
   },
   "trackAutoOnly": {
-    "message": "桌面端会自动选择音轨。"
+    "message": "桌面端会自动选择音轨"
   },
   "groupConfidenceHigh": {
     "message": "已匹配"
@@ -428,7 +428,7 @@
     "message": "可能匹配"
   },
   "groupDuplicate": {
-    "message": "刚才已发送，请勿重复点击。"
+    "message": "刚才已发送，请勿重复点击"
   },
   "dupReused": {
     "message": "Sluice 中正在下载该任务"
@@ -437,7 +437,7 @@
     "message": "可能与已有任务重复"
   },
   "captureUnknown": {
-    "message": "Sluice 可能已接收这次下载，请先查看任务再重试"
+    "message": "Sluice 可能已接收这次下载，请先查看下载任务再重试"
   },
   "dupSaveAnyway": {
     "message": "仍然下载"
@@ -626,52 +626,52 @@
     "message": "本站"
   },
   "siteRuleLabel": {
-    "message": "本站接管方式"
+    "message": "下载时"
   },
   "siteRuleFollow": {
-    "message": "跟随全局"
+    "message": "跟随 Sluice 的设置"
   },
   "siteRuleDirect": {
-    "message": "直接接管"
+    "message": "直接下载"
   },
   "siteRuleAsk": {
-    "message": "每次询问"
+    "message": "先询问"
   },
   "siteRuleBrowser": {
-    "message": "留给 Chrome"
+    "message": "不接管"
   },
   "siteModeAsk": {
-    "message": "每次询问"
+    "message": "先询问"
   },
   "siteModeDirect": {
-    "message": "直接接管"
+    "message": "直接下载"
   },
   "siteModeBrowser": {
-    "message": "留给 Chrome"
+    "message": "不接管"
   },
   "siteModeOff": {
-    "message": "关闭"
+    "message": "不接管"
   },
   "siteSourceGlobal": {
-    "message": "全局设置"
+    "message": "Sluice 的设置"
   },
   "siteSourceSite": {
     "message": "本站规则"
   },
   "siteSourcePause": {
-    "message": "自动接管已暂停"
+    "message": "已暂停接管"
   },
   "siteReasonNoConsent": {
     "message": "尚未允许使用，本站规则不生效"
   },
   "siteReasonGlobalOff": {
-    "message": "全局接管已关闭，本站规则不生效"
+    "message": "Sluice 的设置是不接管，本站规则不生效"
   },
   "siteReasonPause": {
-    "message": "已暂停自动接管 15 分钟"
+    "message": "下载暂时由 Chrome 完成"
   },
   "siteReasonSiteBrowser": {
-    "message": "本站的下载留给 Chrome"
+    "message": "本站的下载由 Chrome 完成"
   },
   "siteReasonUnknownRestricted": {
     "message": "无法确认来源页面，这次下载留给 Chrome"
@@ -680,21 +680,45 @@
     "message": "桌面端还不支持按网站覆盖，暂不生效"
   },
   "sitePause": {
-    "message": "暂停自动接管 15 分钟"
+    "message": "暂停接管 15 分钟"
   },
   "siteResume": {
     "message": "立即恢复"
   },
   "siteDelete": {
-    "message": "删除本站偏好"
+    "message": "删除本站规则"
   },
   "sitePauseHint": {
-    "message": "暂停对所有网站生效且是临时的，不会改变正在下载的任务"
+    "message": "暂停对所有网站生效且是临时的，不影响正在下载的任务"
   },
   "sitePauseRemaining": {
     "message": "剩余 {time}"
   },
   "siteOverridePending": {
     "message": "暂未生效"
+  },
+  "close": {
+    "message": "关闭"
+  },
+  "sending": {
+    "message": "发送中…"
+  },
+  "downloadAgain": {
+    "message": "重新下载"
+  },
+  "settingFail": {
+    "message": "无法保存设置"
+  },
+  "tabOptions": {
+    "message": "选项"
+  },
+  "unitHour": {
+    "message": "小时"
+  },
+  "unitMinute": {
+    "message": "分"
+  },
+  "unitSecond": {
+    "message": "秒"
   }
 }

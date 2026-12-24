@@ -28,9 +28,10 @@ export async function browser(exe, env = {}, downloads = '') {
     }
   });
   const send = (method, params = {}, sessionId) => new Promise((yes, no) => {
-    waiting.set(++id, { yes, no });
-    child.stdio[3].write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
-    setTimeout(() => { if (waiting.delete(id)) no(new Error(`${method}: no answer`)); }, 15000).unref();
+    const own = ++id;
+    waiting.set(own, { yes, no });
+    child.stdio[3].write(JSON.stringify({ id: own, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
+    setTimeout(() => { if (waiting.delete(own)) no(new Error(`${method}: no answer`)); }, 15000).unref();
   });
   const attach = async (targetId) => (await send('Target.attachToTarget', { targetId, flatten: true })).sessionId;
   const run = async (session, expression) => {

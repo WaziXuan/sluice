@@ -338,7 +338,7 @@ test('sanitizeSummary drops address, path, headers, cookies and rejects invalid 
 test('formatProgressText uses real numbers only and never invents speed or percentage', () => {
   const msg = (k, f = '') => enMessages[k]?.message || f;
   assert.equal(formatProgressText({ state: 'queued', received: 0, total: null, speed: null }, msg), 'Queued');
-  assert.equal(formatProgressText({ state: 'probing', received: 0, total: null, speed: null }, msg), 'Checking file');
+  assert.equal(formatProgressText({ state: 'probing', received: 0, total: null, speed: null }, msg), 'Getting details');
   // Unknown total: show received bytes, NO percentage
   const noTotal = formatProgressText({ state: 'running', received: 2048, total: null, speed: null }, msg);
   assert.ok(noTotal.includes('2 KB'), noTotal);
@@ -350,8 +350,8 @@ test('formatProgressText uses real numbers only and never invents speed or perce
   assert.ok(withTotal.includes('12%'), withTotal);
   assert.equal(formatProgressText({ state: 'running', received: 0, total: null, speed: 0 }, msg).includes('/s'), false);
   // Done / failed / paused / merging
-  assert.equal(formatProgressText({ state: 'merging', received: 10, total: 10, speed: null }, msg), 'Merging');
-  assert.equal(formatProgressText({ state: 'done', received: 10, total: 10, speed: null }, msg), 'Done');
+  assert.equal(formatProgressText({ state: 'merging', received: 10, total: 10, speed: null }, msg), 'Finishing');
+  assert.equal(formatProgressText({ state: 'done', received: 10, total: 10, speed: null }, msg), 'Completed');
   assert.equal(formatProgressText({ state: 'failed', received: 10, total: 10, speed: null }, msg), 'Failed');
   assert.equal(formatProgressText({ state: 'paused', received: 10, total: 10, speed: null }, msg), 'Paused');
 });

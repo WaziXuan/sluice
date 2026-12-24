@@ -31,18 +31,33 @@
   font: 13px/1.4 "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   color-scheme: light dark;
   --sf-card: #ffffff;
+  --sf-ok: #1d6942;
+  --sf-warn: #8c530a;
   --sf-line: #d4dad4;
   --sf-text: #161e1b;
   --sf-muted: #58645f;
   --sf-accent: #0f6256;
   --sf-danger: #9e2e2b;
 }
+:host {
+  opacity: 1;
+  transition: opacity 140ms ease, display 140ms allow-discrete;
+}
+/* Fades out by itself: the script only hides it, and a new card may come at any moment. */
 :host([hidden]) {
   display: none;
+  opacity: 0;
+}
+@starting-style {
+  :host(:not([hidden])) {
+    opacity: 0;
+  }
 }
 @media (prefers-color-scheme: dark) {
   :host {
-    --sf-card: #1a1f1d;
+    --sf-card: #1f2522;
+    --sf-ok: #68c785;
+    --sf-warn: #e2a955;
     --sf-line: #2b332f;
     --sf-text: #e7ece9;
     --sf-muted: #96a19c;
@@ -53,19 +68,33 @@
 .sf-card {
   pointer-events: none;
   user-select: none;
+  position: relative;
   background: var(--sf-card);
   color: var(--sf-text);
   border: 1px solid var(--sf-line);
-  border-left: 3px solid var(--sf-accent);
-  border-radius: 6px;
-  padding: 9px 12px;
+  border-radius: 8px;
+  padding: 8px 16px 8px 32px;
   box-sizing: border-box;
-  opacity: 1;
-  transition: opacity 140ms ease;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 20%);
 }
-.sf-card[data-outcome="refused"],
-.sf-card[data-outcome="unknown"] {
-  border-left-color: var(--sf-danger);
+/* The state is a dot in front of ordinary text, as in the popup. */
+.sf-card::before {
+  content: "";
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sf-ok);
+}
+.sf-card[data-outcome="awaiting"]::before,
+.sf-card[data-outcome="unknown"]::before {
+  background: var(--sf-warn);
+}
+.sf-card[data-outcome="reused"]::before,
+.sf-card[data-outcome="refused"]::before {
+  background: var(--sf-muted);
 }
 .sf-title {
   font-weight: 600;
@@ -115,7 +144,7 @@
   white-space: nowrap;
 }
 @media (prefers-reduced-motion: reduce) {
-  .sf-card {
+  :host {
     transition: none;
   }
 }

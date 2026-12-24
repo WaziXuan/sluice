@@ -62,6 +62,10 @@ export function initSiteSection({ getEl, msg, sendMessage, getTabId, onChanged, 
   const resumeBtn = getEl('siteResume');
   const deleteBtn = getEl('siteDelete');
   const pauseInfo = getEl('sitePauseInfo');
+  // The same pause above the other tabs: it changes what a click on a file does.
+  const strip = getEl('pauseStrip');
+  const stripText = getEl('pauseStripText');
+  const stripResume = getEl('pauseStripResume');
   const options = [
     ['follow', 'siteRuleFollow'],
     ['direct', 'siteRuleDirect'],
@@ -77,6 +81,10 @@ export function initSiteSection({ getEl, msg, sendMessage, getTabId, onChanged, 
   function setText(el, text) {
     if (el) el.textContent = text;
   }
+  function showRemaining(text) {
+    setText(pauseInfo, text);
+    setText(stripText, text && `${msg('siteSourcePause')} · ${text}`);
+  }
   function show(el, visible) {
     if (el) el.hidden = !visible;
   }
@@ -88,6 +96,7 @@ export function initSiteSection({ getEl, msg, sendMessage, getTabId, onChanged, 
     current = site || null;
     const info = site && typeof site === 'object' ? site : null;
     show(section, !!(info && info.host));
+    show(strip, !!(info && info.host && info.paused === true));
     if (!info || !info.host) {
       stopTicker();
       for (const el of [hostEl, modeEl, reasonEl, pauseInfo]) setText(el, '');
@@ -104,13 +113,14 @@ export function initSiteSection({ getEl, msg, sendMessage, getTabId, onChanged, 
     show(pauseInfo, text.paused);
     if (text.paused) {
       deadline = getNow() + (info.pauseRemainingMs || 0);
-      setText(pauseInfo, text.remainingText);
+      showRemaining(text.remainingText);
       startTicker();
     } else {
       stopTicker();
     }
     if (pauseBtn) pauseBtn.disabled = busy;
     if (resumeBtn) resumeBtn.disabled = busy;
+    if (stripResume) stripResume.disabled = busy;
     show(deleteBtn, text.canDelete);
     if (deleteBtn) deleteBtn.disabled = busy || !text.canDelete;
     // Ask/direct overrides need backend support; until then the choices stay
@@ -145,7 +155,7 @@ export function initSiteSection({ getEl, msg, sendMessage, getTabId, onChanged, 
         if (current && current.paused) refresh();
         return;
       }
-      setText(pauseInfo, formatRemaining(left, msg));
+      showRemaining(formatRemaining(left, msg));
       ticker = setTimeout(tick, 1000);
       if (ticker && typeof ticker.unref === 'function') ticker.unref();
     };
@@ -166,9 +176,13 @@ export function initSiteSection({ getEl, msg, sendMessage, getTabId, onChanged, 
         if (result.needsConsent) paint(null);
         else if (result.site) paint(result.site);
       }
+      // Not saved: show what still holds, not what was picked.
+      if (!result && started === revision) paint(current);
       if (onChanged) onChanged(result);
       return result;
     } catch {
+      if (started === revision) paint(current);
+      if (onChanged) onChanged({ ok: false });
       return null;
     } finally {
       busy = false;
@@ -176,6 +190,7 @@ export function initSiteSection({ getEl, msg, sendMessage, getTabId, onChanged, 
       const text = siteViewText(current, msg);
       if (pauseBtn) pauseBtn.disabled = false;
       if (resumeBtn) resumeBtn.disabled = false;
+      if (stripResume) stripResume.disabled = false;
       if (deleteBtn) deleteBtn.disabled = !text.canDelete;
     }
   }
@@ -206,6 +221,7 @@ export function initSiteSection({ getEl, msg, sendMessage, getTabId, onChanged, 
   }
   if (pauseBtn) pauseBtn.addEventListener('click', () => send('sitePause'));
   if (resumeBtn) resumeBtn.addEventListener('click', () => send('siteResume'));
+  if (stripResume) stripResume.addEventListener('click', () => send('siteResume'));
   if (deleteBtn) deleteBtn.addEventListener('click', () => send('siteDeleteRule'));
 
   return { paint, refresh, stop: stopTicker };
@@ -224,6 +240,7 @@ export function fillSiteLabels({ getEl, msg }) {
   set('siteRuleLabel', 'siteRuleLabel');
   set('sitePause', 'sitePause');
   set('siteResume', 'siteResume');
+  set('pauseStripResume', 'siteResume');
   set('siteDelete', 'siteDelete');
   set('sitePauseHint', 'sitePauseHint');
 }
