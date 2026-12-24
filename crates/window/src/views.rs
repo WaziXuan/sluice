@@ -797,7 +797,7 @@ impl App {
                         .filter(|id| self.task(**id).is_some_and(|t| fits(&t.state)))
                         .count()
                 };
-                let (resumable, pausable) = (fitting(model::can_resume), fitting(model::can_pause));
+                let (resumable, pausable) = (fitting(model::can_start), fitting(model::can_pause));
                 if one && t.state == TaskState::Done {
                     if ico_button(ui, I_FOLDER, lang.act_open_folder()).clicked() {
                         acts.push(Act::OpenFolder(t.id));
@@ -815,8 +815,11 @@ impl App {
                     }
                 } else if resumable > 0 {
                     let failed = one && matches!(t.state, TaskState::Failed { .. });
+                    let asks = fitting(|s| *s == TaskState::AwaitingConfirm);
                     let label = if failed {
                         lang.act_retry()
+                    } else if asks == resumable {
+                        lang.act_download()
                     } else {
                         lang.act_resume()
                     };
@@ -1328,6 +1331,8 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
                 Some((I_PAUSE, lang.act_pause(), Act::Pause(vec![t.id])))
             } else if model::needs_relink(&t.state) {
                 Some((I_LINK, lang.act_relink(), Act::Relink(t.id)))
+            } else if t.state == TaskState::AwaitingConfirm {
+                Some((I_PLAY, lang.act_download(), Act::Resume(vec![t.id])))
             } else if model::can_resume(&t.state) {
                 Some((I_PLAY, lang.act_resume(), Act::Resume(vec![t.id])))
             } else if t.state == TaskState::Done {
@@ -1373,6 +1378,9 @@ fn task_menu(
     };
     if one && done {
         item(ui, I_OPEN, lang.act_open(), Act::Open(t.id));
+    }
+    if one && t.state == TaskState::AwaitingConfirm {
+        item(ui, I_PLAY, lang.act_download(), Act::Resume(ids.clone()));
     }
     if one && t.retry.is_some() {
         item(ui, I_PLAY, lang.act_retry_now(), Act::Resume(ids.clone()));

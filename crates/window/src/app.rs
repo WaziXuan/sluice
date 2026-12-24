@@ -974,6 +974,18 @@ impl App {
                     Command::Pause { id },
                     TaskState::Paused,
                 ),
+                // Everything as the browser gave it, like the question's own button.
+                Op::Resume if state == TaskState::AwaitingConfirm => (
+                    true,
+                    Command::Confirm {
+                        id,
+                        dir: None,
+                        file_name: None,
+                        connections: None,
+                        variant: None,
+                    },
+                    TaskState::Queued,
+                ),
                 Op::Resume => (
                     waits || model::can_resume(&state),
                     Command::Resume { id },
@@ -1013,7 +1025,7 @@ impl App {
             if !file.exists() || !crate::win::shell_open(&file) {
                 self.toast(self.lang.err_open(), Tone::Red);
             }
-        } else if model::can_resume(&t.state) {
+        } else if model::can_start(&t.state) {
             self.pause_or_resume(&[id], Op::Resume);
         } else {
             self.details_open = true;
@@ -1610,8 +1622,66 @@ impl eframe::App for App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The main window with these tasks and no service, and what it asks of one.
+    pub(crate) fn main_window(tasks: Vec<TaskView>) -> (egui::Context, App, Receiver<WorkerMsg>) {
+        let ctx = egui::Context::default();
+        let options = Options {
+            play: Some(String::new()),
+            lang: Some("zh-CN".into()),
+            ..Default::default()
+        };
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options);
+        let (backend, asked) = crate::backend::silent();
+        (app.backend, app.demo) = (Some(backend), false);
+        app.replace_tasks(tasks);
+        app.refresh_visible();
+        (ctx, app, asked)
+    }
+
+    pub(crate) fn commands(asked: &Receiver<WorkerMsg>) -> Vec<Command> {
+        let sent = asked.try_iter().filter_map(|msg| match msg {
+            WorkerMsg::Request(request) => Some(request.command),
+            WorkerMsg::StartDaemon => None,
+        });
+        sent.collect()
+    }
+
+    pub(crate) fn press(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_task_that_waits_for_an_answer_starts_from_the_main_window() {
+        let confirmed = |commands: Vec<Command>| -> Vec<u64> {
+            let id = |c: &Command| match c {
+                Command::Confirm { id, .. } => id.0,
+                other => panic!("{other:?}"),
+            };
+            commands.iter().map(id).collect()
+        };
+        let dir = r"C:\Downloads";
+        let asks = |id| crate::demo::demo_confirm_task(TaskId(id), dir);
+        let (ctx, mut app, asked) = main_window(vec![asks(1), asks(2)]);
+        for key in [Key::Space, Key::Enter] {
+            app.selection.select_only(TaskId(1));
+            ctx.input_mut(|i| i.events = vec![press(key)]);
+            app.handle_keys(&ctx);
+            assert_eq!(confirmed(commands(&asked)), [1], "{key:?}");
+        }
+        app.act(&ctx, Act::Resume(vec![TaskId(1), TaskId(2)]));
+        assert_eq!(confirmed(commands(&asked)), [1, 2]);
+        // "Resume all" does not answer questions nobody looked at.
+        assert!(app.every(model::can_resume).is_empty());
+    }
 
     #[test]
     fn the_sign_in_and_page_of_the_dialog_reach_the_request() {

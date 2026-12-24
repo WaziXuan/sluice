@@ -336,6 +336,11 @@ pub fn can_resume(state: &TaskState) -> bool {
     matches!(state, TaskState::Paused | TaskState::Failed { .. })
 }
 
+/// Also what waits for the user's answer: starting it is the answer.
+pub fn can_start(state: &TaskState) -> bool {
+    can_resume(state) || *state == TaskState::AwaitingConfirm
+}
+
 /// Why a task waits for the network and how long still.
 pub fn retry_text(lang: Lang, t: &TaskView, now_unix: u64) -> Option<String> {
     let retry = t.retry.as_ref()?;
@@ -434,7 +439,7 @@ pub enum Op {
     Resume,
 }
 
-/// Space key: pause everything that can be paused if anything can; otherwise resume.
+/// Space key: pause everything that can be paused if anything can; otherwise start.
 pub fn space_ops(selected: &[(TaskId, &TaskState)]) -> Vec<(TaskId, Op)> {
     let any_pause = selected.iter().any(|(_, s)| can_pause(s));
     selected
@@ -443,7 +448,7 @@ pub fn space_ops(selected: &[(TaskId, &TaskState)]) -> Vec<(TaskId, Op)> {
             if any_pause {
                 can_pause(s).then_some((*id, Op::Pause))
             } else {
-                can_resume(s).then_some((*id, Op::Resume))
+                can_start(s).then_some((*id, Op::Resume))
             }
         })
         .collect()
@@ -992,7 +997,8 @@ mod tests {
         assert_eq!(ops, vec![(TaskId(1), Op::Resume), (TaskId(2), Op::Resume)]);
 
         let ops = space_ops(&[(TaskId(1), &TaskState::AwaitingConfirm), (TaskId(2), &done)]);
-        assert!(ops.is_empty());
+        assert_eq!(ops, vec![(TaskId(1), Op::Resume)]);
+        assert!(space_ops(&[(TaskId(2), &done)]).is_empty());
     }
 
     #[test]

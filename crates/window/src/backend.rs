@@ -126,6 +126,18 @@ pub enum WorkerMsg {
     StartDaemon,
 }
 
+/// A backend that only writes down what it is asked.
+#[cfg(test)]
+pub fn silent() -> (Backend, std::sync::mpsc::Receiver<WorkerMsg>) {
+    let (tx, asked) = channel();
+    let backend = Backend {
+        tx,
+        rx: channel().1,
+        ctx: Arc::default(),
+    };
+    (backend, asked)
+}
+
 /// Create the worker thread and its channels.
 pub fn start() -> Backend {
     let (cmd_tx, cmd_rx) = channel::<WorkerMsg>();
