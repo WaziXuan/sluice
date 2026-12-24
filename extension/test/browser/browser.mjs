@@ -1,10 +1,20 @@
 // Drives a headless Chrome with a throwaway profile over a debugging pipe.
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-export async function browser(exe, env = {}) {
+export async function browser(exe, env = {}, downloads = '') {
   const profile = mkdtempSync(join(tmpdir(), 'sluice-browser-'));
+  if (downloads) {
+    // Browser.setDownloadBehavior would replace the part of Chrome that asks extensions about a file.
+    mkdirSync(join(profile, 'Default'));
+    mkdirSync(downloads, { recursive: true });
+    writeFileSync(join(profile, 'Default', 'Preferences'), JSON.stringify({
+      download: { default_directory: downloads, prompt_for_download: false, directory_upgrade: true },
+      // A page may start several files with one click without being asked about it.
+      profile: { default_content_setting_values: { automatic_downloads: 1 } },
+    }));
+  }
   const child = spawn(exe, ['--headless=new', '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
     '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-networking', '--disable-component-update',
     '--no-proxy-server', `--user-data-dir=${profile}`, 'about:blank'],

@@ -28,6 +28,7 @@ globalThis.chrome = {
   contextMenus: { removeAll: (fn) => fn(), create: () => {}, onClicked: on('menu') },
   downloads: {
     onCreated: on('download'),
+    onDeterminingFilename: on('name'),
     cancel: async (id) => { calls.cancelled.push(id); },
     download: async () => 1,
   },
@@ -164,6 +165,26 @@ test('attachment response restores UI on both outcomes and cleans only accepted 
   assert.deepEqual(toggles, [false, true, false, true]);
   assert.equal(calls.cancelled.includes(203), false);
   await ask({ type: 'setConsent', allowed: false }, welcome);
+});
+
+test('Chrome gets its answer about the file name after the handover, and at once for anything else', async () => {
+  const order = [];
+  const { cancel } = chrome.downloads;
+  chrome.downloads.cancel = async (id) => { order.push(`cancel ${id}`); };
+  const name = (id) => new Promise((done) => {
+    assert.equal(listeners.name(download(id), () => { order.push(`name ${id}`); done(); }), true);
+  });
+  try {
+    listeners.download(download(301));
+    await name(301); // not enabled: nothing to wait for
+    await ask({ type: 'setConsent', allowed: true }, welcome);
+    listeners.download(download(302));
+    await Promise.all([name(302), name(303)]);
+    assert.deepEqual(order, ['name 301', 'name 303', 'cancel 302', 'name 302']);
+  } finally {
+    chrome.downloads.cancel = cancel;
+    await ask({ type: 'setConsent', allowed: false }, welcome);
+  }
 });
 
 test('HLS selection resolves only stored choices, including extensionless child playlists', async (t) => {

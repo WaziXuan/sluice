@@ -2,7 +2,7 @@
 // responses, keeps per-tab lists in chrome.storage.session, owns the badge,
 // context menu and the native messaging conversation with sluice-host.
 
-import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, quietWindow, buildCapture, decideCapture, runCapture } from './lib/capture.js';
+import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, quietWindow, buildCapture, createHandovers, decideCapture, runCapture } from './lib/capture.js';
 import { findEntry, isDownloadable, newEntryId, publicEntry, soundEntries } from './lib/entries.js';
 import { buildGroups, matchPlayerToEntry, safeTitle } from './lib/groups.js';
 import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
@@ -54,6 +54,7 @@ const CLICK_DEDUPE_MS = 300;
 const recentExplicitClicks = new Map();
 const copyGrants = new Map();
 const quiet = quietWindow((enabled) => chrome.downloads.setUiOptions({ enabled }));
+const handovers = createHandovers();
 const popupPorts = new Set();
 let pollTimer = null;
 let pollBusy = false;
@@ -656,8 +657,20 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
 
 chrome.downloads.onCreated.addListener(whenAllowed((item) => {
   const finish = quiet.claim(resolvedDownloadUrl(item));
-  handleDownload(item).catch(() => {}).finally(() => finish?.());
+  handovers.begin(item.id, handleDownload(item).catch(() => {}).finally(() => finish?.()));
 }));
+
+// Comes after onCreated. Without an opinion on the name, only the moment of the answer counts.
+chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
+  isAllowed().then((yes) => (yes ? handovers.over(item.id) : undefined)).finally(() => {
+    try {
+      suggest();
+    } catch {
+      // the download is gone
+    }
+  });
+  return true;
+});
 
 function releaseRequest(details) {
   owners.delete(details.requestId);

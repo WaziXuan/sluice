@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { browser } from './browser.mjs';
@@ -33,6 +33,10 @@ const server = createServer((req, res) => {
     if (req.headers.referer !== `${site}/`) { res.writeHead(403); return res.end(); }
     res.setHeader('Content-Type', 'application/zip');
     return res.end(Buffer.alloc(3 << 20, 8));
+  }
+  if (req.url.startsWith('/many')) {
+    res.setHeader('Content-Disposition', `attachment; filename="many${req.url.slice(6)}.zip"`);
+    return res.end(Buffer.alloc(2 << 20, 9));
   }
   if (req.url.startsWith('/list.m3u8')) {
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
@@ -71,14 +75,13 @@ writeFileSync(join(home, 'settings.json'), JSON.stringify({
 }));
 const daemon = app && spawn(app, ['--no-tray', '--no-window'], { env: { ...process.env, ...env }, stdio: 'ignore', windowsHide: true });
 if (daemon) await wait(1500);
-const b = await browser(chrome, env);
+const downloads = join(home, 'browser');
+const b = await browser(chrome, env, downloads);
 let failed = 0;
 async function step(name, body) {
   try { await body(); console.log(`ok   ${name}`); } catch (e) { failed += 1; console.log(`FAIL ${name}\n     ${e.message}`); }
 }
 try {
-  const downloads = join(home, 'browser');
-  await b.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
   const { id } = await b.send('Extensions.loadUnpacked', { path: root });
   const own = (t) => t.url.startsWith(`chrome-extension://${id}/`);
   const targets = async () => (await b.send('Target.getTargets')).targetInfos;
@@ -175,6 +178,17 @@ try {
     await wait(300);
     await click(page, '#ref');
     await until('file', () => existsSync(join(app ? join(home, 'dl') : downloads, 'ref.zip')));
+  });
+
+  if (app) await step('ten files at once all go to Sluice, and none of them twice', async () => {
+    page = await open(`${site}/`);
+    await b.run(page, `for (let i = 1; i <= 10; i += 1) document.body.append(Object.assign(document.createElement('a'), { href: '/many?' + i, download: '', className: 'many' }));
+      document.getElementById('get').addEventListener('click', (e) => { e.preventDefault(); document.querySelectorAll('.many').forEach((a) => a.click()); })`);
+    await click(page, '#get');
+    const got = (place) => (existsSync(place) ? readdirSync(place).filter((name) => /^many.*\.zip$/.test(name)) : []);
+    await until('ten files', () => got(join(home, 'dl')).length + got(downloads).length >= 10, 15000).catch(() => {});
+    await wait(500);
+    assert.deepEqual([got(join(home, 'dl')).length, got(downloads)], [10, []]);
   });
 } catch (e) {
   failed += 1;

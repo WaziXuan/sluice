@@ -245,12 +245,41 @@ export function attachment(details) {
 export async function cancelAccepted(api, id) {
   if (!Number.isInteger(id) || id < 0) throw new Error('Missing browser download id');
   await api.cancel(id);
+  // Chrome does not object when the file is already complete; then nothing was cancelled.
+  const [current] = await Promise.resolve(api.search?.({ id })).catch(() => null) ?? [];
+  if (current?.state === 'complete') throw new Error('Browser download finished first');
   // erase only affects history. Never touch a completed file or a failed transfer.
   try {
     await api.erase({ id, state: 'interrupted', error: 'USER_CANCELED' });
   } catch {
     // Browser cancellation already succeeded.
   }
+}
+
+/**
+ * Chrome finishes a file only when it knows its name, and asks for the name. Holding that
+ * answer back keeps a small file from arriving in Chrome while Sluice takes it as well.
+ * Every wait ends: with the handover, or after `limit`. Should the worker be stopped
+ * meanwhile, Chrome goes on by itself after 15 seconds.
+ */
+export function createHandovers(limit = 8000) {
+  const running = new Map();
+  return {
+    begin(id, work) {
+      running.set(id, work);
+      const end = () => { if (running.get(id) === work) running.delete(id); };
+      work.then(end, end);
+    },
+    over(id) {
+      const work = running.get(id);
+      if (!work) return Promise.resolve();
+      return new Promise((done) => {
+        const timer = setTimeout(done, limit);
+        const end = () => { clearTimeout(timer); done(); };
+        work.then(end, end);
+      });
+    },
+  };
 }
 
 // Chrome exposes a profile-wide switch, not a per-item one. Only borrow it
