@@ -231,11 +231,12 @@ pub(crate) async fn attempt_range(
         replaceable,
     )
     .await?;
+    let measured = shared.measure(index);
     let mut pos = start_pos;
     let mut pending = BytesMut::new();
     loop {
         let current_end = shared.end(index);
-        if pos >= current_end || permit.give_up_if_too_many() {
+        if pos >= current_end || permit.give_up_if_too_many() || measured.too_slow() {
             return Ok(());
         }
         // A writer acknowledgement also updates the segment map and progress

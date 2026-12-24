@@ -16,6 +16,7 @@ use crate::checkpoint::{Checkpoint, FORMAT_VERSION};
 use crate::client::backoff;
 use crate::disk;
 use crate::name::{clean_file_name, numbered_names};
+use crate::pace::LOOK_EVERY;
 use crate::plan::initial_pieces;
 use crate::range::{ConnectionLimiter, Failure, Meta, WorkerCtx, attempt_range, sleep_or_cancel};
 use crate::single::run_single;
@@ -288,6 +289,14 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
     }
     let mut connections_open = true;
 
+    let speeds = async {
+        loop {
+            tokio::time::sleep(LOOK_EVERY).await;
+            shared.look_at_speeds();
+        }
+    };
+    tokio::pin!(speeds);
+
     let mut error: Option<Error> = None;
     let mut stopping = false;
     loop {
@@ -325,6 +334,8 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
                     error = Some(e);
                 }
             }
+            // Never ends; lives as long as the loop.
+            () = &mut speeds => {}
             joined = workers.join_next(), if !workers.is_empty() => {
                 match joined {
                     Some(Ok(Ok(()))) => {}

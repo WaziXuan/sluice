@@ -7,6 +7,7 @@ mod disk;
 mod ftp;
 mod local_proxy;
 mod name;
+mod pace;
 mod plan;
 mod probe;
 mod range;

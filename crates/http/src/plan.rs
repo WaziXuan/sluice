@@ -1,7 +1,11 @@
 //! Segment planning: pure functions deciding how a download is split into ranges.
 
-/// Smallest piece we ever create or split to.
+/// Smallest piece we create, except from a slow one.
 pub(crate) const MIN_SEGMENT: u64 = 1024 * 1024;
+/// Pieces that would take long get split further, down to this.
+const MIN_SLOW_SEGMENT: u64 = 256 * 1024;
+/// What "long" means, in seconds: a new connection has to be worth its start.
+const LONG: u64 = 3;
 /// Files smaller than this are fetched with one connection.
 pub(crate) const MULTI_CONNECT_MIN: u64 = 4 * 1024 * 1024;
 
@@ -16,6 +20,8 @@ pub(crate) struct Piece {
     /// Currently claimed by a worker.
     pub active: bool,
     pub finished: bool,
+    /// Bytes per second of the current connection, once it is known.
+    pub rate: Option<u64>,
 }
 
 impl Piece {
@@ -26,6 +32,7 @@ impl Piece {
             done: 0,
             active: false,
             finished: false,
+            rate: None,
         }
     }
 
@@ -37,6 +44,13 @@ impl Piece {
         self.end
             .saturating_sub(self.start)
             .saturating_sub(self.done)
+    }
+
+    /// A half has to be big enough to be worth another connection.
+    fn can_split(&self) -> bool {
+        let left = self.remaining();
+        let slow = self.rate.is_some_and(|rate| left / LONG > rate);
+        left >= 2 * MIN_SEGMENT || (slow && left >= 2 * MIN_SLOW_SEGMENT)
     }
 }
 
@@ -65,18 +79,16 @@ pub(crate) fn initial_pieces(total: u64, connections: u8) -> Vec<Piece> {
 }
 
 /// Cuts the unfinished piece with the most remaining bytes in half and appends the
-/// second half. Only pieces with at least 2 MiB remaining (1 MiB per half) are split.
+/// second half. Only pieces with at least 2 MiB remaining (1 MiB per half) are split, and
+/// slow ones down to 256 KiB per half.
 /// Returns the index of the new piece.
 pub(crate) fn split_largest(pieces: &mut Vec<Piece>) -> Option<usize> {
     let mut best: Option<(usize, u64)> = None;
     for (index, piece) in pieces.iter().enumerate() {
-        if piece.finished {
+        if piece.finished || !piece.can_split() {
             continue;
         }
         let remaining = piece.remaining();
-        if remaining < 2 * MIN_SEGMENT {
-            continue;
-        }
         if best.is_none_or(|(_, most)| remaining > most) {
             best = Some((index, remaining));
         }
@@ -182,6 +194,18 @@ mod tests {
         piece.done = 2 * MIB;
         let mut pieces = vec![piece];
         assert_eq!(split_largest(&mut pieces), None);
+
+        // A slow connection shares also smaller pieces.
+        for (left, rate, splits) in [
+            (2 * MIB - 1, 100_000, true),
+            (2 * MIB - 1, 1_000_000, false),
+            (MIB / 2, 100_000, true),
+            (MIB / 2 - 1, 1000, false),
+        ] {
+            let mut piece = Piece::fresh(0, left);
+            piece.rate = Some(rate);
+            assert_eq!(split_largest(&mut vec![piece]).is_some(), splits, "{left}");
+        }
 
         // The piece with the most remaining bytes wins, finished pieces are ignored.
         let mut pieces = vec![
