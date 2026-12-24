@@ -114,20 +114,17 @@ fn is_reserved(name: &str) -> bool {
     false
 }
 
-/// `name (n).ext` for n >= 2; `name` itself for 1. Keeps the last extension.
+/// `name (n).ext` for n >= 2; `name` itself for 1. Keeps the last extension. The name is
+/// that of the task, cleaned long ago, and stays as it is.
 pub(crate) fn numbered_name(name: &str, n: u64) -> String {
-    let cleaned = clean_file_name(name);
     if n <= 1 {
-        return cleaned;
+        return name.to_string();
     }
-    let (stem, ext) = match cleaned.rfind('.') {
-        Some(idx) if idx > 0 && !cleaned[idx + 1..].is_empty() => {
-            (&cleaned[..idx], &cleaned[idx..])
-        }
-        _ => (cleaned.as_str(), ""),
+    let (stem, ext) = match name.rfind('.') {
+        Some(idx) if idx > 0 && !name[idx + 1..].is_empty() => name.split_at(idx),
+        _ => (name, ""),
     };
-    let candidate = format!("{stem} ({n}){ext}");
-    sanitize(&candidate).unwrap_or_else(|| format!("{FALLBACK_NAME} ({n})"))
+    format!("{stem} ({n}){ext}")
 }
 
 /// Candidate names for a finished download: `name`, then `name (2).ext`, `name (3).ext`
@@ -563,7 +560,7 @@ mod tests {
         assert_eq!(numbered_name("a.mp4", 2), "a (2).mp4");
         assert_eq!(numbered_name("a.tar.gz", 2), "a.tar (2).gz");
         assert_eq!(numbered_name("a", 3), "a (3)");
-        assert_eq!(numbered_name("../../a.mp4", 2), "a (2).mp4");
+        assert_eq!(numbered_name("a..b.mp4", 2), "a..b (2).mp4");
     }
 
     #[test]

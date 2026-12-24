@@ -951,3 +951,63 @@ async fn a_weak_etag_downloads_in_pieces_and_still_guards_against_a_change() {
         ErrorKind::RemoteChanged,
     );
 }
+
+/// "Try again at once" must not use up all tries within a moment.
+#[tokio::test]
+async fn retry_after_zero_still_waits_a_little_longer_each_time() {
+    let server = start_server().await;
+    for ranges in [true, false] {
+        let route = |status| Route {
+            body: pattern(1000, 41),
+            status,
+            ranges,
+            headers: vec![("Retry-After".into(), "0".into())],
+            ..Route::default()
+        };
+        server.set("/busy", route(200));
+        let url = server.url("/busy");
+        let engine = engine();
+        let info = probe(&engine, &url).await.expect("probe");
+        assert_eq!(info.resumable, ranges);
+        server.set("/busy", route(503));
+        let dir = temp_dir();
+        let target = dir.path().join("busy.bin");
+        let started = std::time::Instant::now();
+        let outcome = RunHarness::new()
+            .run(&engine, job(&url, &info, &target, 1))
+            .await;
+        assert_kind(outcome, ErrorKind::HttpStatus);
+        assert!(started.elapsed().as_secs_f64() > 2.0, "ranges {ranges}");
+    }
+}
+
+#[tokio::test]
+async fn the_finished_file_has_exactly_the_name_of_the_task() {
+    let server = start_server().await;
+    server.set(
+        "/f",
+        Route {
+            body: pattern(1000, 42),
+            ..Route::default()
+        },
+    );
+    let url = server.url("/f");
+    let engine = engine();
+    let info = probe(&engine, &url).await.expect("probe");
+    let long = "题".repeat(150);
+    for (name, second) in [
+        (format!("{long}.zip"), format!("{long} (2).zip")),
+        ("a..b.zip".into(), "a..b (2).zip".into()),
+        (".hidden".into(), ".hidden (2)".into()),
+    ] {
+        let dir = temp_dir();
+        let target = dir.path().join(&name);
+        for want in [name, second] {
+            let outcome = RunHarness::new()
+                .run(&engine, job(&url, &info, &target, 1))
+                .await
+                .expect("run");
+            assert_eq!(outcome.path, dir.path().join(want));
+        }
+    }
+}

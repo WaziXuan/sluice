@@ -13,9 +13,9 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::checkpoint::{Checkpoint, FORMAT_VERSION};
-use crate::client::backoff;
+use crate::client::{backoff, retry_wait};
 use crate::disk;
-use crate::name::{clean_file_name, numbered_names};
+use crate::name::numbered_names;
 use crate::pace::LOOK_EVERY;
 use crate::plan::initial_pieces;
 use crate::range::{ConnectionLimiter, Failure, Meta, WorkerCtx, attempt_range, sleep_or_cancel};
@@ -569,10 +569,7 @@ async fn run_piece(
                 if failures > MAX_RETRIES {
                     return Err(err);
                 }
-                let wait = match retry_after {
-                    Some(wait) => wait,
-                    None => backoff(failures.saturating_sub(1)),
-                };
+                let wait = retry_wait(retry_after, failures.saturating_sub(1));
                 if sleep_or_cancel(wait, &ctx.cancel).await {
                     return Err(cancelled_error());
                 }
@@ -588,10 +585,9 @@ pub(crate) fn place_finished(part: &Path, target: &Path) -> Result<PathBuf> {
     let base = target
         .file_name()
         .and_then(|name| name.to_str())
-        .map(clean_file_name)
-        .unwrap_or_else(|| "download".to_string());
+        .unwrap_or("download");
     let part_name = part.file_name().and_then(|name| name.to_str());
-    for candidate_name in numbered_names(&base) {
+    for candidate_name in numbered_names(base) {
         if Some(candidate_name.as_str()) == part_name {
             continue;
         }

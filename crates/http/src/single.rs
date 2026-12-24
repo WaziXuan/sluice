@@ -6,7 +6,7 @@ use std::{path::Path, sync::Arc};
 use sluice_core::{Error, ErrorKind, Job, JobContext, Outcome, Result};
 
 use crate::checkpoint::{Checkpoint, FORMAT_VERSION};
-use crate::client::{backoff, retry_after, status_error};
+use crate::client::{backoff, retry_after, retry_wait, status_error};
 use crate::disk;
 use crate::probe::parse_content_range;
 use crate::range::{Failure, classify_write_error, sleep_or_cancel};
@@ -113,7 +113,7 @@ pub(crate) async fn run_single(source: &Source, job: Job, ctx: JobContext) -> Re
                 if failures > MAX_RETRIES {
                     break Err(err);
                 }
-                let wait = retry_after.unwrap_or_else(|| backoff(failures.saturating_sub(1)));
+                let wait = retry_wait(retry_after, failures.saturating_sub(1));
                 if sleep_or_cancel(wait, &ctx.cancel).await {
                     break Err(cancelled_error());
                 }

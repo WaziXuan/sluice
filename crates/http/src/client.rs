@@ -277,6 +277,12 @@ pub(crate) fn backoff(retry: u32) -> Duration {
     Duration::from_secs_f64(capped_ms as f64 * jitter / 1000.0)
 }
 
+/// The wait before retry number `retry`: what the server asks for, but never less than
+/// without its wish. `Retry-After: 0` would use up all tries at once.
+pub(crate) fn retry_wait(asked: Option<Duration>, retry: u32) -> Duration {
+    backoff(retry).max(asked.unwrap_or_default())
+}
+
 /// Sends the request with an optional Range, retrying 429/5xx
 /// and transient network errors a few times. Any other status is returned as is.
 pub(crate) async fn send_get(
@@ -289,7 +295,7 @@ pub(crate) async fn send_get(
             Ok(response) => {
                 let status = response.status().as_u16();
                 if (status == 429 || (500..600).contains(&status)) && retries < PROBE_RETRIES {
-                    let wait = retry_after(response.headers()).unwrap_or_else(|| backoff(retries));
+                    let wait = retry_wait(retry_after(response.headers()), retries);
                     tokio::time::sleep(wait).await;
                     retries += 1;
                     continue;
