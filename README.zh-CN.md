@@ -22,16 +22,16 @@ Windows 下载管理器，用 Rust 写成。多连接下载，断了接着下，
 
 需要 64 位 Windows 10 或 11。
 
-1. 在[发布页](https://github.com/WaziXuan/sluice/releases/latest)下载 `Sluice-<版本>-windows-x64.zip` 并解压。
-2. 在解压出的文件夹里打开 PowerShell，运行：
+1. 在[发布页](https://github.com/WaziXuan/sluice/releases/latest)下载 `Sluice-<版本>-windows-x64.zip` ，全部解压。
+2. 打开解压出的文件夹里的 `Install.cmd`。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
+程序装到 `%LOCALAPPDATA%\Programs\Sluice`，不需要管理员权限，并在开始菜单放一个快捷方式。第一次安装时会设置开机启动，以后再装保持原样。想自己决定，就在终端里运行 `.\Install.cmd -NoAutostart` 或 `.\Install.cmd -Autostart`。卸载：在 Windows 的“已安装的应用”里找到 Sluice。
 
-程序装到 `%LOCALAPPDATA%\Programs\Sluice`，不需要管理员权限。脚本会设置开机启动（加 `-NoAutostart` 则不设置），并在开始菜单放一个快捷方式。卸载：在 Windows 的“已安装的应用”里找到 Sluice。
+**Windows 提示或拦截时**：程序没有代码签名。
+- SmartScreen 可能提示“Windows 已保护你的电脑”。信任这个下载的话，点“更多信息”，再点“仍要运行”。
+- 部分 Windows 11 电脑开着“智能应用控制”，它可能完全拦截没有签名的程序，也不能单独放行某个程序。它开着时 Sluice 就无法运行。位置：Windows 安全中心 →“应用和浏览器控制”。
 
-程序没有代码签名，直接双击 exe 时 Windows 可能会提示来源未知。
+**ffmpeg** 可以不装。把 m3u8 视频转成 MP4、合并或只保存声音时需要它。安装：`winget install Gyan.FFmpeg`，然后重新启动 Sluice。
 
 ## 连接浏览器
 
@@ -40,13 +40,17 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 Sluice 自动更新时只换程序，不换这个文件夹。要更新扩展，重新下载发布包并运行安装脚本，再到 `chrome://extensions` 点扩展的重新加载按钮。以前从别的文件夹加载过扩展的，先移除，再从这里加载一次。
 
-## 链接插件与 MCP
+## 插件
+
+「插件 → 添加插件」可以从 GitHub 仓库或本机文件夹安装 Gopeed 格式的插件。安装前会列出插件能访问的网站，插件要访问其他网站时会再问你。支持的功能和编写方法见 [docs/PLUGINS.md](docs/PLUGINS.md)。
+
+## 链接规则与 MCP
 
 点击左下角「插件 → 发现」，在 Sluice 卡片上点击「查看权限」，核对地址后授权安装。打开「新建下载」，粘贴 `https://github.com/WaziXuan/sluice/blob/master/README.md`，点击应用可改用原始文件地址。原地址仍会按常规自动探测。规则只在单个新下载中提供建议。
 
 每条 JSON 规则使用 id、from、to 三个字段。两个前缀均为以 / 结尾的 HTTPS 地址，路径段只支持英文字母、数字、点、下划线和短横线，不支持编码字符和相对路径。匹配最长的已启用前缀。应用会把剩余路径交给目标站点，移除查询参数、片段、登录信息和来源页。同名替换要重新授权，停用状态会保留。
 
-在「插件 → MCP」或「设置 → MCP」复制配置，合并到支持 mcpServers 的客户端。客户端按需启动本地 sluicectl mcp 进程。只连接可信客户端，它可以读取和管理任务，包括删除下载文件。
+在「插件 → MCP」或「设置 → MCP」复制配置，合并到支持 mcpServers 的客户端。客户端按需启动本地 sluicectl mcp 进程。只连接可信客户端，它可以读取和管理任务，包括删除下载文件。它只能保存到下载文件夹和里面的子文件夹。
 
 ## 命令行
 

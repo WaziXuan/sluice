@@ -305,3 +305,46 @@ fn installing_again_keeps_the_choice_about_starting_with_windows() {
     assert!(!says(root.path(), &[]));
     assert!(says(root.path(), &["-Autostart"]));
 }
+
+#[test]
+fn install_cmd_runs_the_script_beside_it_or_says_what_is_missing() {
+    let text = fs::read(scripts_dir().join("Install.cmd")).expect("read");
+    assert!(text.is_ascii(), "cmd reads it in the local code page");
+    // A space and an ampersand in the path must not matter.
+    let root = tempfile::tempdir().unwrap();
+    let release = root.path().join("new & old");
+    fs::create_dir_all(release.join("extension")).unwrap();
+    fs::write(release.join("Install.cmd"), text).unwrap();
+    let run = |lang: &str| {
+        let output = Command::new(release.join("Install.cmd"))
+            .args(["-WhatIf", "-NoStart", "-TestRoot"])
+            .arg(root.path())
+            .env("SLUICE_LANG", lang)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run Install.cmd");
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.code(), said)
+    };
+    let (code, said) = run("en");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("Extract the whole zip first"), "{said}");
+    assert!(!run("zh").1.contains("Extract"));
+
+    for name in [
+        "sluice.exe",
+        "sluice-window.exe",
+        "sluicectl.exe",
+        "sluice-host.exe",
+        "extension/manifest.json",
+    ] {
+        fs::write(release.join(name), "x").unwrap();
+    }
+    for name in ["install.ps1", "uninstall.ps1"] {
+        fs::copy(scripts_dir().join(name), release.join(name)).unwrap();
+    }
+    let (code, said) = run("en");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("trial run"), "{said}");
+    assert!(!root.path().join("Programs").exists());
+}

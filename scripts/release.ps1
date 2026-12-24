@@ -56,7 +56,7 @@ $said = "$(Get-Content $says -Raw)".Trim()
 Remove-Item $says
 if ($said -ne $version) { throw "sluice.exe 说自己是 '$said'，不是 $version" }
 
-Copy-Item scripts\install.ps1, scripts\uninstall.ps1, README.md, README.zh-CN.md, LICENSE, THIRD_PARTY_NOTICES.md, crates\window\fonts\GoogleSans-OFL.txt $folder
+Copy-Item scripts\Install.cmd, scripts\install.ps1, scripts\uninstall.ps1, README.md, README.zh-CN.md, LICENSE, THIRD_PARTY_NOTICES.md, crates\window\fonts\GoogleSans-OFL.txt $folder
 Copy-Item extension "$folder\extension" -Recurse
 Remove-Item "$folder\extension\test" -Recurse -Force
 Compress-Archive $folder "$out\Sluice-$version-windows-x64.zip" -CompressionLevel Optimal

@@ -22,16 +22,16 @@ The interface is available in English and Simplified Chinese. Notifications and 
 
 Requires 64-bit Windows 10 or 11.
 
-1. Download `Sluice-<version>-windows-x64.zip` from the [latest release](https://github.com/WaziXuan/sluice/releases/latest) and extract it.
-2. Open PowerShell in the extracted folder and run:
+1. Download `Sluice-<version>-windows-x64.zip` from the [latest release](https://github.com/WaziXuan/sluice/releases/latest) and extract all of it.
+2. Open `Install.cmd` in the extracted folder.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
+It installs to `%LOCALAPPDATA%\Programs\Sluice`, needs no administrator rights and puts a shortcut in the Start menu. The first time, it also makes Sluice start when you sign in; installing again leaves that as it is. To choose yourself, run it in a terminal as `.\Install.cmd -NoAutostart` or `.\Install.cmd -Autostart`. To uninstall, find Sluice under Installed apps in Windows settings.
 
-It installs to `%LOCALAPPDATA%\Programs\Sluice` and needs no administrator rights. The script makes Sluice start when you sign in (add `-NoAutostart` if you don't want that) and puts a shortcut in the Start menu. To uninstall, find Sluice under Installed apps in Windows settings.
+**If Windows warns or refuses.** The programs aren't code-signed.
+- SmartScreen may say "Windows protected your PC". Choose More info, then Run anyway, if you trust the download.
+- Smart App Control, on some Windows 11 PCs, can block unsigned programs altogether, and it has no exception for a single app. Sluice then can't run while it is on. You find it in Windows Security under App & browser control.
 
-The programs aren't code-signed, so Windows may warn about an unknown publisher if you open an exe directly.
+**ffmpeg** is optional. Sluice needs it to turn m3u8 video into MP4 and to join or keep sound. To install it: `winget install Gyan.FFmpeg`, then restart Sluice.
 
 ## Connect the browser
 
@@ -50,7 +50,7 @@ Open Plugins → Discover in the lower left. Choose View permissions on the Slui
 
 Each JSON rule contains id, from and to. Both prefixes must be HTTPS URLs ending in /. Path segments accept ASCII letters, digits, periods, underscores and hyphens. Escapes and relative segments are unsupported. The longest enabled prefix wins. Applying sends the remaining path to the target, dropping queries, fragments, sign-in and referrer. Replacements require approval and preserve disabled status.
 
-Copy the configuration from Plugins → MCP or Settings → MCP into a client supporting mcpServers. It starts sluicectl mcp locally on demand. Use trusted clients only. They can read and manage tasks, including deleting files.
+Copy the configuration from Plugins → MCP or Settings → MCP into a client supporting mcpServers. It starts sluicectl mcp locally on demand. Use trusted clients only. They can read and manage tasks, including deleting files. They can save only in the download folder and the folders in it.
 
 ## Command line
 

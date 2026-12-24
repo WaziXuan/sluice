@@ -39,6 +39,7 @@ Chrome 扩展 ──stdio──> sluice-host ─┐
 | `crates/store` | 任务和设置落盘、加密请求头 | core |
 | `crates/manager` | 队列、状态流转、进度、接管规则 | core、store |
 | `crates/ipc` | 命名管道服务端和客户端 | core |
+| `crates/plugin` | 插件：清单、授权的网站、在单独进程里运行脚本 | core、http、store |
 | `crates/cli` | `sluicectl`（含 MCP）、`sluice-host` | core、ipc |
 | `crates/daemon` | `sluice`：组装、托盘、通知、拉起窗口、更新 | 全部 |
 | `crates/window` | `sluice-window`：egui 窗口 | core、ipc |
