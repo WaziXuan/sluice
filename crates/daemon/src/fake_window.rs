@@ -19,4 +19,9 @@ fn main() {
     } else {
         print!("{line}");
     }
+    // For tests about a program that still runs.
+    let stay = std::env::var("SLUICE_FAKE_WINDOW_STAY_MS").ok();
+    if let Some(ms) = stay.and_then(|ms| ms.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }

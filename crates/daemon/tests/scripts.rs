@@ -154,3 +154,153 @@ fn the_scripts_and_the_updater_agree_on_names() {
         assert!(text.contains("update.json") && text.contains(".old-"));
     }
 }
+
+/// Runs a script on a folder of its own. `-TestRoot` also leads it to a registry key that
+/// does not exist, so there is nothing for it to find or change there.
+fn run_script(name: &str, root: &Path, args: &[&str]) -> (bool, String) {
+    let shell = Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot"))
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let output = Command::new(shell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(scripts_dir().join(name))
+        .arg("-TestRoot")
+        .arg(root)
+        .args(args)
+        .env("SLUICE_LANG", "en")
+        .env("TEMP", root)
+        .env("TMP", root)
+        // The one of PowerShell 7 does not suit Windows PowerShell.
+        .env_remove("PSModulePath")
+        .output()
+        .expect("run the script");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text)
+}
+
+/// An installed copy whose window is `fake-window`; the other programs are plain files.
+fn installed(root: &Path) -> PathBuf {
+    let folder = root.join("Programs").join("Sluice");
+    fs::create_dir_all(folder.join("extension")).unwrap();
+    fs::create_dir_all(root.join("Sluice")).unwrap();
+    fs::write(folder.join("extension/manifest.json"), "{}").unwrap();
+    for name in [
+        "sluice.exe",
+        "sluice.old-123.exe",
+        "sluicectl.exe",
+        "sluice-host.exe",
+        "com.wazixuan.sluice.json",
+        "uninstall.ps1",
+    ] {
+        fs::write(folder.join(name), "x").unwrap();
+    }
+    fs::copy(
+        env!("CARGO_BIN_EXE_fake-window"),
+        folder.join("sluice-window.exe"),
+    )
+    .unwrap();
+    folder
+}
+
+#[test]
+fn uninstalling_ends_its_own_programs_and_goes_on_past_a_locked_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let folder = installed(root.path());
+    let start = |path: PathBuf| {
+        Command::new(path)
+            .env("SLUICE_FAKE_WINDOW_LOG", root.path().join("log"))
+            .env("SLUICE_FAKE_WINDOW_STAY_MS", "60000")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut window = start(folder.join("sluice-window.exe"));
+    // The same program somewhere else is nobody's business.
+    let other = root.path().join("sluice-window.exe");
+    fs::copy(folder.join("sluice-window.exe"), &other).unwrap();
+    let mut other = start(other);
+    // Another program reads this one and does not share it.
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(folder.join("sluice-host.exe"))
+        .unwrap();
+
+    let (ok, said) = run_script("uninstall.ps1", root.path(), &[]);
+    let left_running = other.try_wait().unwrap().is_none();
+    let _ = other.kill();
+    let _ = other.wait();
+    let ended = window.try_wait().unwrap().is_some();
+    let _ = window.kill();
+    let _ = window.wait();
+    assert!(ended && left_running, "{said}");
+    assert!(!ok, "{said}");
+    assert!(said.contains("sluice-host.exe"), "{said}");
+    let mut left: Vec<String> = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    // What is needed to try again stays.
+    assert_eq!(left, ["sluice-host.exe", "uninstall.ps1"], "{said}");
+
+    drop(locked);
+    let (ok, said) = run_script("uninstall.ps1", root.path(), &[]);
+    assert!(ok, "{said}");
+    assert!(!folder.exists(), "{said}");
+    assert!(root.path().join("Sluice").exists(), "the data stays");
+}
+
+/// The entry in Installed apps is the only way back for a user, so it goes last.
+#[test]
+fn the_entry_in_installed_apps_is_removed_last() {
+    let text = fs::read_to_string(scripts_dir().join("uninstall.ps1")).expect("read");
+    let entry = text
+        .find("Remove-Item -LiteralPath $UninstallKey")
+        .expect("entry");
+    for earlier in ["Remove-Program $path", "$DataDir -Recurse", "$kept.Count"] {
+        assert!(text.rfind(earlier).expect(earlier) < entry, "{earlier}");
+    }
+}
+
+#[test]
+fn installing_again_keeps_the_choice_about_starting_with_windows() {
+    let programs = tempfile::tempdir().unwrap();
+    for name in [
+        "sluice.exe",
+        "sluice-window.exe",
+        "sluicectl.exe",
+        "sluice-host.exe",
+    ] {
+        fs::write(programs.path().join(name), "x").unwrap();
+    }
+    let build = programs.path().to_str().unwrap();
+    let says = |root: &Path, more: &[&str]| {
+        let args = [&["-WhatIf", "-NoStart", "-BuildDir", build], more].concat();
+        let (ok, said) = run_script("install.ps1", root, &args);
+        assert!(ok, "{said}");
+        said.contains("Start Sluice at sign-in")
+    };
+    let new = tempfile::tempdir().unwrap();
+    assert!(says(new.path(), &[]));
+    assert!(!says(new.path(), &["-NoAutostart"]));
+    assert!(!new.path().join("Programs").exists(), "a trial run");
+
+    // Installed, and not set to start.
+    let root = tempfile::tempdir().unwrap();
+    installed(root.path());
+    assert!(!says(root.path(), &[]));
+    assert!(says(root.path(), &["-Autostart"]));
+}
