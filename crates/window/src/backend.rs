@@ -25,9 +25,7 @@ pub struct Request {
 /// What the worker tells the UI.
 pub enum Incoming {
     Connected,
-    Disconnected {
-        reason: String,
-    },
+    Disconnected(Trouble),
     Tasks {
         tasks: Vec<TaskView>,
     },
@@ -52,6 +50,36 @@ pub enum Incoming {
         result: Result<sluice_core::ProbeInfo, ReplyError>,
     },
     Lagged,
+}
+
+/// Why there is no service. Its own words are kept for whoever looks into it; an English
+/// window leaves them out when they are Chinese.
+pub enum Trouble {
+    /// It is not running, or said goodbye.
+    Away,
+    Lost,
+    Thread(String),
+    Pipe(String),
+    Connect(String),
+    Load(String),
+}
+
+impl Trouble {
+    /// Empty when there is nothing to add to "not running".
+    pub fn text(&self, lang: Lang) -> String {
+        let (what, detail) = match self {
+            Trouble::Away => return String::new(),
+            Trouble::Lost => return lang.err_service_lost().into(),
+            Trouble::Thread(e) => (lang.err_service_thread(), e),
+            Trouble::Pipe(e) => (lang.err_service_pipe(), e),
+            Trouble::Connect(e) => (lang.err_service_connect(), e),
+            Trouble::Load(e) => (lang.err_service_load(), e),
+        };
+        if detail.is_empty() || (lang == Lang::En && !detail.is_ascii()) {
+            return what.into();
+        }
+        lang.because(what, detail)
+    }
 }
 
 /// Plain error mirror so the UI does not depend on tokio types.
@@ -164,9 +192,7 @@ fn worker(cmd_rx: std::sync::mpsc::Receiver<WorkerMsg>, wake: Wake) {
     {
         Ok(rt) => rt,
         Err(e) => {
-            wake.send(Incoming::Disconnected {
-                reason: format!("无法启动连接线程：{e}"),
-            });
+            wake.send(Incoming::Disconnected(Trouble::Thread(e.to_string())));
             return;
         }
     };
@@ -191,9 +217,7 @@ async fn worker_loop(cmd_rx: std::sync::mpsc::Receiver<WorkerMsg>, wake: Wake) {
         let name = match sluice_ipc::pipe_name() {
             Ok(n) => n,
             Err(e) => {
-                wake.send(Incoming::Disconnected {
-                    reason: format!("无法读取管道名：{}", e.message),
-                });
+                wake.send(Incoming::Disconnected(Trouble::Pipe(e.message)));
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
@@ -202,13 +226,10 @@ async fn worker_loop(cmd_rx: std::sync::mpsc::Receiver<WorkerMsg>, wake: Wake) {
         let client = match Client::connect(&name).await {
             Ok(c) => Arc::new(c),
             Err(e) => {
-                wake.send(Incoming::Disconnected {
-                    reason: if e.kind == ErrorKind::NotFound {
-                        String::new()
-                    } else {
-                        format!("无法连接后台：{}", e.message)
-                    },
-                });
+                wake.send(Incoming::Disconnected(match e.kind {
+                    ErrorKind::NotFound => Trouble::Away,
+                    _ => Trouble::Connect(e.message),
+                }));
                 // Wait for StartDaemon or the retry timer; requests queue up meanwhile.
                 let deadline = tokio::time::sleep(Duration::from_millis(1200));
                 tokio::pin!(deadline);
@@ -233,24 +254,24 @@ async fn worker_loop(cmd_rx: std::sync::mpsc::Receiver<WorkerMsg>, wake: Wake) {
 
         wake.send(Incoming::Connected);
         let reason = run_session(client, &mut bridge_rx, &wake, &mut queued).await;
-        wake.send(Incoming::Disconnected { reason });
+        wake.send(Incoming::Disconnected(reason));
         queued.clear();
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
 }
 
 /// One connection: fetch the list and settings, subscribe, then serve until it drops.
-/// Returns the disconnect reason (empty for a clean shutdown).
+/// Returns why it ended.
 async fn run_session(
     client: Arc<Client>,
     bridge_rx: &mut tokio_mpsc::UnboundedReceiver<WorkerMsg>,
     wake: &Wake,
     queued: &mut VecDeque<WorkerMsg>,
-) -> String {
+) -> Trouble {
     // Subscribe BEFORE listing so no event published between List and Subscribe is lost.
     let mut events = match client.subscribe().await {
         Ok(rx) => rx,
-        Err(e) => return format!("无法订阅事件：{}", e.message),
+        Err(e) => return Trouble::Load(e.message),
     };
     let mut states = HashMap::new();
     match client.request(Command::List).await {
@@ -259,12 +280,12 @@ async fn run_session(
             wake.send(Incoming::Tasks { tasks });
         }
         Ok(_) => {}
-        Err(e) => return format!("无法获取任务列表：{}", e.message),
+        Err(e) => return Trouble::Load(e.message),
     }
     match client.request(Command::GetSettings).await {
         Ok(Reply::Settings { settings }) => wake.send(Incoming::Settings { settings }),
         Ok(_) => {}
-        Err(e) => return format!("无法获取设置：{}", e.message),
+        Err(e) => return Trouble::Load(e.message),
     }
 
     // Commands other than Probe run one at a time in arrival order on this
@@ -297,7 +318,7 @@ async fn run_session(
                 never = &mut priorities => match never {},
                 m = bridge_rx.recv() => match m {
                     Some(m) => m,
-                    None => return String::new(),
+                    None => return Trouble::Away,
                 },
                 ev = events.recv() => {
                     match ev {
@@ -310,14 +331,14 @@ async fn run_session(
                                     refresh.send_modify(|generation| *generation += 1);
                                 }
                                 Ok(_) => {}
-                                Err(e) => return format!("无法获取任务列表：{}", e.message),
+                                Err(e) => return Trouble::Load(e.message),
                             }
                             match client.request(Command::GetSettings).await {
                                 Ok(Reply::Settings { settings }) => {
                                     wake.send(Incoming::Settings { settings })
                                 }
                                 Ok(_) => {}
-                                Err(e) => return format!("无法获取设置：{}", e.message),
+                                Err(e) => return Trouble::Load(e.message),
                             }
                             continue;
                         }
@@ -333,7 +354,7 @@ async fn run_session(
                             forward_event(ev, wake);
                             continue;
                         }
-                        None => return "后台连接已断开".to_string(),
+                        None => return Trouble::Lost,
                     }
                 }
             }
@@ -409,6 +430,23 @@ fn reply_to_incoming(seq: u64, reply: Result<Reply, Error>) -> Incoming {
             seq,
             result: Err(e.into()),
         },
+    }
+}
+
+#[cfg(test)]
+mod trouble_tests {
+    use super::*;
+
+    #[test]
+    fn why_there_is_no_service_is_said_in_the_chosen_language() {
+        let why = |e: &str| Trouble::Connect(e.into());
+        assert_eq!(why("拒绝访问").text(Lang::Zh), "无法连接后台：拒绝访问");
+        let plain = "Couldn't connect to the service";
+        assert_eq!(why("拒绝访问").text(Lang::En), plain);
+        let more = "Couldn't connect to the service: os error 5";
+        assert_eq!(why("os error 5").text(Lang::En), more);
+        assert!(Trouble::Lost.text(Lang::En).is_ascii());
+        assert!(Trouble::Away.text(Lang::Zh).is_empty());
     }
 }
 

@@ -124,6 +124,17 @@ fn main() {
     update::start_new_window();
 }
 
+/// Always with the name of the program; the main window is found by exactly that.
+fn title(mode: Mode, lang: i18n::Lang) -> String {
+    let what = match mode {
+        Mode::Confirm(_) => lang.ask_title(),
+        Mode::Progress(_) => lang.progress_title(),
+        Mode::Done(_) => lang.done_title(),
+        Mode::Main => return "Sluice".into(),
+    };
+    format!("Sluice - {what}")
+}
+
 /// Shows the window until it is closed. `any_gpu`: not only with DirectX 12.
 fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::Result {
     let acts = !headless || opt.live;
@@ -142,12 +153,17 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
     );
 
     theme::set_glass(glass);
-    let title = match opt.mode {
-        Mode::Confirm(_) => "Sluice - 确认下载",
-        Mode::Progress(_) => "Sluice - 下载中",
-        Mode::Done(_) => "Sluice - 下载完成",
-        Mode::Main => "Sluice",
-    };
+    let given = opt.lang.as_deref().and_then(i18n::Lang::from_code);
+    let lang = given.unwrap_or_else(|| {
+        let chosen = if acts {
+            place::chosen_language()
+        } else {
+            String::new()
+        };
+        i18n::Lang::pick(&chosen, win::system_lang_zh())
+    });
+    opt.lang = Some(lang.code().into());
+    let title = title(opt.mode, lang);
 
     let icon_data = egui::IconData {
         rgba: sluice_core::logo::render(64, false, false),
@@ -157,7 +173,7 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
     let native = eframe::NativeOptions {
         wgpu_options: gpu::setup(glass, any_gpu),
         viewport: egui::ViewportBuilder::default()
-            .with_title(title)
+            .with_title(&title)
             .with_inner_size(size)
             .with_min_inner_size(match opt.mode {
                 Mode::Confirm(_) => [460.0, 200.0],
@@ -178,7 +194,7 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
     };
 
     eframe::run_native(
-        title,
+        &title,
         native,
         Box::new(move |cc| {
             if !any_gpu && gpu::only_software() {

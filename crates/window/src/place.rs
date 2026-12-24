@@ -75,13 +75,30 @@ impl Saved {
     }
 }
 
-/// Next to the files of the service; see docs/DESIGN.md 7.
+/// The language chosen in the settings, for what is said before the service answers.
+/// Empty, as in the settings, means that of Windows.
+pub fn chosen_language() -> String {
+    let text = home().and_then(|h| std::fs::read(h.join("settings.json")).ok());
+    language_in(&text.unwrap_or_default())
+}
+
+fn language_in(settings: &[u8]) -> String {
+    let value: Value = serde_json::from_slice(settings).unwrap_or_default();
+    let chosen = value["settings"]["language"].as_str();
+    chosen.unwrap_or_default().into()
+}
+
 fn file() -> Option<PathBuf> {
+    Some(home()?.join("window.json"))
+}
+
+/// Next to the files of the service; see docs/DESIGN.md 7.
+fn home() -> Option<PathBuf> {
     let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
     let home = set("SLUICE_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(set("LOCALAPPDATA")?).join("Sluice")))?;
-    home.is_dir().then(|| home.join("window.json"))
+    home.is_dir().then_some(home)
 }
 
 /// Pixels two areas share, across and down.
@@ -189,6 +206,14 @@ mod tests {
         assert_eq!(corner(LEFT, size, &taken, 24, 12), taken[0]);
         let other = corner(RIGHT, size, &taken, 24, 12);
         assert_eq!(other, [3996, 1076, 4456, 1376]);
+    }
+
+    #[test]
+    fn the_chosen_language_is_read_from_the_settings_file() {
+        let file = br#"{"version": 1, "settings": {"language": "en", "connections": 8}}"#;
+        assert_eq!(language_in(file), "en");
+        assert_eq!(language_in(b"{\"version\": 1}"), "");
+        assert_eq!(language_in(b"broken"), "");
     }
 
     #[test]

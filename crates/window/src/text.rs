@@ -55,6 +55,13 @@ texts! {
     batch_ready: "可下载", "Ready";
     batch_path_too_long: "目标路径过长", "Target path too long";
     sizes_probing: "正在获取大小…", "Getting sizes…";
+    ask_title: "确认下载", "New download";
+    progress_title: "下载中", "Downloading";
+    err_service_lost: "无法继续：和后台的连接断开了", "Couldn't go on: the connection to the service was lost";
+    err_service_thread: "无法启动连接线程", "Couldn't start the connection thread";
+    err_service_pipe: "无法读取管道名", "Couldn't read the pipe name";
+    err_service_connect: "无法连接后台", "Couldn't connect to the service";
+    err_service_load: "无法从后台获取列表", "Couldn't get the list from the service";
     act_view: "查看", "View";
     font_license: "Google Sans 字体许可", "Google Sans font license";
     act_download: "下载", "Download";
@@ -326,6 +333,14 @@ impl Lang {
             (Lang::En, 1) => "Link copied".into(),
             (Lang::Zh, n) => format!("已复制 {n} 个链接"),
             (Lang::En, n) => format!("{n} links copied"),
+        }
+    }
+
+    /// What went wrong, then why.
+    pub fn because(self, what: &str, why: &str) -> String {
+        match self {
+            Lang::Zh => format!("{what}：{why}"),
+            Lang::En => format!("{what}: {why}"),
         }
     }
 

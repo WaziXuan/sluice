@@ -698,10 +698,10 @@ impl App {
                     self.request(Command::Plugins, Intent::Plugin);
                 }
             }
-            Incoming::Disconnected { reason } => {
+            Incoming::Disconnected(reason) => {
                 self.connected = false;
                 self.priorities = None;
-                self.offline_reason = Some(reason);
+                self.offline_reason = Some(reason.text(self.lang));
                 // Their answers will not come any more.
                 self.pending.clear();
                 if let Some(p) = &mut self.new_panel {
@@ -927,7 +927,7 @@ impl App {
             Intent::Small => {
                 if let Some(s) = &mut self.small {
                     s.waiting = s.waiting.saturating_sub(1);
-                    s.error = Some(format!("{}：{reason}", self.lang.err_confirm()));
+                    s.error = Some(self.lang.because(self.lang.err_confirm(), &reason));
                 }
                 return;
             }
@@ -959,7 +959,7 @@ impl App {
         let text = if what.is_empty() {
             reason
         } else {
-            format!("{what}：{reason}")
+            self.lang.because(what, &reason)
         };
         self.toast(text, Tone::Red);
     }
