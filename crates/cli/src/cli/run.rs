@@ -291,7 +291,9 @@ async fn run_add(client: &Client, options: AddOptions, json: bool) -> i32 {
         return if json {
             finish_json(&task)
         } else {
-            let (id, name) = (task.id, &task.file_name);
+            // The name can be unknown until the server has answered.
+            let name = Some(&task.file_name).filter(|name| !name.is_empty());
+            let (id, name) = (task.id, name.unwrap_or(&task.url));
             println!(
                 "{}",
                 say!("已添加任务 #{id}：{name}", "Added task #{id}: {name}")

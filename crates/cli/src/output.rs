@@ -229,6 +229,9 @@ fn english(error: &Error) -> String {
     if error.message.starts_with("无法连接代理") {
         return "Cannot reach the proxy. Check that it is running.".into();
     }
+    if error.message.starts_with("无法更换链接") {
+        return "Cannot replace the link: the task has to be paused or failed, and the new link has to lead to the same file".into();
+    }
     let text = match error.kind {
         ErrorKind::Network => "Cannot connect: network error",
         ErrorKind::Timeout => "Cannot connect: no answer in time",
@@ -307,5 +310,17 @@ mod tests {
             safe_url("https://example.test/a/b.mp4?token=secret#frag"),
             "https://example.test/a/b.mp4"
         );
+    }
+
+    #[test]
+    fn english_reasons_come_from_the_kind_and_the_status() {
+        let mut error = Error::new(ErrorKind::HttpStatus, "无法下载：服务器说请求太多");
+        error.status = Some(429);
+        assert_eq!(
+            english(&error),
+            "Cannot download: the server refused (HTTP 429)"
+        );
+        let error = Error::new(ErrorKind::RemoteChanged, "无法更换链接：无法确认原文件版本");
+        assert!(english(&error).starts_with("Cannot replace the link"));
     }
 }
