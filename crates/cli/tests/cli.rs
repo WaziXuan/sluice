@@ -581,3 +581,77 @@ async fn quit_does_not_start_the_program() {
     // Starting it would mean waiting five seconds for its pipe.
     assert!(start.elapsed() < std::time::Duration::from_secs(3));
 }
+
+#[tokio::test]
+async fn everything_is_english_when_windows_is_not_chinese() {
+    let home = temp_home();
+    let pipe = unique_pipe_name("cli-english");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    {
+        let mut state = lock(&running.daemon.state);
+        five_tasks(&mut state);
+        let gone = sluice_core::Error::new(sluice_core::ErrorKind::Network, "无法连接：网络出错");
+        state.tasks.get_mut(&4).unwrap().state = TaskState::Failed { error: gone };
+    }
+    let link = "https://example.test/a";
+    for (args, code, expected) in [
+        (vec!["--help"], 0, "Exit codes"),
+        (vec!["list"], 0, "downloading"),
+        (vec!["show", "1"], 0, "Can resume: yes"),
+        (
+            vec!["show", "4"],
+            0,
+            "Reason: Cannot connect: network error",
+        ),
+        (vec!["show", "99"], 1, "Cannot find the task"),
+        (vec!["probe", link], 0, "Size: 2.0 KB"),
+        (vec!["add", link], 0, "Added task #6"),
+        (vec!["add", link, "--wait", "--paused"], 2, "together"),
+        (vec!["tune", "1"], 2, "--connections"),
+        (vec!["tune", "1", "-c", "33"], 2, "from 1 to 32"),
+        (vec!["limit", "2M"], 0, "2.0 MB/s"),
+        (vec!["limit", "off"], 0, "off"),
+        (vec!["limit", "1x"], 2, "unit"),
+        (vec!["relink", "4", link], 0, "Replaced"),
+        (vec!["pause", "1"], 0, "Paused task #1"),
+        (vec!["pause", "all"], 0, "Paused: "),
+        (vec!["rm", "1"], 0, "Removed task #1"),
+        (vec!["bogus"], 2, "Unknown command: bogus"),
+        (vec![], 2, "command is missing"),
+        (vec!["quit"], 0, "Asked"),
+    ] {
+        let out = sluicectl(&pipe, home.path(), &args)
+            .env("SLUICE_LANG", "en")
+            .output()
+            .await
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {text}");
+        assert!(text.contains(expected), "{args:?}: {text}");
+        assert!(text.is_ascii(), "{args:?}: {text}");
+    }
+    running.shutdown().await;
+    let out = sluicectl(&pipe, home.path(), &["list"])
+        .env("SLUICE_LANG", "en")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("it is not running"));
+}
+
+#[tokio::test]
+async fn the_version_needs_no_service() {
+    let home = temp_home();
+    let version = env!("CARGO_PKG_VERSION");
+    for flag in ["--version", "-V"] {
+        let out = run_cli("sluice-test-none", home.path(), &[flag]).await;
+        assert_eq!(
+            (out.code, out.stdout.trim()),
+            (0, &*format!("sluicectl {version}"))
+        );
+    }
+    let out = run_cli("sluice-test-none", home.path(), &["--json", "--version"]).await;
+    assert_eq!(parser(&out)["version"], version);
+}

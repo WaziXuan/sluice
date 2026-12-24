@@ -48,12 +48,16 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ## 命令行
 
+`sluicectl.exe` 在 `%LOCALAPPDATA%\Programs\Sluice` 里。这个文件夹不在 PATH 中，要写完整路径。在 PowerShell 里：
+
+```powershell
+$sluicectl = "$env:LOCALAPPDATA\Programs\Sluice\sluicectl.exe"
+& $sluicectl add <链接>      # 添加下载
+& $sluicectl list            # 查看任务
+& $sluicectl --help          # 全部命令
 ```
-sluicectl add <链接>      添加下载
-sluicectl list            查看任务
-sluicectl --help          全部命令
-sluicectl mcp             作为 MCP 服务器（stdio）
-```
+
+中文 Windows 上显示中文，其他语言的 Windows 上显示英文；也可以用环境变量 `SLUICE_LANG` 指定 `zh` 或 `en`。`sluicectl mcp` 作为 MCP 服务器运行（stdio）。
 
 ## 从源码构建
 

@@ -52,12 +52,16 @@ Copy the configuration from Plugins → MCP or Settings → MCP into a client su
 
 ## Command line
 
+`sluicectl.exe` is in `%LOCALAPPDATA%\Programs\Sluice`. That folder isn't on the PATH, so use the full path. In PowerShell:
+
+```powershell
+$sluicectl = "$env:LOCALAPPDATA\Programs\Sluice\sluicectl.exe"
+& $sluicectl add <link>      # add a download
+& $sluicectl list            # show downloads
+& $sluicectl --help          # all commands
 ```
-sluicectl add <link>      add a download
-sluicectl list            show downloads
-sluicectl --help          all commands
-sluicectl mcp             run as an MCP server (stdio)
-```
+
+It speaks Chinese on a Chinese Windows and English everywhere else; set `SLUICE_LANG` to `en` or `zh` to choose. `sluicectl mcp` runs as an MCP server over stdio.
 
 ## Build from source
 

@@ -32,7 +32,12 @@ fn windows_is_chinese() -> bool {
     false
 }
 
-/// The Chinese or the English text; both can name variables, as in `format!`.
+/// The Chinese or the English text.
+pub fn pick(zh: &'static str, en: &'static str) -> &'static str {
+    if chinese() { zh } else { en }
+}
+
+/// Like [`pick`], as a `String`; both texts can name variables, as in `format!`.
 macro_rules! say {
     ($zh:literal, $en:literal $(,)?) => {
         if $crate::lang::chinese() {

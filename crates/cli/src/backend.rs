@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use sluice_core::{Error, ErrorKind, Result};
 use sluice_ipc::Client;
 
+use crate::lang::pick;
+
 /// How long `sluicectl` waits for a freshly started daemon.
 pub const AUTOSTART_WAIT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -27,7 +29,13 @@ fn autostart_disabled() -> bool {
 
 /// Error for "no daemon is listening", with a user-facing message.
 pub fn not_running_error() -> Error {
-    Error::new(ErrorKind::NotFound, "无法连接后台：后台没有运行")
+    Error::new(
+        ErrorKind::NotFound,
+        pick(
+            "无法连接后台：后台没有运行",
+            "Cannot reach Sluice: it is not running",
+        ),
+    )
 }
 
 fn map_not_running(error: Error) -> Error {

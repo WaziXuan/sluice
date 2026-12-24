@@ -11,6 +11,7 @@ use sluice_ipc::Client;
 
 use crate::bulk::{self, Outcome};
 use crate::cli::{self, is_download_url};
+use crate::lang::{pick, say};
 use crate::mcp::folder;
 use crate::mcp::protocol::{
     DEFAULT_WAIT_SECS, INVALID_PARAMS, INVALID_REQUEST, Incoming, LATEST_PROTOCOL_VERSION,
@@ -71,7 +72,10 @@ impl Server {
         }
         match self.client.as_ref() {
             Some(client) => Ok(client),
-            None => Err(Error::new(ErrorKind::Internal, "无法连接后台")),
+            None => Err(Error::new(
+                ErrorKind::Internal,
+                pick("无法连接后台", "Cannot reach Sluice"),
+            )),
         }
     }
 
@@ -216,17 +220,29 @@ impl Server {
             return rpc_error(id.clone(), INVALID_PARAMS, format!("Unknown tool: {name}"));
         };
         let Some(given) = arguments.as_object() else {
-            return rpc_result(id.clone(), tool_error("无法执行工具：arguments 必须是对象"));
+            return rpc_result(
+                id.clone(),
+                tool_error(pick(
+                    "无法执行工具：arguments 必须是对象",
+                    "Cannot run the tool: arguments must be an object",
+                )),
+            );
         };
         // A misspelled argument that is only ignored would do something else than asked.
         let allowed = tool["inputSchema"]["properties"].as_object();
         let allowed: Vec<&str> = allowed.into_iter().flatten().map(|(k, _)| &**k).collect();
         if let Some(wrong) = given.keys().find(|key| !allowed.contains(&key.as_str())) {
             let message = if allowed.is_empty() {
-                format!("无法执行工具：不认识参数 {wrong}，这个工具没有参数")
+                say!(
+                    "无法执行工具：不认识参数 {wrong}，这个工具没有参数",
+                    "Cannot run the tool: unknown argument {wrong}; this tool takes none"
+                )
             } else {
                 let allowed = allowed.join(", ");
-                format!("无法执行工具：不认识参数 {wrong}，可用的参数：{allowed}")
+                say!(
+                    "无法执行工具：不认识参数 {wrong}，可用的参数：{allowed}",
+                    "Cannot run the tool: unknown argument {wrong}; it takes {allowed}"
+                )
             };
             return rpc_result(id.clone(), tool_error(message));
         }
@@ -240,25 +256,40 @@ impl Server {
     async fn run_tool(&mut self, name: &str, arguments: &Value) -> Result<String, String> {
         match name {
             "add_download" => {
-                let url = string_arg(arguments, "url")?.ok_or("无法添加下载：缺少参数 url")?;
+                let url = string_arg(arguments, "url")?.ok_or(pick(
+                    "无法添加下载：缺少参数 url",
+                    "Cannot add the download: the argument url is missing",
+                ))?;
                 if !is_download_url(url) {
-                    return Err("无法添加下载：下载地址必须是 http、https 或 ftp 的完整地址".into());
+                    return Err(say!(
+                        "无法添加下载：下载地址必须是 http、https 或 ftp 的完整地址",
+                        "Cannot add the download: url must be a full http, https or ftp address"
+                    ));
                 }
                 let mut request = RequestSpec::new(url);
                 let link = string_arg(arguments, "audio_url")?;
                 let only = match arguments.get("audio_only") {
                     None | Some(Value::Null) => false,
                     Some(Value::Bool(flag)) => *flag,
-                    Some(_) => return Err("无法添加下载：audio_only 必须是 true 或 false".into()),
+                    Some(_) => {
+                        return Err(say!(
+                            "无法添加下载：audio_only 必须是 true 或 false",
+                            "Cannot add the download: audio_only must be true or false"
+                        ));
+                    }
                 };
                 request.sound = match link {
                     Some(_) if only => {
-                        return Err("无法添加下载：audio_url 和 audio_only 只能用一个".into());
+                        return Err(say!(
+                            "无法添加下载：audio_url 和 audio_only 只能用一个",
+                            "Cannot add the download: use only one of audio_url and audio_only"
+                        ));
                     }
                     Some(link) if !is_download_url(link) => {
-                        return Err(
-                            "无法添加下载：audio_url 必须是 http、https 或 ftp 的完整地址".into(),
-                        );
+                        return Err(say!(
+                            "无法添加下载：audio_url 必须是 http、https 或 ftp 的完整地址",
+                            "Cannot add the download: audio_url must be a full http, https or ftp address"
+                        ));
                     }
                     Some(link) => Some(Sound::From(Box::new(RequestSpec::new(link)))),
                     None => only.then_some(Sound::Only),
@@ -275,7 +306,12 @@ impl Server {
                 let paused = match arguments.get("paused") {
                     None | Some(Value::Null) => false,
                     Some(Value::Bool(flag)) => *flag,
-                    Some(_) => return Err("无法添加下载：paused 必须是 true 或 false".into()),
+                    Some(_) => {
+                        return Err(say!(
+                            "无法添加下载：paused 必须是 true 或 false",
+                            "Cannot add the download: paused must be true or false"
+                        ));
+                    }
                 };
                 let task = NewTask {
                     request,
@@ -304,7 +340,7 @@ impl Server {
                         .as_u64()
                         .filter(|secs| (1..=MAX_WAIT_SECS).contains(secs))
                         .ok_or_else(|| {
-                            format!("无法执行工具：timeout_secs 必须是 1 到 {MAX_WAIT_SECS} 的整数")
+                            say!("无法执行工具：timeout_secs 必须是 1 到 {MAX_WAIT_SECS} 的整数", "Cannot run the tool: timeout_secs must be a whole number from 1 to {MAX_WAIT_SECS}")
                         })?,
                 };
                 let deadline = Instant::now() + Duration::from_secs(secs);
@@ -334,7 +370,10 @@ impl Server {
             "pause_all_downloads" => self.change_all(bulk::to_pause).await,
             "resume_all_downloads" => self.change_all(bulk::to_resume).await,
             "set_speed_limit" => {
-                let limit = speed_arg(arguments)?.ok_or("无法设置限速：缺少参数 speed_limit")?;
+                let limit = speed_arg(arguments)?.ok_or(pick(
+                    "无法设置限速：缺少参数 speed_limit",
+                    "Cannot set the speed limit: the argument speed_limit is missing",
+                ))?;
                 let mut settings = self.settings().await?;
                 settings.speed_limit = limit;
                 match self.request(Command::SetSettings { settings }).await {
@@ -361,7 +400,10 @@ impl Server {
                 };
                 let speed_limit = speed_arg(arguments)?;
                 if speed_limit.is_none() && connections.is_none() {
-                    return Err("无法调整任务：需要参数 speed_limit 或 connections".into());
+                    return Err(say!(
+                        "无法调整任务：需要参数 speed_limit 或 connections",
+                        "Cannot change the task: speed_limit or connections is needed"
+                    ));
                 }
                 let task = self
                     .expect_task(Command::Tune {
@@ -377,7 +419,12 @@ impl Server {
                 let delete_file = match arguments.get("delete_file") {
                     None | Some(Value::Null) => false,
                     Some(Value::Bool(flag)) => *flag,
-                    Some(_) => return Err("无法移除任务：delete_file 必须是 true 或 false".into()),
+                    Some(_) => {
+                        return Err(say!(
+                            "无法移除任务：delete_file 必须是 true 或 false",
+                            "Cannot remove the task: delete_file must be true or false"
+                        ));
+                    }
                 };
                 match self.request(Command::Remove { id, delete_file }).await {
                     Ok(Reply::Ok) => to_json(&json!({
@@ -389,7 +436,7 @@ impl Server {
                     Err(error) => Err(output::user_message(&error)),
                 }
             }
-            other => Err(format!("未知工具：{other}")),
+            other => Err(say!("未知工具：{other}", "Unknown tool: {other}")),
         }
     }
 
@@ -438,36 +485,53 @@ impl Server {
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
-    serde_json::to_string(value).map_err(|_| "无法输出结果：序列化失败".to_string())
+    serde_json::to_string(value)
+        .map_err(|_| say!("无法输出结果：序列化失败", "Cannot print the result"))
 }
 
 fn string_arg<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.as_str())),
-        Some(_) => Err(format!("无法执行工具：{key} 必须是字符串")),
+        Some(_) => Err(say!(
+            "无法执行工具：{key} 必须是字符串",
+            "Cannot run the tool: {key} must be text"
+        )),
     }
 }
 
 fn link_arg(arguments: &Value) -> Result<&str, String> {
     match string_arg(arguments, "url")? {
         Some(url) if is_download_url(url) => Ok(url),
-        Some(_) => Err("无法执行工具：url 必须是 http、https 或 ftp 的完整地址".into()),
-        None => Err("无法执行工具：缺少参数 url".into()),
+        Some(_) => Err(say!(
+            "无法执行工具：url 必须是 http、https 或 ftp 的完整地址",
+            "Cannot run the tool: url must be a full http, https or ftp address"
+        )),
+        None => Err(say!(
+            "无法执行工具：缺少参数 url",
+            "Cannot run the tool: the argument url is missing"
+        )),
     }
 }
 
 fn task_id_arg(arguments: &Value, key: &str) -> Result<TaskId, String> {
     match arguments.get(key) {
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .filter(|v| *v >= 1)
-            .map(TaskId)
-            .ok_or_else(|| format!("无法执行工具：{key} 必须是正整数")),
-        Some(Value::String(text)) => cli::parse_id_text(text)
-            .map(TaskId)
-            .map_err(|_| format!("无法执行工具：{key} 必须是正整数")),
-        _ => Err(format!("无法执行工具：缺少参数 {key}")),
+        Some(Value::Number(n)) => n.as_u64().filter(|v| *v >= 1).map(TaskId).ok_or_else(|| {
+            say!(
+                "无法执行工具：{key} 必须是正整数",
+                "Cannot run the tool: {key} must be a positive whole number"
+            )
+        }),
+        Some(Value::String(text)) => cli::parse_id_text(text).map(TaskId).map_err(|_| {
+            say!(
+                "无法执行工具：{key} 必须是正整数",
+                "Cannot run the tool: {key} must be a positive whole number"
+            )
+        }),
+        _ => Err(say!(
+            "无法执行工具：缺少参数 {key}",
+            "Cannot run the tool: the argument {key} is missing"
+        )),
     }
 }
 
@@ -476,19 +540,27 @@ fn speed_arg(arguments: &Value) -> Result<Option<u64>, String> {
     match arguments.get("speed_limit") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => cli::parse_limit(text).map(Some),
-        Some(value) => value
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| "无法执行工具：speed_limit 必须是字节每秒或 500k 这样的写法".into()),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            say!(
+                "无法执行工具：speed_limit 必须是字节每秒或 500k 这样的写法",
+                "Cannot run the tool: speed_limit must be bytes per second or text such as 500k"
+            )
+        }),
     }
 }
 
 fn connections_arg(value: &Value) -> Result<u8, String> {
-    let number = value
-        .as_u64()
-        .ok_or_else(|| "无法执行工具：connections 必须是 1 到 32 的整数".to_string())?;
+    let number = value.as_u64().ok_or_else(|| {
+        say!(
+            "无法执行工具：connections 必须是 1 到 32 的整数",
+            "Cannot run the tool: connections must be a whole number from 1 to 32"
+        )
+    })?;
     if !(1..=32).contains(&number) {
-        return Err("无法执行工具：connections 必须在 1 到 32 之间".into());
+        return Err(say!(
+            "无法执行工具：connections 必须在 1 到 32 之间",
+            "Cannot run the tool: connections must be from 1 to 32"
+        ));
     }
     Ok(number as u8)
 }
