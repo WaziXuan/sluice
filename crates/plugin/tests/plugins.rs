@@ -154,18 +154,30 @@ async fn a_redirect_is_checked_like_any_request() {
     server.set("/go", away);
     server.set("/secret", page("secret"));
     let code = r#"gopeed.events.onResolve(async (ctx) => {
-        const r = await fetch(ctx.req.url, { headers: { Cookie: "sid=1", "X-A": "1" } });
+        const r = await fetch(ctx.req.url, { headers: { Cookie: "sid=1", "X-A": "1",
+            "Accept-Language": "de" } });
         throw new MessageError(await r.text()); });"#;
     let kept = run(code, &server.url("/go"), &["127.0.0.1"]).await;
     assert_eq!(kept.refused.iter().collect::<Vec<_>>(), ["localhost"]);
     assert!(server.seen().iter().all(|s| s.path != "/secret"));
 
-    // With both approved it goes on, but the sign-in stays behind.
+    // With both approved it goes on, but whatever could be a sign-in stays behind.
     let run = run(code, &server.url("/go"), &["127.0.0.1", "localhost"]).await;
     assert_eq!(run.result.unwrap_err().message, "secret");
     let seen = server.seen();
     let last = format!("{:?}", seen.last().unwrap().headers).to_lowercase();
-    assert!(last.contains("x-a") && !last.contains("sid=1"), "{last}");
+    assert!(last.contains("accept-language"), "{last}");
+    assert!(!last.contains("x-a") && !last.contains("sid=1"), "{last}");
+
+    // On the same site everything is sent on.
+    let mut near = page("");
+    near.status = 302;
+    near.headers = vec![("Location".into(), "/secret".into())];
+    server.set("/go", near);
+    let run = self::run(code, &server.url("/go"), &["127.0.0.1"]).await;
+    assert_eq!(run.result.unwrap_err().message, "secret");
+    let last = format!("{:?}", server.seen().last().unwrap().headers).to_lowercase();
+    assert!(last.contains("x-a") && last.contains("sid=1"), "{last}");
 }
 
 #[tokio::test]
