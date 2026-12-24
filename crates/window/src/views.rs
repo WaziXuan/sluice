@@ -301,8 +301,11 @@ impl App {
             let w = ui.available_width();
             let (r, resp) = ui.allocate_exact_size(vec2(w, 46.0), Sense::click());
             let p = ui.painter();
-            if resp.hovered() || resp.has_focus() {
+            if resp.hovered() {
                 p.rect_filled(r, 6, hover());
+            }
+            if resp.has_focus() {
+                focus_ring(p, r.shrink(1.0), 6);
             }
             let y = if second.is_empty() { 23.0 } else { 15.0 };
             let icon = match tone {
@@ -397,6 +400,9 @@ impl App {
             text3()
         };
         ui.painter().galley(r.min, galley(color), color);
+        if resp.has_focus() {
+            focus_ring(ui.painter(), resp.rect, 4);
+        }
         if on {
             let up = (sort == Sort::Size) == self.reverse;
             let icon = if up { I_CHEVRON_UP } else { I_CHEVRON_DOWN };
@@ -546,8 +552,15 @@ impl App {
                 .pull(&pull.before, &visible[touched], &visible, down, pull.mods);
         }
         let sole = self.selection.ids().nth(1).is_none();
+        let at = self.selection.focus().or(self.selection.primary());
         let focus = self.selection.focus().filter(|_| !sole);
+        let mut focused = None;
         let out = area.show_rows(ui, ROW_H, visible.len(), |ui, range| {
+            // Tab stops at the list once, at the row the keys go on from.
+            let first = visible.get(range.start).copied();
+            let stop = at
+                .filter(|id| visible[range.clone()].contains(id))
+                .or(first);
             for i in range {
                 let id = visible[i];
                 let Some(task) = self.task(id) else { continue };
@@ -557,10 +570,14 @@ impl App {
                     selected,
                     sole,
                     focus: focus == Some(id),
+                    stop: stop == Some(id),
                     line: !next.is_some_and(|id| self.selection.contains(*id)),
                     priority: self.priority_tier(id),
                 };
                 let resp = row(ui, task, look, lang, &mut acts);
+                if resp.has_focus() {
+                    focused = Some(resp.id);
+                }
                 if resp.clicked() || (resp.secondary_clicked() && !selected) {
                     let mods = ui.input(|i| Mods {
                         ctrl: i.modifiers.command,
@@ -582,6 +599,7 @@ impl App {
                 });
             }
         });
+        self.row_focus = focused;
         if let Some((id, mods)) = picked {
             self.selection.click(id, &visible, mods);
         } else if ground.clicked() && ui.input(|i| i.modifiers.is_none()) {
@@ -1167,7 +1185,7 @@ pub fn nav_item(
             p.rect_filled(rect, 6, hover().gamma_multiply(over));
         }
         if resp.has_focus() {
-            p.rect_stroke(rect, 6, Stroke::new(1.5, accent()), StrokeKind::Inside);
+            focus_ring(p, rect.shrink(1.0), 6);
         }
         p.text(
             rect.left_center() + vec2(21.0, 0.0),
@@ -1257,16 +1275,27 @@ struct Look {
     sole: bool,
     /// Reached last of several.
     focus: bool,
+    /// The one row that Tab stops at.
+    stop: bool,
     /// A line under it: not towards a selected row.
     line: bool,
+}
+
+pub fn row_id(id: TaskId) -> Id {
+    Id::new(("task", id.0))
 }
 
 /// One task: file and state, progress, speed, time left, size and two buttons.
 fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -> Response {
     let Look { selected, sole, .. } = look;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    let sense = if look.stop {
+        Sense::click()
+    } else {
+        Sense::CLICK
+    };
     let resp = ui
-        .interact(rect, Id::new(("task", t.id.0)), Sense::click())
+        .interact(rect, row_id(t.id), sense)
         .on_hover_cursor(CursorIcon::PointingHand);
     let over = ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none();
     let columns = Columns::new(rect);
@@ -1303,6 +1332,15 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
         let line = Stroke::new(1.0, border().gamma_multiply((1.0 - fade) * (1.0 - lit)));
         let from = rect.left() + PAD + 46.0;
         p.hline(from..=rect.right() - PAD, rect.bottom() - 0.5, line);
+    }
+    if resp.has_focus() {
+        focus_ring(p, back.shrink(1.0), 8);
+        // Up and down go through the list, not to whatever is above or below.
+        let filter = egui::EventFilter {
+            vertical_arrows: true,
+            ..Default::default()
+        };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, filter));
     }
     let y = rect.center().y;
     let name = columns.0[0];

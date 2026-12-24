@@ -120,7 +120,9 @@ impl App {
                 let size = vec2(g.size().x + 34.0, 36.0);
                 let (r, resp) = ui.allocate_exact_size(size, Sense::click());
                 let p = ui.painter();
-                if resp.hovered() || resp.has_focus() {
+                if resp.has_focus() {
+                    focus_ring(p, r.shrink(1.0), 6);
+                } else if resp.hovered() {
                     p.rect_filled(r.shrink2(vec2(0.0, 3.0)), 6, hover());
                 }
                 let tint = if on { accent() } else { text2() };

@@ -392,6 +392,8 @@ pub struct App {
     pub details_open: bool,
     pub details_height: f32,
     pub scroll_to: Option<TaskId>,
+    /// The row that has the keyboard focus.
+    pub row_focus: Option<egui::Id>,
     /// That row stays in view while the details open.
     pub keep_shown: bool,
     pub tuning: Option<Tuning>,
@@ -491,6 +493,7 @@ impl App {
             details_open: !saved.details_closed,
             details_height: 0.0,
             scroll_to: None,
+            row_focus: None,
             keep_shown: false,
             tuning: None,
             new_panel: None,
@@ -1562,7 +1565,9 @@ impl App {
             ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(SEARCH_ID)));
             return;
         }
-        if focused.is_some() {
+        // A row with the focus is the list's; anything else needs its keys itself.
+        let in_list = focused.is_some() && focused == self.row_focus;
+        if focused.is_some() && !in_list {
             return;
         }
         if self.view != View::List {
@@ -1592,7 +1597,8 @@ impl App {
                 self.act(ctx, Act::Priority(chosen.clone(), false));
             }
         }
-        if hit(Modifiers::NONE, Key::Space) {
+        // With nothing chosen they are left for the row with the focus: they choose it.
+        if !chosen.is_empty() && hit(Modifiers::NONE, Key::Space) {
             let states: Vec<(TaskId, TaskState)> = chosen
                 .iter()
                 .filter_map(|id| Some((*id, self.task(*id)?.state.clone())))
@@ -1607,8 +1613,8 @@ impl App {
         } else if hit(Modifiers::NONE, Key::Delete) {
             self.remove(chosen);
         }
-        if hit(Modifiers::NONE, Key::Enter)
-            && let Some(id) = self.selection.primary()
+        if let Some(id) = self.selection.primary()
+            && hit(Modifiers::NONE, Key::Enter)
         {
             self.open(id);
         }
@@ -1638,6 +1644,13 @@ impl App {
             }
         }
         self.keep_shown |= self.scroll_to.is_some();
+        if let Some(id) = self.scroll_to.filter(|_| in_list) {
+            ctx.memory_mut(|m| {
+                m.request_focus(crate::views::row_id(id));
+                // The arrow is used up: a row that got the focus just now does not hold it yet.
+                m.move_focus(egui::FocusDirection::None);
+            });
+        }
         if hit(Modifiers::NONE, Key::Escape) {
             if let Some(pull) = self.pull.take() {
                 self.selection = pull.before;
@@ -1873,6 +1886,47 @@ pub(crate) mod tests {
         }
         assert_eq!(keys(vec![far]), (Some(8), 9, None));
         assert_eq!(keys(vec![egui::Event::Copy]).2, Some(9));
+    }
+
+    #[test]
+    fn the_list_keys_work_while_a_row_has_the_focus() {
+        let mut tasks = crate::demo::demo_many("temp");
+        tasks.truncate(6);
+        let (ctx, mut app, _asked) = main_window(tasks);
+        let mut keys = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                app.handle_keys(ui.ctx());
+                app.main_ui(ui);
+            });
+            let at = |id| app.visible.iter().position(|x| *x == id);
+            let focused = ctx.memory(|m| m.focused());
+            let row = app
+                .visible
+                .iter()
+                .position(|id| Some(crate::views::row_id(*id)) == focused);
+            (row, app.selection.ids().filter_map(at).collect::<Vec<_>>())
+        };
+        keys(vec![]);
+        let mut row = None;
+        for _ in 0..40 {
+            row = keys(vec![press(Key::Tab)]).0;
+            if row.is_some() {
+                break;
+            }
+        }
+        assert_eq!(row, Some(0), "Tab reaches the list");
+        assert_eq!(keys(vec![press(Key::Space)]).1, [0], "it is chosen");
+        assert_eq!(keys(vec![press(Key::ArrowDown)]), (Some(1), vec![1]));
+        assert_eq!(keys(vec![press(Key::ArrowDown)]), (Some(2), vec![2]));
+        assert_eq!(keys(vec![press(Key::End)]), (Some(5), vec![5]));
+        assert_eq!(keys(vec![press(Key::ArrowUp)]), (Some(4), vec![4]));
+        // One stop for the list: the next is not another row.
+        let (row, chosen) = keys(vec![press(Key::Tab)]);
+        assert_eq!((row, chosen), (None, vec![4]));
     }
 
     #[test]
