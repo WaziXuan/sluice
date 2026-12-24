@@ -1655,7 +1655,7 @@ mod tests {
                 theme: Some("dark".into()),
                 size: None,
                 lang: Some("en".into()),
-                updated: false,
+                updated: None,
                 saved: None,
             };
             let cc = eframe::CreationContext::_new_kittest(ctx.clone());

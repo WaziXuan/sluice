@@ -42,7 +42,7 @@ pub struct Options {
     pub theme: Option<String>,
     pub size: Option<String>,
     pub lang: Option<String>,
-    pub updated: bool,
+    pub updated: Option<String>,
     /// How the main window was left; `None` when that is not to be touched.
     pub saved: Option<Saved>,
 }
@@ -366,8 +366,8 @@ pub struct App {
     pub updating: Option<f64>,
     /// The place of this window is to be written down when it closes.
     keeps_place: bool,
-    /// This window is the new version's, so it need not make way for another.
-    pub updated: bool,
+    /// The version of the service that the window before this one closed for.
+    pub updated: Option<String>,
     pub backend: Option<Backend>,
     pub connected: bool,
     pub priorities: Option<crate::priority_ui::Priorities>,
@@ -518,7 +518,7 @@ impl App {
             app.backend = Some(backend);
             app.load_small();
         }
-        if opt.updated {
+        if app.updated.is_some() {
             let text = app.lang.updated(env!("CARGO_PKG_VERSION"));
             app.toast(text, Tone::Green);
         }

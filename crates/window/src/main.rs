@@ -58,8 +58,13 @@ fn parse_args(args: &[String]) -> Options {
             }
             // The script of --play acts on the real service instead of made-up data.
             "--live" => opt.live = true,
-            // Started by the window of the version before.
-            "--updated" => opt.updated = true,
+            // Started by the window of the version before, for this version of the service.
+            // Up to 0.3.1 that was not said.
+            "--updated" => {
+                let version = args.get(i + 1).filter(|v| !v.starts_with("--"));
+                i += usize::from(version.is_some());
+                opt.updated = Some(version.cloned().unwrap_or_default());
+            }
             "--shot" => {
                 opt.shot = args.get(i + 1).map(PathBuf::from);
                 i += 1;
