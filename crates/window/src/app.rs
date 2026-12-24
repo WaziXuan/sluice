@@ -770,7 +770,8 @@ impl App {
                 if !p.name_edited {
                     p.file_name = info.file_name.clone();
                 }
-                p.variant = info.variants.first().map(|v| v.id.clone());
+                // The quality stays open unless the user picks one: its id may be gone by
+                // the time the download starts, and the best one is taken anyway.
                 p.probe = Some(info);
             }
             Err(e) => p.probe_error = Some(e),
@@ -1686,6 +1687,27 @@ pub(crate) mod tests {
         assert_eq!(confirmed(commands(&asked)), [1, 2]);
         // "Resume all" does not answer questions nobody looked at.
         assert!(app.every(model::can_resume).is_empty());
+    }
+
+    #[test]
+    fn a_quality_is_sent_only_when_it_was_picked() {
+        let (_, mut app, asked) = main_window(vec![]);
+        for picked in [None, Some("v2".to_string())] {
+            app.open_new("https://a.test/master.m3u8");
+            let p = app.new_panel.as_mut().unwrap();
+            p.probe_seq = Some(1);
+            app.on_probe(1, Ok(crate::demo::demo_probe("a.mp4")));
+            let p = app.new_panel.as_mut().unwrap();
+            if picked.is_some() {
+                p.variant = picked.clone();
+            }
+            app.submit_new(false);
+            let sent = commands(&asked);
+            let [Command::Add { task }] = sent.as_slice() else {
+                panic!("{sent:?}");
+            };
+            assert_eq!(task.variant, picked);
+        }
     }
 
     #[test]
