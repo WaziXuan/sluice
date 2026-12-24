@@ -324,6 +324,13 @@ pub fn demo_tasks(dir: &str) -> Vec<TaskView> {
 }
 
 /// A captured task waiting for confirmation, as the confirm window shows it.
+/// A name and a folder that fit nowhere, for the small windows.
+const LONG_NAME: &str =
+    "2026 秋季学期 计算机网络 第 08 讲 传输层与拥塞控制 lecture-08-transport-layer-final.mp4";
+const LONG_DIR: &str =
+    r"D:\资料\2026 秋季学期\Computer Networks and Distributed Systems\第 08 讲\录像";
+
+/// 1: a video with qualities; 2: long names; 3: one file of a known size.
 pub fn demo_confirm_task(id: TaskId, dir: &str) -> TaskView {
     let mut t = http(
         id.0,
@@ -333,22 +340,64 @@ pub fn demo_confirm_task(id: TaskId, dir: &str) -> TaskView {
         0,
         0,
     );
+    if id.0 == 3 {
+        (t.file_name, t.total) = ("ubuntu-26.04-desktop-amd64.iso".into(), Some(6_114_656_256));
+        return t;
+    }
     t.kind = TaskKind::Hls;
     t.total = None;
     t.resumable = false;
     t.connections = 16;
     t.url = "https://video.example.test/course/lecture-08/master.m3u8".into();
     t.variants = demo_variants();
+    if id.0 == 2 {
+        (t.file_name, t.dir) = (LONG_NAME.into(), LONG_DIR.into());
+    }
     t
 }
 
+/// 1: running; 2: long names and numbers; 3: failed; 4: paused; 5: waits for the network;
+/// 6: needs a new link; 7: just finished; 8: protected; 9: the least that is known.
 pub fn demo_progress_task(id: TaskId, dir: &str) -> TaskView {
     let task = demo_tasks(dir).into_iter().find(|t| t.pieces.len() > 1);
     let mut task = task.expect("the list has one in pieces");
     task.id = id;
+    let failed = |kind, status: Option<u16>, message: &str| {
+        let mut error = Error::new(kind, message);
+        error.status = status;
+        TaskState::Failed { error }
+    };
+    if (3..9).contains(&id.0) {
+        (task.bytes_per_sec, task.eta_secs) = (0, None);
+    }
+    match id.0 {
+        2 => {
+            (task.file_name, task.dir) = (LONG_NAME.into(), LONG_DIR.into());
+            (task.bytes_per_sec, task.eta_secs) = (1_047_527_424, Some(12 * 3600 + 59 * 60));
+        }
+        3 => task.state = failed(ErrorKind::Network, None, ""),
+        4 => task.state = TaskState::Paused,
+        5 => {
+            task.state = TaskState::Queued;
+            task.retry = Some(sluice_core::WaitingRetry {
+                at_unix: crate::win::now_unix() + 15,
+                error: Error::new(ErrorKind::Network, ""),
+            });
+        }
+        6 => task.state = failed(ErrorKind::LinkExpired, Some(403), "无法下载：HTTP 403"),
+        7 => return demo_done_task(id, dir),
+        8 => task.state = failed(ErrorKind::Protected, None, ""),
+        9 => {
+            task.state = TaskState::Probing;
+            (task.total, task.done, task.eta_secs) = (None, 0, None);
+            (task.bytes_per_sec, task.pieces) = (0, Vec::new());
+        }
+        _ => {}
+    }
     task
 }
 
+/// 2: long names.
 pub fn demo_done_task(id: TaskId, dir: &str) -> TaskView {
     let mut t = http(
         id.0,
@@ -359,6 +408,9 @@ pub fn demo_done_task(id: TaskId, dir: &str) -> TaskView {
         14 << 20,
     );
     t.finished_unix = Some(1_780_010_000);
+    if id.0 == 2 {
+        (t.file_name, t.dir) = (LONG_NAME.into(), LONG_DIR.into());
+    }
     t
 }
 
