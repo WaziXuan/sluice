@@ -51,6 +51,14 @@ impl Dialog {
         }
     }
 
+    /// The second step at once, for the pictures.
+    pub(crate) fn preview_of(links: &str) -> Self {
+        Self {
+            preview: Some(Preview::parse(links)),
+            ..Self::open(links)
+        }
+    }
+
     /// What would be added now: nothing while the names are still being worked out.
     pub(crate) fn chosen(&self) -> Vec<(String, Option<String>)> {
         let settled = self.scan.is_none() && self.template == self.applied_template;

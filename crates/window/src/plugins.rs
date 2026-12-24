@@ -291,6 +291,23 @@ impl Plugins {
             self.tab = Tab::Installed;
         }
     }
+    /// Each part of the page, for the pictures.
+    pub(crate) fn set_up_screen(&mut self, step: usize) {
+        if step == 0 {
+            self.approve(parse(EXAMPLE).expect("the example is valid"));
+        }
+        self.tab = [Tab::Discover, Tab::Installed, Tab::Mcp][step.min(2)];
+        self.editing = step == 3;
+        if step >= 4 {
+            let source = if step == 5 {
+                "https://github.com/example/share-links"
+            } else {
+                ""
+            };
+            self.scripts.start_adding(source);
+        }
+    }
+
     /// True when this completes an installation.
     pub fn on_reply(&mut self, reply: sluice_core::protocol::Reply) -> bool {
         let installed = self.scripts.on_reply(reply);
