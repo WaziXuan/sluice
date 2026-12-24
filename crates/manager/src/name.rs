@@ -2,7 +2,7 @@
 //! except [`safe_child`] which only validates a path shape.
 //! Rules: docs/DESIGN.md section 3 item 6.
 
-use sluice_core::{Category, TaskKind};
+use sluice_core::{Category, TaskKind, names::without_tricks};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
@@ -50,7 +50,7 @@ pub(crate) fn clean_file_name(input: &str) -> String {
     // Keep only the last segment so path prefixes and drive letters disappear.
     let segment = input.rsplit(['/', '\\']).next().unwrap_or("");
     let mut cleaned = String::with_capacity(segment.len());
-    for ch in segment.chars() {
+    for ch in without_tricks(segment).chars() {
         match ch {
             ch if ch.is_control() => {}
             '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\' => cleaned.push('_'),
@@ -278,6 +278,9 @@ mod tests {
             ("", "download"),
             ("file..name.txt", "file..name.txt"),
             (".hidden", ".hidden"),
+            ("invoice\u{202E}fdp.exe", "invoicefdp.exe"),
+            ("report.pdf                    .exe", "report.pdf .exe"),
+            ("\u{200B}", "download"),
             ("视频 教程.mp4", "视频 教程.mp4"),
         ];
         for (input, want) in table {
