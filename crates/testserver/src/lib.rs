@@ -43,8 +43,9 @@ pub struct Route {
     pub redirect_to: Option<String>,
     /// Requests without this header value get 403.
     pub require_header: Option<(String, String)>,
-    /// More simultaneous requests than this get 503.
+    /// More simultaneous requests than this get `busy_status`.
     pub max_parallel: Option<u32>,
+    pub busy_status: u16,
     /// true: answers POST like GET. Otherwise POST gets 405.
     pub accept_post: bool,
 }
@@ -66,6 +67,7 @@ impl Default for Route {
             redirect_to: None,
             require_header: None,
             max_parallel: None,
+            busy_status: 503,
             accept_post: false,
         }
     }

@@ -2,7 +2,10 @@
 //! streams the body into the writer thread.
 //! Classifies failures as retry, fatal or cancelled.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 
 use bytes::BytesMut;
 use reqwest::header::HeaderValue;
@@ -20,6 +23,9 @@ use crate::writer::WriterHandle;
 pub(crate) enum Failure {
     Cancelled,
     Fatal(Error),
+    /// The server does not want this connection. Either it allows no more of them, or the
+    /// link is no longer valid; only whether others still get data can tell.
+    Refused(Error),
     Retry {
         err: Error,
         reduce: bool,
@@ -33,6 +39,11 @@ const STALL: Duration = Duration::from_secs(5);
 // Keep each batch smaller than the smallest possible half of a split piece.
 const WRITE_BATCH: usize = 128 * 1024;
 const MAX_BATCH_DELAY: Duration = Duration::from_millis(25);
+/// So long may every connection be refused after some have worked: a server can count one
+/// that has just ended for a moment longer.
+const REFUSED_AFTER_WORK: Duration = Duration::from_secs(2);
+/// The same while none has worked yet, but some are still waiting for an answer.
+const REFUSED_AT_START: Duration = Duration::from_millis(500);
 
 /// The connection budget for range requests; shrinks when the server pushes back, grows
 /// again afterwards and follows the user's choice while the download runs.
@@ -41,6 +52,16 @@ pub(crate) struct ConnectionLimiter {
     active: std::sync::atomic::AtomicUsize,
     notify: Notify,
     regrow: Regrow,
+    work: Mutex<Work>,
+}
+
+/// Which connections get data.
+#[derive(Default)]
+struct Work {
+    delivering: usize,
+    worked: bool,
+    /// Since when all connections are refused.
+    refused: Option<tokio::time::Instant>,
 }
 
 impl ConnectionLimiter {
@@ -50,7 +71,43 @@ impl ConnectionLimiter {
             active: std::sync::atomic::AtomicUsize::new(0),
             notify: Notify::new(),
             regrow: Regrow::new(allowed.max(1)),
+            work: Mutex::default(),
         }
+    }
+
+    fn work(&self) -> MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The server accepted a connection, which delivers until the result is dropped.
+    fn delivering(&self) -> Delivering<'_> {
+        let mut work = self.work();
+        work.delivering += 1;
+        work.worked = true;
+        work.refused = None;
+        Delivering(self)
+    }
+
+    /// The server refused a connection. `true` when that is final: nobody else gets data.
+    /// Otherwise the others go on, and this one waits until there is room.
+    pub(crate) fn refused(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let (delivering, last) = {
+            let mut work = self.work();
+            if work.delivering > 0 {
+                (work.delivering, false)
+            } else {
+                let since = *work.refused.get_or_insert_with(tokio::time::Instant::now);
+                let patience = match work.worked {
+                    true => REFUSED_AFTER_WORK,
+                    false if self.active.load(Ordering::Acquire) > 0 => REFUSED_AT_START,
+                    false => Duration::ZERO,
+                };
+                (0, since.elapsed() >= patience)
+            }
+        };
+        self.shrink_to(delivering);
+        last
     }
 
     /// The user changed the number of connections.
@@ -79,11 +136,15 @@ impl ConnectionLimiter {
     /// the limit actually changed, so a server pushing back adapts the pool instead
     /// of failing the task.
     pub(crate) fn shrink(&self) -> bool {
+        self.shrink_to(1)
+    }
+
+    fn shrink_to(&self, least: usize) -> bool {
         use std::sync::atomic::Ordering;
         self.regrow.refused();
         let mut current = self.allowed.load(Ordering::Acquire);
         loop {
-            if current <= 1 {
+            if current <= least.max(1) {
                 return false;
             }
             let next = current - 1;
@@ -129,6 +190,14 @@ impl ConnectionLimiter {
                 _ = &mut notified => {}
             }
         }
+    }
+}
+
+struct Delivering<'a>(&'a ConnectionLimiter);
+
+impl Drop for Delivering<'_> {
+    fn drop(&mut self) {
+        self.0.work().delivering -= 1;
     }
 }
 
@@ -231,6 +300,7 @@ pub(crate) async fn attempt_range(
         replaceable,
     )
     .await?;
+    let _delivering = limit.delivering();
     let measured = shared.measure(index);
     let mut pos = start_pos;
     let mut pending = BytesMut::new();

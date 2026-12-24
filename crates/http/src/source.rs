@@ -214,6 +214,7 @@ impl HttpSource {
                 reduce: true,
                 retry_after: retry_after(headers),
             }),
+            401 | 403 | 404 | 410 => Err(Failure::Refused(status_error(status))),
             other => Err(Failure::Fatal(status_error(other))),
         }
     }

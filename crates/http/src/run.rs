@@ -479,6 +479,7 @@ async fn run_piece(
     index: usize,
 ) -> Result<()> {
     let mut failures = 0u32;
+    let mut refusals = 0u32;
     let first_slot = shared.next_range(index).map_or(0, |(pos, _)| pos);
     let mut last_slot = first_slot;
     loop {
@@ -534,6 +535,15 @@ async fn run_piece(
             }
             Err(Failure::Cancelled) => return Err(cancelled_error()),
             Err(Failure::Fatal(error)) => return Err(error),
+            Err(Failure::Refused(error)) => {
+                if limit.refused() {
+                    return Err(error);
+                }
+                refusals = if progressed { 0 } else { refusals + 1 };
+                if sleep_or_cancel(backoff(refusals), &ctx.cancel).await {
+                    return Err(cancelled_error());
+                }
+            }
             Err(Failure::Retry {
                 err,
                 reduce,

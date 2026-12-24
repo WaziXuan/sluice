@@ -105,7 +105,7 @@ pub(crate) async fn run_single(source: &Source, job: Job, ctx: JobContext) -> Re
                 }
             }
             Err(Failure::Cancelled) => break Err(cancelled_error()),
-            Err(Failure::Fatal(error)) => break Err(error),
+            Err(Failure::Fatal(error) | Failure::Refused(error)) => break Err(error),
             Err(Failure::Retry {
                 err, retry_after, ..
             }) => {

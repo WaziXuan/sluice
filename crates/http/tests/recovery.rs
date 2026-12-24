@@ -298,3 +298,78 @@ async fn connections_come_back_after_the_server_refused_them() {
     harness.cancel.cancel();
     assert!(run.await.expect("join").is_err());
 }
+
+/// Some servers answer the connections above their limit like a link that is no longer valid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_extra_connections_do_not_fail_a_working_download() {
+    for status in [401, 403, 404, 410] {
+        let server = start_server().await;
+        let body = pattern(16 * MIB, 21);
+        server.set(
+            "/f.bin",
+            Route {
+                body: body.clone(),
+                bytes_per_sec: Some(2 * MIB as u64),
+                max_parallel: Some(4),
+                busy_status: status,
+                headers: vec![("ETag".into(), "\"v1\"".into())],
+                ..Default::default()
+            },
+        );
+        let url = server.url("/f.bin");
+        let engine = engine();
+        let info = probe(&engine, &url).await.expect("probe");
+        let dir = temp_dir();
+        let target = dir.path().join("f.bin");
+        let outcome = RunHarness::new()
+            .run(&engine, job(&url, &info, &target, 16))
+            .await
+            .unwrap_or_else(|e| panic!("{status}: {e}"));
+        assert_eq!(read_all(&outcome.path), body.as_ref());
+        assert!(server.peak_parallel("/f.bin") >= 3);
+        // Refused once each, with a few more tries later; not hammered.
+        let asked = server.seen().len();
+        assert!(asked < 60, "{status}: {asked} requests");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_expires_midway_fails_soon() {
+    let server = start_server().await;
+    let route = |status| Route {
+        status,
+        body: pattern(16 * MIB, 22),
+        bytes_per_sec: Some(MIB as u64),
+        drop_after: Some(MIB as u64),
+        drop_times: 100,
+        ..Default::default()
+    };
+    server.set("/f.bin", route(200));
+    let url = server.url("/f.bin");
+    let engine = engine();
+    let info = probe(&engine, &url).await.expect("probe");
+    let dir = temp_dir();
+    let target = dir.path().join("f.bin");
+    let harness = RunHarness::new();
+    let expire = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        server.set("/f.bin", route(403));
+    };
+    let started = std::time::Instant::now();
+    let (outcome, ()) = tokio::join!(harness.run(&engine, job(&url, &info, &target, 8)), expire);
+    assert_kind(outcome, ErrorKind::LinkExpired);
+    // One second until the connections end, then two in which nobody gets in.
+    assert!(started.elapsed().as_secs_f64() < 5.0);
+    assert!(!target.exists());
+
+    // Expired from the start: at once, without a storm of requests.
+    let before = server.seen().len();
+    let started = std::time::Instant::now();
+    let target = dir.path().join("g.bin");
+    let outcome = RunHarness::new()
+        .run(&engine, job(&url, &info, &target, 16))
+        .await;
+    assert_kind(outcome, ErrorKind::LinkExpired);
+    assert!(started.elapsed().as_secs_f64() < 1.5);
+    assert!(server.seen().len() - before <= 40);
+}
