@@ -22,6 +22,8 @@ mod scripts;
 mod settings;
 mod shot;
 mod small;
+#[cfg(test)]
+mod small_tests;
 mod text;
 mod theme;
 mod tour;
@@ -34,7 +36,7 @@ use std::path::PathBuf;
 
 use app::{App, Mode, Options};
 use eframe::egui;
-use small::PROGRESS_SIZE;
+use small::{CONFIRM_SIZE, DONE_SIZE, MIN_SIZE, PROGRESS_SIZE};
 
 fn parse_args(args: &[String]) -> Options {
     let mut opt = Options::default();
@@ -149,10 +151,9 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
     let size = parse_size(
         opt.size.as_deref(),
         match opt.mode {
-            // Without a choice of qualities; it grows with what there is.
-            Mode::Confirm(_) => [520.0, 228.0],
+            Mode::Confirm(_) => CONFIRM_SIZE,
             Mode::Progress(_) => PROGRESS_SIZE,
-            Mode::Done(_) => [460.0, 200.0],
+            Mode::Done(_) => DONE_SIZE,
             Mode::Main => [1120.0, 740.0],
         },
     );
@@ -181,9 +182,8 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
             .with_title(&title)
             .with_inner_size(size)
             .with_min_inner_size(match opt.mode {
-                Mode::Confirm(_) => [460.0, 200.0],
-                Mode::Progress(_) | Mode::Done(_) => [400.0, 190.0],
                 Mode::Main => [820.0, 640.0],
+                _ => MIN_SIZE,
             })
             // Small windows come up over the browser, see `App::settle_small`; only the
             // question may take the keyboard.

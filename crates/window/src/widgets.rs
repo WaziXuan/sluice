@@ -51,6 +51,62 @@ pub fn cut(
     p.layout_job(job)
 }
 
+/// Text whose numbers take the same room whatever their digits are, so that one that changes
+/// does not move what stands beside it. The spare room goes before a number, or behind it
+/// after a point; between its digits it would look like a gap.
+pub fn tabular(p: &egui::Painter, text: &str, font: FontId, color: Color32) -> LayoutJob {
+    let slot = p.fonts_mut(|fonts| {
+        let width = |c| fonts.glyph_width(&font, c);
+        ('0'..='9').map(width).fold(0.0, f32::max)
+    });
+    let format = egui::TextFormat::simple(font.clone(), color);
+    let mut job = LayoutJob::default();
+    let (mut rest, mut spare, mut fraction) = (text, 0.0, false);
+    while let Some(c) = rest.chars().next() {
+        let number = c.is_ascii_digit();
+        let end = rest.find(|c: char| c.is_ascii_digit() != number);
+        let (part, after) = rest.split_at(end.unwrap_or(rest.len()));
+        let mut before = std::mem::take(&mut spare);
+        if number {
+            let g = p.layout_no_wrap(part.to_owned(), font.clone(), color);
+            let room = (slot * part.len() as f32 - g.size().x).max(0.0);
+            *(if fraction { &mut spare } else { &mut before }) += room;
+        }
+        job.append(part, before, format.clone());
+        fraction = part.ends_with('.');
+        rest = after;
+    }
+    job
+}
+
+/// Draws changing numbers at a place; returns where they are.
+pub fn paint_tabular(
+    p: &egui::Painter,
+    at: egui::Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let galley = p.layout_job(tabular(p, text, font, color));
+    let r = align.anchor_size(at, galley.size());
+    p.galley(r.min, galley, color);
+    r
+}
+
+/// Like `cut`, for a text with a number that counts.
+pub fn cut_tabular(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = tabular(p, text, font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(w.max(10.0));
+    p.layout_job(job)
+}
+
 /// One cut line in the layout; the whole text under the pointer when it didn't fit.
 pub fn one_line(ui: &mut Ui, text: &str, size: f32, color: Color32) -> Response {
     let galley = cut(ui.painter(), text, plain(size), color, ui.available_width());

@@ -78,6 +78,8 @@ pub enum Intent {
     Allow,
     /// Something the small window does before it closes.
     Small,
+    /// Something it does and stays.
+    SmallStep,
 }
 
 /// What a row, a menu or the details panel asks for.
@@ -119,6 +121,10 @@ impl FolderPick {
             ctx.request_repaint();
         });
         self.0 = Some(rx);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.0.is_some()
     }
 
     pub fn poll(&mut self) -> Option<PathBuf> {
@@ -233,7 +239,7 @@ pub struct Small {
     pub dir: Option<PathBuf>,
     pub folder: FolderPick,
     pub variant: Option<String>,
-    /// "From now on" box: start right away, or don't show this window.
+    /// "Start right away from now on" is ticked.
     pub always: bool,
     pub error: Option<String>,
     /// Requests still to be answered before the window closes.
@@ -242,8 +248,13 @@ pub struct Small {
     pub closing: bool,
     /// Goes on as the progress window once the requests are answered.
     pub follow: bool,
-    /// "Cancel download" was clicked once and asks again.
-    pub cancelling: bool,
+    /// What to say when the service refuses what was asked last, and when that was.
+    pub failing: &'static str,
+    pub sent_at: f64,
+    /// Since when "Cancel download" asks again.
+    pub cancel_since: Option<f64>,
+    /// Which buttons are shown, and since when if there were others before.
+    pub buttons: Option<(u8, f64)>,
     /// Since when the keyboard is the question's, and whether its keys count by now.
     pub asked_since: Option<f64>,
     pub keys_count: bool,
@@ -252,9 +263,13 @@ pub struct Small {
     /// The title last given to the window.
     pub title: String,
     /// Where the window was before it got another size: it keeps its lower right corner.
-    pub resized: Option<crate::place::Area>,
+    /// With the time, because a size it has already changes nothing.
+    pub resized: Option<(crate::place::Area, f64)>,
+    pub opened: Option<f64>,
     /// Since when a finished progress window has been left alone.
     pub idle_since: Option<f64>,
+    /// Seconds until it closes by itself; infinite while the mouse is over it.
+    pub closes_in: Option<f64>,
 }
 
 impl Small {
@@ -273,19 +288,29 @@ impl Small {
             gone: false,
             closing: false,
             follow: false,
-            cancelling: false,
+            failing: "",
+            sent_at: 0.0,
+            cancel_since: None,
+            buttons: None,
             asked_since: None,
             keys_count: false,
             fitted: 0.0,
             title: String::new(),
             resized: None,
+            opened: None,
             idle_since: None,
+            closes_in: None,
         }
     }
 
     pub fn apply(&mut self, task: &TaskView) {
         if !self.name_edited && !task.file_name.is_empty() {
             self.file_name = task.file_name.clone();
+        }
+        // What was refused before is no news once the download has gone on.
+        let state = |t: &TaskView| std::mem::discriminant(&t.state);
+        if self.task.as_ref().map(state) != Some(state(task)) {
+            self.error = None;
         }
         self.task = Some(task.clone());
     }
@@ -374,7 +399,7 @@ pub struct App {
     /// `None` = still connecting; empty = the daemon simply isn't running.
     pub offline_reason: Option<String>,
     seq: Sequencer,
-    pending: HashMap<u64, Intent>,
+    pub(crate) pending: HashMap<u64, Intent>,
     pub view: View,
     /// The open section of the settings page.
     pub section: usize,
@@ -690,7 +715,7 @@ impl App {
         }
     }
 
-    fn on_incoming(&mut self, event: Incoming, ctx: &egui::Context) {
+    pub(crate) fn on_incoming(&mut self, event: Incoming, ctx: &egui::Context) {
         match event {
             Incoming::Connected => {
                 self.connected = true;
@@ -864,6 +889,14 @@ impl App {
 
     fn on_answer(&mut self, reply: Reply, intent: Intent, ctx: &egui::Context) {
         match (intent, reply) {
+            (Intent::SmallStep, reply) => {
+                if let Some(s) = &mut self.small {
+                    s.waiting = s.waiting.saturating_sub(1);
+                }
+                if let Reply::Task { task } = reply {
+                    self.on_task(*task);
+                }
+            }
             (Intent::Small, _) => {
                 if let Some(s) = &mut self.small {
                     s.waiting = s.waiting.saturating_sub(1);
@@ -927,10 +960,10 @@ impl App {
                 }
                 return;
             }
-            Intent::Small => {
+            Intent::Small | Intent::SmallStep => {
                 if let Some(s) = &mut self.small {
                     s.waiting = s.waiting.saturating_sub(1);
-                    s.error = Some(self.lang.because(self.lang.err_confirm(), &reason));
+                    s.error = Some(self.lang.because(s.failing, &reason));
                 }
                 return;
             }
