@@ -15,7 +15,7 @@ fn program() -> PathBuf {
 }
 
 fn client() -> reqwest::Client {
-    sluice_http::build_page_client(&ProxySetting::None, true).unwrap()
+    sluice_http::build_page_client(&ProxySetting::None, true, &[]).unwrap()
 }
 
 fn package(code: &str) -> Package {
@@ -332,7 +332,10 @@ async fn installing_approves_exactly_what_was_shown() {
     // The folder changing does not change what runs.
     write(source.path(), "throw 1", "2.0.0");
     let url = "http://127.0.0.1/x";
-    let tried = registry.resolve(&client, url).await.unwrap();
+    let tried = registry
+        .resolve(&ProxySetting::None, true, url)
+        .await
+        .unwrap();
     assert!(matches!(tried, Tried::Found(Some(f)) if f.files[0].request.url == url));
     let next = registry.inspect(&client, &from).await.unwrap();
     assert_eq!(next.installed.as_deref(), Some("1.0.0"));
@@ -341,7 +344,10 @@ async fn installing_approves_exactly_what_was_shown() {
     registry
         .change(&seen.id, PluginChange::Enabled { on: false })
         .unwrap();
-    let tried = registry.resolve(&client, url).await.unwrap();
+    let tried = registry
+        .resolve(&ProxySetting::None, true, url)
+        .await
+        .unwrap();
     assert!(matches!(tried, Tried::Found(None)));
     registry.remove(&seen.id).unwrap();
     assert!(registry.list().is_empty() && registry.remove(&seen.id).is_err());
@@ -382,7 +388,11 @@ async fn settings_and_approvals_outlive_a_restart_and_an_update() {
     registry.install(&seen.id, &seen.digest).unwrap();
 
     let url = "http://127.0.0.1/x";
-    let Tried::NeedsSites { id, sites, .. } = registry.resolve(&client, url).await.unwrap() else {
+    let Tried::NeedsSites { id, sites, .. } = registry
+        .resolve(&ProxySetting::None, true, url)
+        .await
+        .unwrap()
+    else {
         panic!("it was let through");
     };
     assert_eq!(sites, ["localhost"]);
@@ -422,7 +432,11 @@ async fn settings_and_approvals_outlive_a_restart_and_an_update() {
         "shown again before updating"
     );
     registry.install(&next.id, &next.digest).unwrap();
-    let Tried::Found(Some(found)) = registry.resolve(&client, url).await.unwrap() else {
+    let Tried::Found(Some(found)) = registry
+        .resolve(&ProxySetting::None, true, url)
+        .await
+        .unwrap()
+    else {
         panic!("the approval was lost");
     };
     assert_eq!(found.files[0].name, "SECRETyes");
@@ -431,7 +445,10 @@ async fn settings_and_approvals_outlive_a_restart_and_an_update() {
         site: "localhost".into(),
     };
     registry.change(&id, forbid).unwrap();
-    let tried = registry.resolve(&client, url).await.unwrap();
+    let tried = registry
+        .resolve(&ProxySetting::None, true, url)
+        .await
+        .unwrap();
     assert!(matches!(tried, Tried::NeedsSites { .. }));
 
     std::fs::write(dir.join("broken.json"), "{").unwrap();

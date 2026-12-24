@@ -9,7 +9,7 @@
 **权限**
 - 安装时允许两类网站：`match.urls` 里的，和 `permissions.sites` 里的（后者是 Sluice 增加的，Gopeed 会忽略）。
 - 要访问其他网站时，Sluice 会停下来问你。可以随时在插件页收回。
-- `*` 不包括本机和局域网，这些地址必须逐个写明。域名解析到内网地址的情况目前不会拦截。
+- `*` 不包括本机和局域网，这些地址必须逐个写明。域名解析到这些地址时同样会停下来问你；经过代理时由代理解析域名，这一项不起作用。
 - 脚本在单独的进程里运行：不能读写文件、不能启动程序、最多用 256 MB 内存和 60 秒。
 - 登录信息和插件保存的数据用 Windows 账户加密，窗口、命令行和 MCP 都读不到登录信息。
 
@@ -28,7 +28,7 @@ A plugin turns the link of a page into files that can be downloaded. The format 
 **Permissions**
 - Installing allows the sites in `match.urls` and those in `permissions.sites` (the latter is Sluice's own addition; Gopeed ignores it).
 - For any other site Sluice stops and asks. You can take that back on the plugin page.
-- `*` does not include this computer or the home network; those addresses have to be named one by one. A public name that resolves to a local address is not caught yet.
+- `*` does not include this computer or the home network; those addresses have to be named one by one. A public name that leads to such an address is stopped and asked about as well; through a proxy, the proxy looks names up and this check does not apply.
 - Scripts run in a process of their own: no files, no programs, at most 256 MB of memory and 60 seconds.
 - Sign-ins and whatever a plugin stores are encrypted for your Windows account. The window, the command line and MCP cannot read sign-ins.
 

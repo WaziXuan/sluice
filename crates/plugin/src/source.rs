@@ -110,7 +110,7 @@ mod tests {
         "match":{"urls":["*://example.com/*"]},"entry":"dist/index.js"}]}"#;
 
     fn client() -> Client {
-        sluice_http::build_page_client(&sluice_core::ProxySetting::None, true).unwrap()
+        sluice_http::build_page_client(&sluice_core::ProxySetting::None, true, &[]).unwrap()
     }
 
     #[test]

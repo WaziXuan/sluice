@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sluice_core::protocol::PluginChange;
-use sluice_core::{Error, ErrorKind, PluginView, Resolved, Result};
+use sluice_core::{Error, ErrorKind, PluginView, ProxySetting, Resolved, Result};
 use tokio::sync::Semaphore;
 
 use crate::manifest::{Manifest, Package, bad, hex};
@@ -308,7 +308,7 @@ impl Registry {
     }
 
     /// Runs the first enabled plugin that handles this link.
-    pub async fn resolve(&self, client: &Client, url: &str) -> Result<Tried> {
+    pub async fn resolve(&self, proxy: &ProxySetting, fallback: bool, url: &str) -> Result<Tried> {
         // A sign-in typed into the address is not the plugin's business.
         let mut clean = url::Url::parse(url).map_err(|_| bad("链接无效"))?;
         let _ = clean.set_username("");
@@ -327,13 +327,17 @@ impl Registry {
         let Some(plugin) = pick(&lock(&self.plugins)) else {
             return Ok(Tried::Found(None));
         };
+        let sites = plugin.sites();
+        // One for each run: an open connection to a site one plugin may reach must not
+        // serve another.
+        let client = sluice_http::build_page_client(proxy, fallback, &sites)?;
         let _turn = self.running.acquire().await;
         let run = run::resolve(run::Job {
             program: &self.program,
-            client,
+            client: &client,
             package: &plugin.saved.package,
             manifest: &plugin.manifest,
-            sites: &plugin.sites(),
+            sites: &sites,
             settings: plugin.private.settings.clone(),
             storage: plugin.private.storage.clone(),
             url,

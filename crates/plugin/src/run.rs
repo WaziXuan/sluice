@@ -318,6 +318,10 @@ async fn fetch(job: &Job<'_>, ask: Ask) -> std::result::Result<Value, Stopped> {
             request = request.body(body.clone());
         }
         let response = request.send().await.map_err(|e| {
+            if sluice_http::led_home(&e) {
+                // The user can still approve this one name.
+                return Stopped::Refused(url.host_str().unwrap_or_default().to_string());
+            }
             Failed(if e.is_timeout() {
                 "the request timed out"
             } else {

@@ -10,6 +10,8 @@ base64 = "0.22"
 bytes.workspace = true
 futures-util.workspace = true
 httpdate = "1"
+# Comes with reqwest; tells which proxy Windows is set to.
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy-system"] }
 md-5 = "0.10"
 percent-encoding = "2"
 reqwest = { workspace = true, features = ["system-proxy"] }

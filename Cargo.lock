@@ -3035,6 +3035,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "httpdate",
+ "hyper-util",
  "md-5",
  "percent-encoding",
  "reqwest",
