@@ -336,6 +336,18 @@ pub fn can_resume(state: &TaskState) -> bool {
     matches!(state, TaskState::Paused | TaskState::Failed { .. })
 }
 
+/// Why a task waits for the network and how long still.
+pub fn retry_text(lang: Lang, t: &TaskView, now_unix: u64) -> Option<String> {
+    let retry = t.retry.as_ref()?;
+    let why = error_text(lang, &retry.error);
+    let why = why.trim_end_matches('.');
+    let secs = retry.at_unix.saturating_sub(now_unix);
+    Some(match lang {
+        Lang::Zh => format!("{why} · {secs} 秒后自动重试"),
+        Lang::En => format!("{why} · trying again in {secs} s"),
+    })
+}
+
 pub fn link_expired(state: &TaskState) -> bool {
     matches!(state, TaskState::Failed { error } if error.kind == ErrorKind::LinkExpired)
 }
@@ -476,6 +488,17 @@ pub fn error_text(lang: Lang, err: &Error) -> String {
                 "Couldn't download. Check your sign-in or paste a new link.",
             ),
         },
+        ErrorKind::NotFound if err.status.is_some() => (
+            "服务器上没有这个文件，请换一个新链接",
+            "The file is no longer on the server. Paste a new link.",
+        ),
+        ErrorKind::HttpStatus if err.status == Some(429) => (
+            "服务器说请求太多",
+            "The server says there are too many requests",
+        ),
+        ErrorKind::HttpStatus if err.server_trouble() => {
+            ("服务器暂时出错", "The server has a problem right now")
+        }
         ErrorKind::HttpStatus => (
             "无法下载：服务器返回了错误",
             "Couldn't download: the server returned an error",
@@ -633,6 +656,7 @@ mod tests {
             variants: Vec::new(),
             created_unix: created,
             finished_unix: None,
+            retry: None,
         }
     }
 
@@ -664,6 +688,24 @@ mod tests {
             .iter()
             .map(|id| id.0)
             .collect()
+    }
+
+    #[test]
+    fn a_task_waiting_for_the_network_says_why_and_how_long() {
+        let mut t = task(1, 1, TaskState::Queued);
+        assert_eq!(retry_text(Lang::Zh, &t, 100), None);
+        t.retry = Some(sluice_core::WaitingRetry {
+            at_unix: 115,
+            error: Error::new(ErrorKind::Network, "https://a.test/?k=SECRET"),
+        });
+        assert_eq!(
+            retry_text(Lang::Zh, &t, 100).unwrap(),
+            "无法连接：网络出错 · 15 秒后自动重试"
+        );
+        assert_eq!(
+            retry_text(Lang::En, &t, 200).unwrap(),
+            "Couldn't connect: network error · trying again in 0 s"
+        );
     }
 
     #[test]
@@ -969,6 +1011,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_the_server_answered_decides_the_text() {
+        let text = |kind, status| error_text(Lang::Zh, &Error::new(kind, "x").with_status(status));
+        assert!(text(ErrorKind::NotFound, 404).contains("新链接"));
+        assert!(text(ErrorKind::HttpStatus, 429).contains("请求太多"));
+        assert!(text(ErrorKind::HttpStatus, 503).contains("暂时"));
+        assert_eq!(
+            text(ErrorKind::HttpStatus, 418),
+            "无法下载：服务器返回了错误"
+        );
     }
 
     #[test]

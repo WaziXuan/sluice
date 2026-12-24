@@ -257,3 +257,44 @@ async fn http_403_does_not_claim_expired_and_failed_new_link_can_be_retried() {
         .expect("retry link works");
     assert_eq!(info.total, Some(64 * 1024));
 }
+
+/// Refused connections shrink the pool; once the server is well, it grows back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_come_back_after_the_server_refused_them() {
+    let server = start_server().await;
+    let body = pattern(48 * MIB, 7);
+    let route = |max_parallel| Route {
+        body: body.clone(),
+        bytes_per_sec: Some(150_000),
+        max_parallel,
+        headers: vec![("ETag".into(), "\"v1\"".into())],
+        ..Default::default()
+    };
+    server.set("/f.bin", route(None));
+    let url = server.url("/f.bin");
+    let engine = engine();
+    let info = probe(&engine, &url).await.expect("probe");
+    let dir = temp_dir();
+    let target = dir.path().join("f.bin");
+    server.set("/f.bin", route(Some(1)));
+    let harness = RunHarness::new();
+    let ctx = harness.context();
+    let run = tokio::spawn(async move {
+        let job = job(&url, &info, &target, 8);
+        engine.run(job, ctx).await
+    });
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(server.peak_parallel("/f.bin"), 1);
+    server.set("/f.bin", route(None));
+    let started = std::time::Instant::now();
+    while server.peak_parallel("/f.bin") < 7 {
+        assert!(
+            started.elapsed().as_secs() < 40,
+            "still {}",
+            server.peak_parallel("/f.bin")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    harness.cancel.cancel();
+    assert!(run.await.expect("join").is_err());
+}

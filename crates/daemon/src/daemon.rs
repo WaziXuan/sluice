@@ -600,6 +600,8 @@ struct WatchState {
     confirm_opened: HashSet<TaskId>,
     /// Done tasks whose notification and zone marker were already handled.
     finished_seen: HashSet<TaskId>,
+    /// Tasks that were on their way this session, so that their failure is news.
+    under_way: HashSet<TaskId>,
 }
 
 fn handle_task_event(
@@ -609,6 +611,9 @@ fn handle_task_event(
     state: &mut WatchState,
     live: &Live,
 ) {
+    if task.state.is_active() {
+        state.under_way.insert(task.id);
+    }
     match &task.state {
         TaskState::AwaitingConfirm => {
             if state.confirm_opened.insert(task.id) {
@@ -631,6 +636,17 @@ fn handle_task_event(
             } else {
                 let notify = live.notify_done.load(Ordering::SeqCst);
                 notify_finished(&task.file_name, log, notify);
+            }
+        }
+        TaskState::Failed { error } => {
+            state.confirm_opened.remove(&task.id);
+            if state.under_way.remove(&task.id) {
+                log.info(&format!("task {} failed: {:?}", task.id, error.kind));
+                if !live.progress.shows(task.id) {
+                    let notify = live.notify_done.load(Ordering::SeqCst);
+                    let body = format!("{}\n{}", task.file_name, error.message);
+                    notify_result("下载失败", body, log, notify);
+                }
             }
         }
         _ => {
@@ -656,10 +672,13 @@ fn mark_finished(path: &std::path::Path, log: &Arc<Log>) {
 /// Shows a balloon when a tray exists, notifications are on, and no full-screen
 /// program or quiet-hours state owns the desktop.
 fn notify_finished(file_name: &str, log: &Arc<Log>, notify_done: bool) {
-    if !notify_done || TRAY.get().is_none() {
+    notify_result("下载完成", format!("{file_name} 已保存"), log, notify_done);
+}
+
+fn notify_result(title: &'static str, body: String, log: &Arc<Log>, notify: bool) {
+    if !notify || TRAY.get().is_none() {
         return;
     }
-    let body = format!("{file_name} 已保存");
     let log = Arc::clone(log);
     tokio::spawn(async move {
         let state = tokio::task::spawn_blocking(notify::desktop_state)
@@ -667,7 +686,7 @@ fn notify_finished(file_name: &str, log: &Arc<Log>, notify_done: bool) {
             .ok()
             .flatten();
         if notify::should_notify(false, true, state) {
-            notify_tray("下载完成", &body);
+            notify_tray(title, &body);
         } else {
             log.info("notification suppressed: full-screen program or quiet time");
         }

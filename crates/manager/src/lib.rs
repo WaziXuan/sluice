@@ -27,6 +27,7 @@ pub mod priority;
 mod progress;
 pub mod recovery;
 mod relink;
+mod retry;
 mod runner;
 pub mod site_policy;
 mod state;

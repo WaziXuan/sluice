@@ -7,11 +7,13 @@ pub mod error;
 pub mod limiter;
 pub mod logo;
 pub mod protocol;
+pub mod regrow;
 pub mod types;
 
 pub use engine::{BoxFuture, CheckpointSink, Engine, Job, JobContext, Outcome};
 pub use error::{Error, ErrorKind, Result};
 pub use limiter::RateLimiter;
+pub use regrow::Regrow;
 pub use types::*;
 
 /// Who may talk to `sluice-host`: the unpacked extension (the `key` in

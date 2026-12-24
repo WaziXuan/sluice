@@ -41,6 +41,7 @@ pub fn sanitize_reply(reply: Reply) -> Reply {
                 task.file_name = crate::native::sanitize_name(
                     task.file_name.split(['?', '#']).next().unwrap_or_default(),
                 );
+                task.retry = None;
                 if let TaskState::Failed { error } = &mut task.state {
                     error.message = "下载失败，请在 Sluice 中查看".into();
                 }
@@ -65,6 +66,14 @@ pub fn state_label(state: &TaskState) -> &'static str {
         TaskState::Paused => "已暂停",
         TaskState::Done => "已完成",
         TaskState::Failed { .. } => "失败",
+    }
+}
+
+fn task_state(task: &TaskView) -> &'static str {
+    if task.retry.is_some() {
+        "等待网络，稍后自动重试"
+    } else {
+        state_label(&task.state)
     }
 }
 
@@ -106,7 +115,7 @@ pub fn task_line(task: &TaskView) -> String {
     format!(
         "#{}  {}  {}  {}  {}",
         task.id,
-        state_label(&task.state),
+        task_state(task),
         task.file_name,
         progress,
         safe_url(&task.url)
@@ -119,8 +128,11 @@ pub fn task_detail(task: &TaskView) -> String {
         format!("任务 #{}", task.id),
         format!("  名称：{}", task.file_name),
         format!("  类型：{}", kind_label(task.kind)),
-        format!("  状态：{}", state_label(&task.state)),
+        format!("  状态：{}", task_state(task)),
     ];
+    if let Some(retry) = &task.retry {
+        lines.push(format!("  原因：{}", retry.error.message));
+    }
     if let TaskState::Failed { error } = &task.state {
         lines.push(format!("  原因：{}", error.message));
     }

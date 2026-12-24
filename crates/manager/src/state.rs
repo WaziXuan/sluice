@@ -23,6 +23,8 @@ pub(crate) enum Transition {
     Resume,
     /// A paused or failed task got a new link that matches the old file.
     Relink,
+    /// The network went away; tried again later.
+    Wait,
     /// Probing or running failed.
     Fail { error: Error },
 }
@@ -40,6 +42,7 @@ pub(crate) fn next_state(current: &TaskState, transition: &Transition) -> Option
         (Queued | Probing | Running | Merging, Pause) => Paused,
         (Paused | Failed { .. }, Resume) => Queued,
         (Paused | Failed { .. }, Relink) => Queued,
+        (Probing | Running | Merging, Wait) => Queued,
         (Probing | Running | Merging, Fail { error }) => Failed {
             error: error.clone(),
         },
@@ -110,6 +113,7 @@ mod tests {
             Transition::Pause,
             Transition::Resume,
             Transition::Relink,
+            Transition::Wait,
             Transition::Fail {
                 error: Error::new(ErrorKind::Internal, "fail"),
             },
@@ -128,6 +132,7 @@ mod tests {
             (Queued | Probing | Running | Merging, Pause) => Paused,
             (Paused | Failed { .. }, Resume) => Queued,
             (Paused | Failed { .. }, Relink) => Queued,
+            (Probing | Running | Merging, Wait) => Queued,
             (Probing | Running | Merging, Fail { error }) => Failed {
                 error: error.clone(),
             },
@@ -151,7 +156,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(allowed, 17, "the table size changed");
+        assert_eq!(allowed, 20, "the table size changed");
     }
 
     #[test]

@@ -183,6 +183,9 @@ pub(crate) struct Task {
     /// Set while `Remove` waits for the engine to stop before cleaning up.
     pub(crate) removing: Option<bool>,
     pub(crate) relink_pending: bool,
+    pub(crate) retry: crate::retry::Retry,
+    /// It was in the list when the program started.
+    pub(crate) restored: bool,
     /// Last probe error, kept for an `AwaitingConfirm` task whose probe failed.
     pub(crate) last_probe_error: Option<Error>,
     /// Monotonic revision bumped on state, probe, or identity changes.
@@ -214,6 +217,8 @@ impl Task {
             finished_path: None,
             removing: None,
             relink_pending: false,
+            retry: Default::default(),
+            restored: false,
             last_probe_error: None,
             rev: 1,
             track: None,
@@ -391,6 +396,7 @@ impl Actor {
             record.view.state = recovered;
             record.view.bytes_per_sec = 0;
             record.view.eta_secs = None;
+            record.view.retry = None;
             record.view.pieces.clear();
             if changed {
                 record.view.finished_unix = None;
@@ -408,6 +414,7 @@ impl Actor {
             }
             task.requested_name = wish.name;
             task.name_is_title = wish.name_is_title;
+            task.restored = true;
             task.auto_dir = wish.auto_dir;
             task.name_final = !task.record.view.file_name.is_empty();
             let probe_kind = task.record.probe.as_ref().map(|p| p.kind);
@@ -553,6 +560,14 @@ impl Actor {
             next,
             TaskState::Done | TaskState::Paused | TaskState::Failed { .. }
         );
+        // Whatever the user does, or a final result, ends the series of tries.
+        if !matches!(
+            transition,
+            Transition::Start | Transition::Probed | Transition::Merge | Transition::Wait
+        ) {
+            task.retry = Default::default();
+        }
+        task.record.view.retry = None;
         task.record.view.state = next;
         task.bump_rev();
         self.relinks.on_revision_changed(id, task.rev);
@@ -570,7 +585,8 @@ impl Actor {
         Ok(())
     }
 
-    /// Puts a task in `Failed` and persists it. Also valid from `Queued`
+    /// Puts a task in `Failed` and persists it, unless waiting for the network can help.
+    /// Also valid from `Queued`
     /// (a task can fail before it ever runs, e.g. its probe failed).
     pub(crate) fn fail_task(&mut self, id: TaskId, error: Error) -> Result<()> {
         let Some(task) = self.tasks.get_mut(&id) else {
@@ -582,6 +598,9 @@ impl Actor {
         task.speed = SpeedWindow::new();
         task.record.view.bytes_per_sec = 0;
         task.record.view.eta_secs = None;
+        if self.retry_later(id, &error) {
+            return Ok(());
+        }
         let failure = self.apply_transition(id, Transition::Fail { error });
         self.persist(id);
         failure

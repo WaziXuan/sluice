@@ -208,6 +208,7 @@ fn sample_task(id: u64, state: TaskState, file_name: &str) -> TaskView {
         variants: vec![],
         created_unix: 100,
         finished_unix: None,
+        retry: None,
     }
 }
 

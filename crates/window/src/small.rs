@@ -301,6 +301,11 @@ impl App {
                         if expired {
                             main = primary_button(ui, lang.act_show_main()).clicked();
                         } else if model::can_pause(&task.state) {
+                            if task.retry.is_some()
+                                && primary_ico_button(ui, I_PLAY, lang.act_retry_now()).clicked()
+                            {
+                                send = Some(Command::Resume { id });
+                            }
                             if ico_button(ui, I_PAUSE, lang.act_pause()).clicked() {
                                 send = Some(Command::Pause { id });
                             }
@@ -348,6 +353,8 @@ impl App {
                 ui.add_space(6.0);
                 if let TaskState::Failed { error } = &task.state {
                     one_line(ui, &model::error_text(lang, error), 12.0, danger());
+                } else if let Some(text) = crate::views::waiting_retry(ui.ctx(), lang, &task) {
+                    one_line(ui, &text, 12.0, text2());
                 } else if let Some(e) = &s.error {
                     one_line(ui, e, 12.0, danger());
                 } else {

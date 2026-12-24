@@ -268,7 +268,7 @@ pub fn status_error(status: u16, safe: &str) -> Error {
         404 => ErrorKind::NotFound,
         _ => ErrorKind::HttpStatus,
     };
-    Error::new(kind, format!("无法获取 {safe}：服务器返回 HTTP {status}"))
+    Error::new(kind, format!("无法获取 {safe}：服务器返回 HTTP {status}")).with_status(status)
 }
 
 /// Maps a reqwest error without leaking the request URL's query.

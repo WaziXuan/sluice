@@ -29,6 +29,7 @@ pub struct TemporaryYield {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YieldReason {
     MakeRoomForPriority,
+    WaitsForNetwork,
 }
 
 #[derive(Debug, Default)]
@@ -163,7 +164,10 @@ impl crate::actor::Task {
             task: self.id,
             priority: self.queue_priority,
             sequence: (self.record.view.created_unix, self.id.0),
-            temporary_yield: None,
+            temporary_yield: self.retry.due.map(|_| TemporaryYield {
+                owner: self.id,
+                reason: YieldReason::WaitsForNetwork,
+            }),
         })
     }
 }

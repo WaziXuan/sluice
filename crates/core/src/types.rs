@@ -200,6 +200,13 @@ pub struct PieceView {
     pub active: bool,
 }
 
+/// A queued task that lost the network and is tried again by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingRetry {
+    pub at_unix: u64,
+    pub error: Error,
+}
+
 /// Everything the window, CLI and MCP may know about a task. Carries no headers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskView {
@@ -227,6 +234,9 @@ pub struct TaskView {
     pub variants: Vec<Variant>,
     pub created_unix: u64,
     pub finished_unix: Option<u64>,
+    /// Only while `Queued`: it waits for the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<WaitingRetry>,
 }
 
 /// Stored form of a task. The store encrypts `request` at rest.

@@ -75,6 +75,7 @@ struct Shared {
     permits: Arc<Semaphore>,
     active_limit: AtomicUsize,
     target_limit: AtomicUsize,
+    regrow: sluice_core::Regrow,
     keys: Mutex<Vec<Option<[u8; 16]>>>,
     audio_keys: Mutex<Vec<Option<[u8; 16]>>>,
     done: Mutex<DoneState>,
@@ -256,6 +257,7 @@ pub async fn run(
         permits: Arc::new(Semaphore::new(connections)),
         active_limit: AtomicUsize::new(connections),
         target_limit: AtomicUsize::new(connections),
+        regrow: sluice_core::Regrow::new(connections),
         keys: Mutex::new(vec![None; total_keys]),
         audio_keys: Mutex::new(vec![None; audio_keys]),
         done: Mutex::new(DoneState::default()),
@@ -711,6 +713,7 @@ async fn run_workers(
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                 if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                     last_checkpoint = Instant::now();
+                    recover_parallelism(shared);
                     save_checkpoint(shared, ctx, task_id, fingerprint).await;
                 }
             }
@@ -1063,6 +1066,7 @@ fn content_range_matches(value: &str, range: ByteRange) -> bool {
 
 /// 503/429: halve the target concurrency, never below one.
 fn reduce_parallelism(shared: &Arc<Shared>) {
+    shared.regrow.refused();
     let _ = shared
         .target_limit
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -1071,9 +1075,23 @@ fn reduce_parallelism(shared: &Arc<Shared>) {
         });
 }
 
+/// More again, when pieces have been arriving for a while.
+fn recover_parallelism(shared: &Arc<Shared>) {
+    let now = shared.target_limit.load(Ordering::Acquire);
+    let done = shared.shown_bytes.load(Ordering::Relaxed);
+    if let Some(more) = shared.regrow.next(now, done) {
+        apply_parallelism(shared, more);
+    }
+}
+
 /// The user chose another number of connections while the task runs.
 fn set_parallelism(shared: &Arc<Shared>, wanted: usize) {
     let wanted = wanted.clamp(1, MAX_CONNECTIONS);
+    shared.regrow.want(wanted);
+    apply_parallelism(shared, wanted);
+}
+
+fn apply_parallelism(shared: &Arc<Shared>, wanted: usize) {
     shared.target_limit.store(wanted, Ordering::Release);
     let before = shared.active_limit.fetch_max(wanted, Ordering::AcqRel);
     if wanted > before {

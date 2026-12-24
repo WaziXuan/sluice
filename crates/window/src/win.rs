@@ -446,11 +446,14 @@ pub fn local_time(_unix: u64) -> [u16; 5] {
     [1970, 1, 1, 0, 0]
 }
 
-pub fn now() -> [u16; 5] {
-    let unix = std::time::SystemTime::now()
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    local_time(unix)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn now() -> [u16; 5] {
+    local_time(now_unix())
 }
 
 #[cfg(test)]

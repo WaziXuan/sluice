@@ -146,6 +146,7 @@ mod tests {
                 variants: Vec::new(),
                 created_unix: 0,
                 finished_unix: None,
+                retry: None,
             },
             request: RequestSpec::new("https://x.test/f"),
             probe: None,

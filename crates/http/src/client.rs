@@ -182,7 +182,7 @@ pub(crate) fn map_request_error(err: &reqwest::Error) -> Error {
 
 /// Error for an HTTP status the caller cannot use.
 pub(crate) fn status_error(status: u16) -> Error {
-    match status {
+    let error = match status {
         401 => Error::new(
             ErrorKind::LinkExpired,
             "无法下载：HTTP 401，需要登录或重新验证身份",
@@ -208,7 +208,8 @@ pub(crate) fn status_error(status: u16) -> Error {
             ErrorKind::HttpStatus,
             format!("无法下载：服务器返回了 {status}"),
         ),
-    }
+    };
+    error.with_status(status)
 }
 
 pub(crate) fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {

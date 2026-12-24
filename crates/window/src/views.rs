@@ -825,6 +825,12 @@ impl App {
                         acts.push(Act::Resume(ids.to_vec()));
                     }
                 }
+                if one
+                    && t.retry.is_some()
+                    && primary_ico_button(ui, I_PLAY, lang.act_retry_now()).clicked()
+                {
+                    acts.push(Act::Resume(ids.to_vec()));
+                }
                 let label = lang.for_some(lang.act_pause(), pausable, ids.len());
                 if pausable > 0 && ico_button(ui, I_PAUSE, &label).clicked() {
                     acts.push(Act::Pause(ids.to_vec()));
@@ -909,7 +915,10 @@ impl App {
                 let text = model::error_text(lang, error);
                 facts.push(text.trim_end_matches('.').to_string());
             }
-            state => facts.push(model::status_of(state).label(lang).to_string()),
+            state => facts.push(
+                waiting_retry(ui.ctx(), lang, t)
+                    .unwrap_or_else(|| model::status_of(state).label(lang).to_string()),
+            ),
         }
         match t.total {
             Some(total) if !done => facts.push(format!(
@@ -1237,8 +1246,10 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     p.galley(egui::pos2(left, y - 10.0 - g.size().y / 2.0), g, text());
 
     let tone = tone_of(&t.state);
-    let state = crate::priority_ui::waiting_text(lang, &t.state, look.priority)
-        .map(str::to_string)
+    let state = waiting_retry(ui.ctx(), lang, t)
+        .or_else(|| {
+            crate::priority_ui::waiting_text(lang, &t.state, look.priority).map(str::to_string)
+        })
         .unwrap_or_else(|| match &t.state {
             TaskState::Failed { error } => model::error_text(lang, error),
             state => model::status_of(state).label(lang).to_string(),
@@ -1334,6 +1345,13 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     resp
 }
 
+/// The text of a task that waits for the network, counting down.
+pub fn waiting_retry(ctx: &egui::Context, lang: Lang, t: &TaskView) -> Option<String> {
+    let text = model::retry_text(lang, t, crate::win::now_unix())?;
+    crate::app::wake(ctx, 1.0);
+    Some(text)
+}
+
 /// Everything that can be done with a task, or with all the chosen ones.
 fn task_menu(
     ui: &mut Ui,
@@ -1355,6 +1373,9 @@ fn task_menu(
     };
     if one && done {
         item(ui, I_OPEN, lang.act_open(), Act::Open(t.id));
+    }
+    if one && t.retry.is_some() {
+        item(ui, I_PLAY, lang.act_retry_now(), Act::Resume(ids.clone()));
     }
     if !one || model::can_pause(&t.state) {
         item(ui, I_PAUSE, lang.act_pause(), Act::Pause(ids.clone()));

@@ -29,6 +29,9 @@ pub enum ErrorKind {
 pub struct Error {
     pub kind: ErrorKind,
     pub message: String,
+    /// What a web server answered, when that is the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
 }
 
 impl Error {
@@ -36,10 +39,19 @@ impl Error {
         Self {
             kind,
             message: message.into(),
+            status: None,
         }
+    }
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
     }
     pub fn retryable(&self) -> bool {
         matches!(self.kind, ErrorKind::Network | ErrorKind::Timeout)
+    }
+    /// The server is busy or broken for now.
+    pub fn server_trouble(&self) -> bool {
+        matches!(self.status, Some(429 | 500..=599))
     }
 }
 

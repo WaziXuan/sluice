@@ -63,6 +63,7 @@ texts! {
     only_these: "只选择这些", "Select only these";
     act_resume: "继续", "Resume";
     act_retry: "重试", "Try again";
+    act_retry_now: "立即重试", "Try now";
     act_again: "重新下载", "Download again";
     act_remove: "移除", "Remove";
     act_remove_file: "移除并删除文件…", "Remove and delete file…";

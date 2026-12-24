@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn only_the_own_signature_counts() {
         let own = include_bytes!("../tests/data/signed.sig");
-        let key = include_str!("../tests/data/signed.key").trim();
+        let key = include_str!("../tests/data/signed.public.txt").trim();
         let text = include_bytes!("../tests/data/signed.txt");
         assert!(signed(text, own, key));
         assert!(!signed(b"other", own, key));

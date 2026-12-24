@@ -128,6 +128,7 @@ fn http(id: u64, name: &str, dir: &str, state: TaskState, total: u64, done: u64)
         variants: Vec::new(),
         created_unix: 1_780_000_000 + id * 60,
         finished_unix: None,
+        retry: None,
     }
 }
 

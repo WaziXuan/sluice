@@ -52,6 +52,7 @@ fn sample_record(id: u64) -> TaskRecord {
             variants: Vec::new(),
             created_unix: 1_700_000_000,
             finished_unix: None,
+            retry: None,
         },
         request,
         probe: Some(ProbeInfo {

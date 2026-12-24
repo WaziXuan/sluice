@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use bytes::BytesMut;
 use reqwest::header::HeaderValue;
-use sluice_core::{Error, ErrorKind, RateLimiter, Result};
+use sluice_core::{Error, ErrorKind, RateLimiter, Regrow, Result};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -34,12 +34,13 @@ const STALL: Duration = Duration::from_secs(5);
 const WRITE_BATCH: usize = 128 * 1024;
 const MAX_BATCH_DELAY: Duration = Duration::from_millis(25);
 
-/// The connection budget for range requests; shrinks when the server pushes back and
-/// follows the user's choice while the download runs.
+/// The connection budget for range requests; shrinks when the server pushes back, grows
+/// again afterwards and follows the user's choice while the download runs.
 pub(crate) struct ConnectionLimiter {
     allowed: std::sync::atomic::AtomicUsize,
     active: std::sync::atomic::AtomicUsize,
     notify: Notify,
+    regrow: Regrow,
 }
 
 impl ConnectionLimiter {
@@ -48,14 +49,30 @@ impl ConnectionLimiter {
             allowed: std::sync::atomic::AtomicUsize::new(allowed.max(1)),
             active: std::sync::atomic::AtomicUsize::new(0),
             notify: Notify::new(),
+            regrow: Regrow::new(allowed.max(1)),
         }
     }
 
     /// The user changed the number of connections.
     pub(crate) fn set(&self, allowed: usize) {
+        self.regrow.want(allowed.max(1));
         self.allowed
             .store(allowed.max(1), std::sync::atomic::Ordering::Release);
         self.notify.notify_waiters();
+    }
+
+    /// Allows more connections again when data has been arriving for a while.
+    pub(crate) fn recover(&self, done: u64) {
+        use std::sync::atomic::Ordering;
+        let now = self.allowed.load(Ordering::Acquire);
+        if let Some(more) = self.regrow.next(now, done)
+            && self
+                .allowed
+                .compare_exchange(now, more, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.notify.notify_waiters();
+        }
     }
 
     /// Lowers the allowed parallelism by one, never below one. Returns `true` when
@@ -63,6 +80,7 @@ impl ConnectionLimiter {
     /// of failing the task.
     pub(crate) fn shrink(&self) -> bool {
         use std::sync::atomic::Ordering;
+        self.regrow.refused();
         let mut current = self.allowed.load(Ordering::Acquire);
         loop {
             if current <= 1 {

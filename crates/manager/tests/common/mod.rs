@@ -87,6 +87,8 @@ pub enum RunScript {
     Hang,
     Panic,
     Fail(ErrorKind),
+    /// The server answers with this status.
+    Status(u16),
     /// Publish each `done` value 10 ms apart, then succeed.
     Steps(Vec<u64>),
     /// Like `Steps` but one value every `interval_ms` milliseconds.
@@ -249,6 +251,9 @@ impl Engine for FakeEngine {
                 }
                 RunScript::Panic => panic!("fake engine panic"),
                 RunScript::Fail(kind) => Err(Error::new(kind, "fake engine failure")),
+                RunScript::Status(status) => {
+                    Err(Error::new(ErrorKind::HttpStatus, "fake status").with_status(status))
+                }
                 RunScript::Steps(values) => {
                     for value in values {
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -552,6 +557,7 @@ pub fn stored_record(
             variants: Vec::new(),
             created_unix: 1_700_000_000 + id,
             finished_unix: None,
+            retry: None,
         },
         request: RequestSpec::new(url),
         probe: Some(probe_info(TaskKind::Http)),

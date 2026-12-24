@@ -315,6 +315,7 @@ async fn run_resumable(source: Arc<Source>, job: Job, mut ctx: JobContext) -> Re
             // slow connection delivered nothing in that window; a fast connection
             // also triggers one every 16 MiB.
             _ = shared.wait_checkpoint(CHECKPOINT_INTERVAL), if !stopping => {
+                limit.recover(shared.done_total());
                 if let Err(e) = save_checkpoint(
                     &handle, &shared, job.id, &ctx.checkpoints,
                     job.probe.etag.clone(), job.probe.last_modified.clone(), Some(total),

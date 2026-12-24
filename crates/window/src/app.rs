@@ -964,7 +964,8 @@ impl App {
 
     fn pause_or_resume(&mut self, ids: &[TaskId], op: Op) {
         for &id in ids {
-            let Some(state) = self.task(id).map(|t| t.state.clone()) else {
+            let Some((state, waits)) = self.task(id).map(|t| (t.state.clone(), t.retry.is_some()))
+            else {
                 continue;
             };
             let (fits, command, after) = match op {
@@ -974,7 +975,7 @@ impl App {
                     TaskState::Paused,
                 ),
                 Op::Resume => (
-                    model::can_resume(&state),
+                    waits || model::can_resume(&state),
                     Command::Resume { id },
                     TaskState::Queued,
                 ),
@@ -990,7 +991,7 @@ impl App {
 
     fn demo_state(&mut self, id: TaskId, state: TaskState) {
         if let Some(mut t) = self.task(id).cloned() {
-            (t.state, t.bytes_per_sec, t.eta_secs) = (state, 0, None);
+            (t.state, t.bytes_per_sec, t.eta_secs, t.retry) = (state, 0, None, None);
             self.upsert(t);
         }
     }

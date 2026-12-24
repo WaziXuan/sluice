@@ -412,6 +412,7 @@ impl Actor {
         if self.shutting_down {
             return;
         }
+        self.end_waits(false);
         let now = Instant::now();
         // Forget capture dedupe entries whose window has passed.
         self.recent_captures

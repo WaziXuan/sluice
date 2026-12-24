@@ -55,6 +55,7 @@ pub fn task_view(id: u64, state: TaskState, url: &str) -> TaskView {
         variants: Vec::new(),
         created_unix: 1,
         finished_unix: None,
+        retry: None,
     }
 }
 

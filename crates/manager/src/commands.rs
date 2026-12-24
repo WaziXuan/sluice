@@ -76,6 +76,7 @@ pub(crate) fn task_view(
         variants: Vec::new(),
         created_unix: now_unix(),
         finished_unix: None,
+        retry: None,
     }
 }
 
@@ -1293,6 +1294,9 @@ impl Actor {
     }
 
     fn handle_resume(&mut self, id: TaskId) -> Result<Reply> {
+        if self.try_now(id) {
+            return self.reply_task(id);
+        }
         let Some(task) = self.tasks.get(&id) else {
             return Err(not_found(id));
         };
@@ -1496,6 +1500,7 @@ impl Actor {
             } else {
                 self.engines.stop_with(&old);
             }
+            self.end_waits(true);
         }
         self.emit(Event::Settings {
             settings: self.settings.clone(),

@@ -61,6 +61,7 @@ fn sample_task(id: u64) -> TaskView {
         variants: Vec::new(),
         created_unix: 0,
         finished_unix: None,
+        retry: None,
     }
 }
 

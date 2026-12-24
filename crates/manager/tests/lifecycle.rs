@@ -244,7 +244,7 @@ async fn relink_reports_remote_changed_and_keeps_data() {
         Some(1000),
         Some("\"a\""),
     )));
-    h.http().set_run(RunScript::Fail(ErrorKind::Network));
+    h.http().set_run(RunScript::Fail(ErrorKind::HttpStatus));
     let id = h.add("https://example.test/old").await;
     h.wait_state(id, |s| matches!(s, TaskState::Failed { .. }))
         .await;
@@ -476,7 +476,9 @@ async fn remove_without_delete_file_part_behavior_by_state() {
         .await;
     let f_part = h_failed.downloads.join("failed.bin.part");
     fs::write(&f_part, b"partial-failed").unwrap();
-    h_failed.http().set_run(RunScript::Fail(ErrorKind::Network));
+    h_failed
+        .http()
+        .set_run(RunScript::Fail(ErrorKind::HttpStatus));
     h_failed.cmd(Command::Pause { id: fid }).await;
     h_failed
         .wait_state(fid, |s| matches!(s, TaskState::Paused))
