@@ -495,3 +495,25 @@ async fn a_server_that_is_slow_for_everyone_is_not_asked_again() {
     assert!(requests <= 16, "{asked:?}");
     assert!(ends.len() >= 4);
 }
+
+#[tokio::test]
+async fn a_socks5_proxy_gets_the_name_of_the_site() {
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&kinds);
+    let address = listen(move |mut stream| {
+        let mut bytes = [0u8; 300];
+        let _ = stream.read(&mut bytes);
+        let _ = stream.write_all(&[5, 0]);
+        if stream.read(&mut bytes).is_ok_and(|n| n > 3) {
+            log.lock().unwrap().push(bytes[3]);
+        }
+    });
+    for fallback in [true, false] {
+        let url = format!("socks5://{address}");
+        let proxy = sluice_core::ProxySetting::Manual { url };
+        let client = sluice_http::build_file_client(&proxy, fallback).expect("client");
+        let _ = client.get("http://localhost:9/x").send().await;
+    }
+    // 1 and 4 would be addresses, 3 is a name.
+    assert_eq!(*kinds.lock().unwrap(), [3, 3]);
+}

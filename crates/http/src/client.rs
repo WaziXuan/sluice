@@ -12,6 +12,7 @@ use crate::local_proxy::LocalProxy;
 use crate::range::Failure;
 use crate::run::cancelled_error;
 use crate::source::HttpSource;
+use crate::system_proxy::SystemProxy;
 
 /// Generic desktop browser User-Agent; carries no machine or version details of ours.
 pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -79,13 +80,19 @@ fn finish(
         .user_agent(USER_AGENT);
     let builder = match proxy {
         ProxySetting::None => builder.no_proxy(),
-        // reqwest reads the Windows system proxy (and environment) on its own.
-        ProxySetting::System => builder,
+        // reqwest would read it only once.
+        ProxySetting::System => {
+            let system = SystemProxy::new(fallback);
+            builder.proxy(reqwest::Proxy::custom(move |url| system.proxy_for(url)))
+        }
         ProxySetting::Manual { url } => {
-            let proxy = reqwest::Proxy::all(url.as_str())
+            let address = reqwest::Url::parse(url).ok().map(names_by_proxy);
+            let proxy = address
+                .as_ref()
+                .map_or(url.as_str(), |address| address.as_str());
+            let proxy = reqwest::Proxy::all(proxy)
                 .map_err(|_| Error::new(ErrorKind::InvalidInput, "无法设置代理：代理地址无效"))?;
-            let local = reqwest::Url::parse(url)
-                .ok()
+            let local = address
                 .filter(|_| fallback)
                 .and_then(|address| Some((LocalProxy::new(url)?, address)));
             builder.proxy(match local {
@@ -99,6 +106,15 @@ fn finish(
     builder
         .build()
         .map_err(|_| Error::new(ErrorKind::Internal, "无法创建 HTTP 客户端"))
+}
+
+/// Lets a SOCKS5 proxy look up the names, as Chrome does: this computer may get wrong
+/// answers for them, and would show its DNS server what is asked for.
+pub(crate) fn names_by_proxy(mut proxy: reqwest::Url) -> reqwest::Url {
+    if proxy.scheme() == "socks5" {
+        let _ = proxy.set_scheme("socks5h");
+    }
+    proxy
 }
 
 fn redirect_policy() -> Policy {
