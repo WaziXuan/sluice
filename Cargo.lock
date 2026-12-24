@@ -2954,7 +2954,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "lexopt",
  "serde",
@@ -2969,7 +2969,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "futures-util",
  "serde",
@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-daemon"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bytes",
  "flate2",
@@ -3009,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-hls"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-http"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-ipc"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "futures-util",
  "serde",
@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-manager"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "futures-util",
  "httpdate",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-plugin"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3105,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-store"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3116,7 +3116,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-testserver"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bytes",
  "tokio",
@@ -3125,7 +3125,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-window"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "eframe",
  "rfd",
