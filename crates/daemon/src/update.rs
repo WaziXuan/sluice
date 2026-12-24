@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use crate::hand_over::{Plan, says_version};
 use crate::launcher::WindowLauncher;
 use crate::logs::Log;
-use crate::release::{Release, fetch, latest};
+use crate::release::{File, Release, fetch, latest};
 use crate::swap::{self, Settled};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -476,31 +476,46 @@ impl Updater {
             self.0.log.warn(&format!("cannot store the update: {e}"));
             UpdateProblem::NotReplaced
         };
-        let total = release.programs().map(|f| f.size).sum();
+        let mut total: u64 = release
+            .programs()
+            .map(|f| f.packed().unwrap_or(f.size))
+            .sum();
         let mut before = 0;
         self.phase(UpdatePhase::Downloading { done: 0, total });
         tokio::fs::create_dir_all(stage).await.map_err(io)?;
         for file in release.programs() {
             let place = stage.join(&file.name);
+            let mut size = file.packed().unwrap_or(file.size);
             if !tokio::fs::read(&place)
                 .await
                 .is_ok_and(|d| file.matches(&d))
             {
                 let url = format!("{source}download/v{}/{}", release.version, file.name);
-                let report = |done| {
-                    self.phase(UpdatePhase::Downloading {
-                        done: before + done,
-                        total,
-                    });
+                let report = |total| {
+                    move |done| {
+                        let done = before + done;
+                        self.phase(UpdatePhase::Downloading { done, total });
+                    }
                 };
-                let data = fetch(&url, settings, file.size, report).await?;
-                let data = data.ok_or(UpdateProblem::Unreachable)?;
+                let small = match file.packed() {
+                    Some(size) => unpacked(file, &url, settings, size, report(total)).await?,
+                    None => None,
+                };
+                let data = match small {
+                    Some(data) => data,
+                    None => {
+                        total += file.size - file.packed().unwrap_or(file.size);
+                        size = file.size;
+                        let data = fetch(&url, settings, file.size, report(total)).await?;
+                        data.ok_or(UpdateProblem::Unreachable)?
+                    }
+                };
                 if !file.matches(&data) {
                     return Err(UpdateProblem::BadFile);
                 }
                 tokio::fs::write(&place, data).await.map_err(io)?;
             }
-            before += file.size;
+            before += size;
         }
         let folder = stage.to_path_buf();
         tokio::task::spawn_blocking(move || swap::sync(&folder))
@@ -516,6 +531,25 @@ impl Updater {
         }
         Ok(())
     }
+}
+
+/// The program from its compressed file, less than half as large. `None` when that file
+/// is missing or damaged; the program itself is there as well.
+async fn unpacked(
+    file: &File,
+    url: &str,
+    settings: &Settings,
+    size: u64,
+    report: impl Fn(u64),
+) -> Result<Option<Vec<u8>>, UpdateProblem> {
+    let packed = match fetch(&format!("{url}.gz"), settings, size, report).await {
+        Ok(Some(packed)) => packed,
+        Ok(None) | Err(UpdateProblem::BadFile) => return Ok(None),
+        Err(problem) => return Err(problem),
+    };
+    let file = file.clone();
+    let data = tokio::task::spawn_blocking(move || file.unpack(&packed)).await;
+    Ok(data.ok().flatten())
 }
 
 fn now() -> u64 {

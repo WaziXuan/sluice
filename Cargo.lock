@@ -2984,6 +2984,7 @@ name = "sluice-daemon"
 version = "0.3.1"
 dependencies = [
  "bytes",
+ "flate2",
  "futures-util",
  "reqwest",
  "ring",

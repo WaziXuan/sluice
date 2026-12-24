@@ -98,14 +98,31 @@ impl Pc {
         self.server.seen().iter().filter(|s| s.path == path).count()
     }
 
-    /// Publishes version 9.9.9.
+    /// Publishes version 9.9.9 with the programs as they are.
     fn publish(&self, kind: &str) {
+        self.publish_with(kind, |_, _| None);
+    }
+
+    /// `packed` gives the compressed file of a program and the size the list says.
+    fn publish_with(&self, kind: &str, packed: impl Fn(&str, &[u8]) -> Option<(Vec<u8>, usize)>) {
         let mut files = Vec::new();
         for name in PROGRAMS {
             let data = new_program(name, kind);
-            files.push(serde_json::json!({
+            let mut file = serde_json::json!({
                 "name": name, "size": data.len(), "sha256": sha256(&data),
-            }));
+            });
+            if let Some((small, size)) = packed(name, &data) {
+                file["packed"] = size.into();
+                if !small.is_empty() {
+                    let route = Route {
+                        body: small.into(),
+                        ..Route::default()
+                    };
+                    self.server
+                        .set(&format!("/download/v{NEW}/{name}.gz"), route);
+                }
+            }
+            files.push(file);
             let route = Route {
                 body: data.into(),
                 ..Route::default()
@@ -257,6 +274,13 @@ async fn pause() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
+fn pack(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    out.write_all(data).unwrap();
+    out.finish().unwrap()
+}
+
 fn leftovers(app: &Path) -> Vec<String> {
     fs::read_dir(app)
         .expect("read")
@@ -323,6 +347,37 @@ async fn automatic_updates_replace_all_programs_and_start_the_new_version() {
     pc.first_ends().await;
     for name in PROGRAMS {
         assert!(pc.file(name) == new_program(name, "good"), "{name}");
+    }
+    pc.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_programs_are_used_and_a_bad_one_does_no_harm() {
+    // Short stand-ins do not get smaller, so the list says what makes them count.
+    let asked = |pc: &Pc, name: &str| {
+        let path = format!("/download/v{NEW}/{name}");
+        (pc.asked_for(&format!("{path}.gz")), pc.asked_for(&path))
+    };
+    let mut pc = Pc::new().await;
+    pc.publish_with("good", |name, data| match name {
+        "sluice.exe" => {
+            let small = pack(data);
+            let size = small.len();
+            Some((small, size))
+        }
+        // Not there, larger than the list says, and not a compressed file at all.
+        "sluicectl.exe" => Some((Vec::new(), 5)),
+        "sluice-host.exe" => Some((pack(data), 5)),
+        _ => Some((b"junk!".to_vec(), 5)),
+    });
+    pc.save(&pc.settings(true));
+    pc.start();
+    pc.running(NEW).await;
+    pc.first_ends().await;
+    for name in PROGRAMS {
+        assert!(pc.file(name) == new_program(name, "good"), "{name}");
+        let direct = usize::from(name != "sluice.exe");
+        assert_eq!(asked(&pc, name), (1, direct), "{name}");
     }
     pc.end().await;
 }
