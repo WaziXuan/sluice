@@ -2611,3 +2611,87 @@ async fn a_chosen_quality_is_found_again_when_the_playlist_has_new_ids() {
     let outcome = run_job(&hls, last, job_context(None)).await.expect("run");
     assert_eq!(std::fs::read(outcome.path).expect("read"), whole_video(1));
 }
+
+#[tokio::test]
+async fn missing_pieces_do_not_stop_the_others_and_are_counted() {
+    let server = TestServer::start().await;
+    let part = |index: u64| pattern(2000, 900 + index);
+    let mut list = String::from("#EXTM3U\n");
+    for index in 0..10 {
+        // Two are said to be missing, two are.
+        if index == 2 || index == 9 {
+            list.push_str("#EXT-X-GAP\n");
+        }
+        list.push_str(&format!("#EXTINF:1,\ng{index}.ts\n"));
+        if ![2, 5, 7, 9].contains(&index) {
+            server.set(&format!("/g{index}.ts"), route(part(index)));
+        }
+    }
+    list.push_str("#EXT-X-ENDLIST\n");
+    server.set("/gap.m3u8", route(list.clone()));
+    let url = server.url("/gap.m3u8");
+    let dir = tempfile::tempdir().expect("dir");
+    let job = make_job(&url, vec![], dir.path(), "g.mp4", 3, false, None, None);
+    let parts = job_context(None);
+    let sink = parts.sink.clone();
+    let error = run_job(&engine(None), job, parts).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    assert!(
+        error
+            .message
+            .starts_with(sluice_core::error::PIECES_MISSING)
+    );
+    assert!(
+        error.message.contains("4 个片段（共 10 个）"),
+        "{}",
+        error.message
+    );
+    let asked = |path: &str| server.seen().iter().filter(|r| r.path == path).count();
+    assert_eq!(
+        [asked("/g2.ts"), asked("/g5.ts"), asked("/g9.ts")],
+        [0, 2, 0]
+    );
+    let checkpoint = sink.last().expect("checkpoint");
+    assert_eq!(checkpoint["done"], serde_json::json!([0, 1, 3, 4, 6, 8]));
+
+    // Later they are there.
+    for index in [2, 5, 7, 9] {
+        server.set(&format!("/g{index}.ts"), route(part(index)));
+    }
+    server.set("/gap.m3u8", route(list.replace("#EXT-X-GAP\n", "")));
+    let job = make_job(
+        &url,
+        vec![],
+        dir.path(),
+        "g.mp4",
+        3,
+        false,
+        Some(checkpoint),
+        None,
+    );
+    let outcome = run_job(&engine(None), job, job_context(None))
+        .await
+        .expect("run");
+    let whole: Vec<u8> = (0..10).flat_map(part).collect();
+    assert_eq!(std::fs::read(outcome.path).expect("read"), whole);
+    assert_eq!(asked("/g0.ts"), 1);
+}
+
+#[tokio::test]
+async fn a_dead_link_is_given_up_soon() {
+    let server = TestServer::start().await;
+    let mut list = String::from("#EXTM3U\n");
+    for index in 0..500 {
+        list.push_str(&format!("#EXTINF:1,\nx{index}.ts\n"));
+    }
+    list.push_str("#EXT-X-ENDLIST\n");
+    server.set("/dead.m3u8", route(list));
+    let dir = tempfile::tempdir().expect("dir");
+    let url = server.url("/dead.m3u8");
+    let job = make_job(&url, vec![], dir.path(), "x.mp4", 8, false, None, None);
+    let error = run_job(&engine(None), job, job_context(None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, Some(404));
+    assert!(server.seen().len() < 100, "{}", server.seen().len());
+}

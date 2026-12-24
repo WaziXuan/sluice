@@ -23,6 +23,10 @@ pub enum ErrorKind {
     Internal,
 }
 
+/// How the message of an error begins when a server lacks pieces of a video; their number
+/// follows. The window shows it as it is.
+pub const PIECES_MISSING: &str = "无法下载完整：服务器缺少 ";
+
 /// `message` must never contain cookies, Authorization values or URL query strings.
 #[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize, PartialEq, Eq)]
 #[error("{kind:?}: {message}")]

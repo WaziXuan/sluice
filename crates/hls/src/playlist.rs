@@ -90,6 +90,8 @@ pub struct Piece {
     /// Index into `MediaPlaylist::keys`; None when not encrypted.
     pub key: Option<usize>,
     pub discontinuity: bool,
+    /// `EXT-X-GAP`: the server says that it does not have this piece.
+    pub gap: bool,
     /// Media sequence number of this piece.
     pub sequence: u64,
 }
@@ -349,6 +351,7 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist> {
     let mut current_key: Option<usize> = None;
     let mut pending_range: Option<(u64, Option<u64>)> = None;
     let mut pending_discontinuity = false;
+    let mut pending_gap = false;
     let mut endlist = false;
     let mut duration = 0.0f64;
     let mut last_range_end: HashMap<String, u64> = HashMap::new();
@@ -416,6 +419,7 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist> {
                 }
                 "EXT-X-ENDLIST" => endlist = true,
                 "EXT-X-DISCONTINUITY" => pending_discontinuity = true,
+                "EXT-X-GAP" => pending_gap = true,
                 _ => {}
             }
             continue;
@@ -461,6 +465,7 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist> {
             map: current_map,
             key: current_key,
             discontinuity: std::mem::take(&mut pending_discontinuity),
+            gap: std::mem::take(&mut pending_gap),
             sequence,
         });
         duration = 0.0;
@@ -879,6 +884,15 @@ mod tests {
         let playlist = media(body);
         assert_eq!(playlist.pieces.len(), 1);
         assert_eq!(playlist.pieces[0].uri.path(), "/media/seg.ts");
+    }
+
+    #[test]
+    fn gap_marks_one_piece() {
+        let playlist = media(
+            "#EXTM3U\n#EXTINF:1,\na.ts\n#EXT-X-GAP\n#EXTINF:1,\nb.ts\n#EXTINF:1,\nc.ts\n#EXT-X-ENDLIST\n",
+        );
+        let gaps: Vec<bool> = playlist.pieces.iter().map(|piece| piece.gap).collect();
+        assert_eq!(gaps, [false, true, false]);
     }
 
     #[test]

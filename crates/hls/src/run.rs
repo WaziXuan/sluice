@@ -42,6 +42,8 @@ const OLD_CHECKPOINT_VERSION: u32 = 2;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// With so many missing pieces and none that came in between, the link is dead.
+const MISSING_IN_A_ROW: usize = 40;
 const KEY_MAX_BYTES: usize = 4096;
 const PIECE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 
@@ -100,8 +102,16 @@ struct Shared {
     keys: Mutex<Vec<Option<[u8; 16]>>>,
     audio_keys: Mutex<Vec<Option<[u8; 16]>>>,
     done: Mutex<DoneState>,
+    missing: Mutex<Missing>,
     /// Bytes stored for the progress bar, including pieces from before resume.
     shown_bytes: AtomicU64,
+}
+
+/// Pieces that the server did not have.
+#[derive(Default)]
+struct Missing {
+    pieces: Vec<usize>,
+    in_a_row: usize,
 }
 
 #[derive(Default)]
@@ -309,6 +319,7 @@ pub async fn run(
         keys: Mutex::new(vec![None; total_keys]),
         audio_keys: Mutex::new(vec![None; audio_keys]),
         done: Mutex::new(DoneState::default()),
+        missing: Mutex::new(Missing::default()),
         shown_bytes: AtomicU64::new(0),
     });
 
@@ -869,6 +880,8 @@ async fn save_checkpoint(
 // ---------------------------------------------------------------------------
 // Workers
 
+/// Downloads everything that is not there yet. Pieces the server does not have are left
+/// out at first, so that the others are kept, and asked for once more at the end.
 async fn run_workers(
     shared: &Arc<Shared>,
     ctx: &JobContext,
@@ -877,16 +890,45 @@ async fn run_workers(
 ) -> Result<()> {
     let queue: Vec<usize> = {
         let done = shared.done.lock().await;
-        (0..shared.count())
-            .filter(|index| !done.pieces.contains_key(&(*index as u32)))
-            .collect()
+        let wanted = |index: &usize| {
+            !done.pieces.contains_key(&(*index as u32))
+                && shared.piece(*index).is_ok_and(|piece| !piece.gap)
+        };
+        (0..shared.count()).filter(wanted).collect()
     };
+    run_queue(shared, ctx, task_id, identity, queue).await?;
+    let missing = std::mem::take(&mut *shared.missing.lock().await).pieces;
+    if !missing.is_empty() {
+        sleep_or_cancel(&shared.cancel, Duration::from_secs(1)).await?;
+        run_queue(shared, ctx, task_id, identity, missing).await?;
+    }
+    let total = shared.count();
+    let missing = total - shared.done.lock().await.pieces.len();
+    if missing > 0 {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            format!(
+                "{}{missing} 个片段（共 {total} 个），其余的已经下载好",
+                sluice_core::error::PIECES_MISSING
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn run_queue(
+    shared: &Arc<Shared>,
+    ctx: &JobContext,
+    task_id: TaskId,
+    identity: &Identity,
+    queue: Vec<usize>,
+) -> Result<()> {
     if queue.is_empty() {
         return Ok(());
     }
-    let queue = Arc::new(Mutex::new(queue.into_iter()));
     // As many workers as the user could ever ask for; `permits` decides how many work.
-    let workers = shared.count().min(MAX_CONNECTIONS);
+    let workers = queue.len().min(MAX_CONNECTIONS);
+    let queue = Arc::new(Mutex::new(queue.into_iter()));
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..workers {
         let shared = Arc::clone(shared);
@@ -998,7 +1040,10 @@ async fn download_piece(shared: &Arc<Shared>, index: usize) -> Result<()> {
     let audio = shared.is_audio(index);
     let piece = shared.piece(index)?.clone();
     let playlist = shared.playlist_for(index)?;
-    let mut raw = fetch_piece(shared, &piece.uri, piece.byte_range, "片段").await?;
+    let mut raw = match fetch_piece(shared, &piece.uri, piece.byte_range, "片段").await {
+        Err(e) if matches!(e.status, Some(404 | 410)) => return miss(shared, index, e).await,
+        fetched => fetched?,
+    };
     if let Some(key_index) = piece.key {
         let key = ensure_key(shared, playlist, audio, key_index).await?;
         let iv = playlist.keys[key_index]
@@ -1012,6 +1057,21 @@ async fn download_piece(shared: &Arc<Shared>, index: usize) -> Result<()> {
     if done.pieces.insert(index as u32, length).is_none() {
         done.bytes += length;
         shared.shown_bytes.store(done.bytes, Ordering::Relaxed);
+    }
+    drop(done);
+    shared.missing.lock().await.in_a_row = 0;
+    Ok(())
+}
+
+/// Notes a missing piece. An error when there is no use in going on.
+async fn miss(shared: &Arc<Shared>, index: usize, error: Error) -> Result<()> {
+    let nothing_yet = shared.done.lock().await.pieces.is_empty();
+    let mut missing = shared.missing.lock().await;
+    missing.pieces.push(index);
+    missing.in_a_row += 1;
+    let all = nothing_yet && missing.pieces.len() == shared.count();
+    if all || missing.in_a_row >= MISSING_IN_A_ROW {
+        return Err(error);
     }
     Ok(())
 }
