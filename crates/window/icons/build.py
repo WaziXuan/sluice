@@ -154,6 +154,11 @@ def glyph(shapes):
     return out + b"\0" * (-len(out) % 4)
 
 
+def left(g):
+    """Where the outline begins. Without it the symbol is drawn from the very left of its place."""
+    return struct.unpack_from(">h", g, 2)[0] if g else 0
+
+
 def font(icons):
     names = list(icons)
     glyphs = [b""] + [glyph(contours(icons[n])) for n in names]
@@ -189,7 +194,7 @@ def font(icons):
             0, 8, 2, 1, 0,
         ),
         b"hhea": struct.pack(">IhhhHhhhhhhhhhhhH", 0x10000, up, down, 0, EM, 0, 0, EM, 1, *[0] * 7, n),
-        b"hmtx": struct.pack(">Hh", EM, 0) * n,
+        b"hmtx": b"".join(struct.pack(">Hh", EM, left(g)) for g in glyphs),
         b"loca": struct.pack(f">{n + 1}I", *loca),
         b"maxp": struct.pack(">IHHHHHHHHHHHHHH", 0x10000, n, points, most, 0, 0, 2, *[0] * 8),
         b"name": struct.pack(">HHH", 0, len(names16), 6 + len(records)) + records + text,
