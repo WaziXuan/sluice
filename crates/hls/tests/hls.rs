@@ -1996,7 +1996,8 @@ async fn ffmpeg_receives_only_local_paths_and_whitelists_file_protocol() {
     );
     let args = std::fs::read_to_string(&record).expect("recorded args");
     assert!(args.contains("-protocol_whitelist"), "{args}");
-    assert!(args.contains("file,pipe"), "{args}");
+    assert!(args.contains("-protocol_whitelist file -"), "{args}");
+    assert!(args.contains("-format_whitelist"), "{args}");
     assert!(args.contains("-c copy"), "{args}");
     assert!(args.contains("-movflags +faststart"), "{args}");
     assert!(
@@ -2260,4 +2261,88 @@ async fn playlist_change_after_relink_preflight_preserves_checkpointed_pieces() 
         b"saved"
     );
     assert_eq!(server.seen().len(), 1);
+}
+
+/// True when a file below `dir` holds media data of `secret`.
+fn holds(dir: &std::path::Path, secret: &[u8]) -> bool {
+    // Past the encoder settings, which every test video has, and before the index.
+    let middle = &secret[secret.len() / 2..secret.len() * 3 / 4];
+    let samples: Vec<&[u8]> = middle.chunks_exact(24).step_by(7).collect();
+    std::fs::read_dir(dir).expect("dir").flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            return holds(&path, secret);
+        }
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let found: std::collections::HashSet<&[u8]> = bytes.windows(24).collect();
+        samples.iter().any(|sample| found.contains(sample))
+    })
+}
+
+#[tokio::test]
+async fn a_piece_that_is_a_playlist_opens_no_other_file() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let media = media_dir();
+    let secret = media.path().join("canary.mp4");
+    let made = std::process::Command::new(&ffmpeg)
+        .args("-v error -f lavfi -i mandelbrot=size=160x120:rate=10 -f lavfi -i anoisesrc -t 3 -c:v libx264 -c:a aac".split(' '))
+        .arg(&secret)
+        .status()
+        .expect("ffmpeg");
+    assert!(made.success());
+    let canary = std::fs::read(&secret).expect("canary");
+    assert!(holds(media.path(), &canary));
+    let (segments, _) = generate_ts_media(&ffmpeg, media.path()).expect("media");
+    let file = secret.to_string_lossy().replace('\\', "/");
+    let mpd = format!(
+        "<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" \
+        mediaPresentationDuration=\"PT3S\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\"><Period>\
+        <AdaptationSet mimeType=\"video/mp4\"><Representation id=\"1\" bandwidth=\"1000\">\
+        <BaseURL>file:{file}</BaseURL></Representation></AdaptationSet></Period></MPD>"
+    );
+    let hls = format!("#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\n{file}\n#EXT-X-ENDLIST\n");
+    let tagged = format!("ID3\u{4}\0\0\0\0\0\u{4}abcd{hls}");
+    let concat = format!("ffconcat version 1.0\nfile '{file}'\n");
+    let server = TestServer::start().await;
+    server.set("/good.ts", route(segments[0].1.clone()));
+    let head = "#EXTM3U\n#EXT-X-TARGETDURATION:3\n";
+    let good = "#EXTINF:2,\ngood.ts\n";
+    let bad = "#EXTINF:2,\nbad.ts\n";
+    let end = "#EXT-X-ENDLIST\n";
+    let master = |video, audio| {
+        format!(
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"A\",DEFAULT=YES,URI=\"{audio}\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\n{video}\n"
+        )
+    };
+    let map = "#EXT-X-MAP:URI=\"bad.ts\"\n";
+    for (path, body) in [
+        ("/good.m3u8", format!("{head}{good}{end}")),
+        ("/bad.m3u8", format!("{head}{bad}{end}")),
+        (
+            "/late.m3u8",
+            format!("{head}{good}#EXT-X-DISCONTINUITY\n{bad}{end}"),
+        ),
+        ("/map.m3u8", format!("{head}{map}{good}{end}")),
+        ("/both.m3u8", format!("{head}{map}{bad}{end}")),
+        ("/video.m3u8", master("bad.m3u8", "good.m3u8")),
+        ("/audio.m3u8", master("good.m3u8", "bad.m3u8")),
+    ] {
+        server.set(path, route(body));
+    }
+    for piece in [mpd, hls, tagged, concat] {
+        server.set("/bad.ts", route(piece.clone().into_bytes()));
+        for list in ["bad", "late", "map", "both", "video", "audio"] {
+            for sound_only in [false, true] {
+                let dir = tempfile::tempdir().expect("dir");
+                let url = server.url(&format!("/{list}.m3u8"));
+                let mut job = make_job(&url, vec![], dir.path(), "v.mp4", 2, true, None, None);
+                job.request.sound = sound_only.then_some(sluice_core::Sound::Only);
+                let _ = run_job(&engine(Some(ffmpeg.clone())), job, job_context(None)).await;
+                assert!(!holds(dir.path(), &canary), "{list} {sound_only} {piece}");
+            }
+        }
+    }
 }

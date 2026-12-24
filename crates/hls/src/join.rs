@@ -8,7 +8,7 @@ use std::{
 };
 
 use sluice_core::{Error, ErrorKind, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -180,29 +180,17 @@ pub(crate) async fn join_audio_only(
             "无法保存仅音频：此音轨格式需要 ffmpeg 抽取或封装",
         )
     })?;
-    let input = write_local_playlist(part_dir, "extract_audio.m3u8", &audio, None).await?;
+    let list = write_local_playlist(part_dir, "extract_audio.m3u8", &audio, None).await?;
     let file = part_dir.join("extract-audio.out");
     match tokio::fs::remove_file(&file).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(Error::new(ErrorKind::Io, "无法清理上次的仅音频临时文件")),
     }
-    let args = vec![
-        "-nostdin".into(),
-        "-y".into(),
-        "-protocol_whitelist".into(),
-        "file,pipe".into(),
-        "-i".into(),
-        input.to_string_lossy().into_owned(),
-        "-map".into(),
-        "0:a:0".into(),
-        "-vn".into(),
-        "-c:a".into(),
-        "copy".into(),
-        "-f".into(),
-        "matroska".into(),
-        file.to_string_lossy().into_owned(),
-    ];
+    let mut args = quiet_args();
+    input(&mut args, PIECE_FORMATS, &list);
+    args.extend(["-map", "0:a:0", "-vn", "-c:a", "copy", "-f", "matroska"].map(String::from));
+    args.push(file.to_string_lossy().into_owned());
     run_ffmpeg(ffmpeg, &args, part_dir, cancel).await?;
     if !output_ready(&file).await {
         return Err(Error::new(
@@ -269,14 +257,22 @@ async fn concat_inner(files: &[PathBuf], tmp: &Path, cancel: &CancellationToken)
 
 /// Formats a downloaded file may turn out to be. Never a playlist: that could name
 /// other files of this computer.
-const FILE_FORMATS: &str = "mov,matroska,webm,mpegts,mpeg,avi,flv,asf,mp3,aac,ogg,flac,wav";
+const FILE_FORMATS: &str = "mov,matroska,webm,mpegts,mpeg,avi,flv,asf,mp3,aac,ac3,eac3,ogg,flac,wav";
+
+/// What a playlist of our own may lead to.
+const PIECE_FORMATS: &str = "hls,mpegts,mov,aac,mp3,ac3,eac3";
 
 fn file_input(args: &mut Vec<String>, file: &Path) {
+    input(args, FILE_FORMATS, file);
+}
+
+/// Every input goes through here: ffmpeg opens local files only, in known formats.
+fn input(args: &mut Vec<String>, formats: &str, file: &Path) {
     let limits = [
         "-protocol_whitelist",
         "file",
         "-format_whitelist",
-        FILE_FORMATS,
+        formats,
         "-i",
     ];
     args.extend(limits.map(String::from));
@@ -296,9 +292,7 @@ async fn copy_streams(
     let file = part_dir.join("sound.out");
     let mut problem = String::new();
     for (format, ext) in outputs {
-        let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
-            .map(String::from)
-            .into();
+        let mut args = quiet_args();
         for input in inputs {
             file_input(&mut args, input);
         }
@@ -370,25 +364,18 @@ pub async fn take_sound(
     })
 }
 
-fn remux_args(input: &Path, output: &Path, format: &str) -> Vec<String> {
-    vec![
-        "-nostdin".into(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-y".into(),
-        "-protocol_whitelist".into(),
-        "file,pipe".into(),
-        "-i".into(),
-        input.to_string_lossy().into_owned(),
-        "-c".into(),
-        "copy".into(),
-        "-movflags".into(),
-        "+faststart".into(),
-        "-f".into(),
-        format.into(),
-        output.to_string_lossy().into_owned(),
-    ]
+fn quiet_args() -> Vec<String> {
+    ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+        .map(String::from)
+        .into()
+}
+
+fn remux_args(joined: &Path, output: &Path, format: &str) -> Vec<String> {
+    let mut args = quiet_args();
+    file_input(&mut args, joined);
+    args.extend(["-c", "copy", "-movflags", "+faststart", "-f", format].map(String::from));
+    args.push(output.to_string_lossy().into_owned());
+    args
 }
 
 async fn join_with_ffmpeg(
@@ -400,17 +387,8 @@ async fn join_with_ffmpeg(
     cancel: &CancellationToken,
 ) -> Result<Produced> {
     let video_list = write_local_playlist(part_dir, "local_video.m3u8", video, None).await?;
-    let mut args: Vec<String> = vec![
-        "-nostdin".into(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-y".into(),
-    ];
-    args.push("-protocol_whitelist".into());
-    args.push("file,pipe".into());
-    args.push("-i".into());
-    args.push(video_list.to_string_lossy().into_owned());
+    let mut args = quiet_args();
+    input(&mut args, PIECE_FORMATS, &video_list);
     if let Some(audio) = audio {
         let extension = if audio.is_fmp4 {
             None
@@ -424,10 +402,7 @@ async fn join_with_ffmpeg(
         };
         let audio_list =
             write_local_playlist(part_dir, "local_audio.m3u8", audio, extension).await?;
-        args.push("-protocol_whitelist".into());
-        args.push("file,pipe".into());
-        args.push("-i".into());
-        args.push(audio_list.to_string_lossy().into_owned());
+        input(&mut args, PIECE_FORMATS, &audio_list);
         args.push("-map".into());
         args.push("0:v:0".into());
         args.push("-map".into());
@@ -528,8 +503,53 @@ async fn write_local_playlist(
     Ok(path)
 }
 
+/// A piece that is itself a playlist could name other files of this computer. The list
+/// of formats has to allow our own playlist, and older versions of ffmpeg open one
+/// inside another, so these are found here.
+async fn is_playlist(piece: &Path) -> Result<bool> {
+    let read_error = |e| Error::new(ErrorKind::Io, format!("无法读取片段：{e}"));
+    let mut file = tokio::fs::File::open(piece).await.map_err(read_error)?;
+    let mut head = [0; 10];
+    // ffmpeg looks behind any number of ID3 tags.
+    loop {
+        let mut got = 0;
+        while got < head.len() {
+            match file.read(&mut head[got..]).await.map_err(read_error)? {
+                0 => break,
+                n => got += n,
+            }
+        }
+        let Some(tag) = id3_length(&head[..got]) else {
+            return Ok(head[..got].starts_with(b"#EXTM3U"));
+        };
+        file.seek(SeekFrom::Current(tag as i64 - head.len() as i64))
+            .await
+            .map_err(read_error)?;
+    }
+}
+
+/// The length of the ID3 tag that starts here.
+fn id3_length(head: &[u8]) -> Option<usize> {
+    let [b'I', b'D', b'3', version, revision, flags, size @ ..] = head else {
+        return None;
+    };
+    let size: &[u8; 4] = size.get(..4)?.try_into().ok()?;
+    if *version == 0xff || *revision == 0xff || size.iter().any(|b| b & 0x80 != 0) {
+        return None;
+    }
+    let size = size.iter().fold(0, |sum, b| sum << 7 | usize::from(*b));
+    let footer = if flags & 0x10 == 0 { 0 } else { 10 };
+    Some(10 + size + footer)
+}
+
 /// Creates (or replaces) a hard link with a known extension next to `src`.
 async fn link_local(part_dir: &Path, src: &Path, link_name: &str) -> Result<PathBuf> {
+    if is_playlist(src).await? {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "无法合并：下载到的片段不是视频或音频",
+        ));
+    }
     let link = part_dir.join(link_name);
     let _ = tokio::fs::remove_file(&link).await;
     match tokio::fs::hard_link(src, &link).await {
