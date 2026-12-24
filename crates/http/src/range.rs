@@ -36,8 +36,9 @@ pub(crate) enum Failure {
 /// A connection that delivers nothing for this long is replaced, if other connections
 /// have run out of work: one stuck piece must not hold up a finished file.
 const STALL: Duration = Duration::from_secs(5);
-// Keep each batch smaller than the smallest possible half of a split piece.
 const WRITE_BATCH: usize = 128 * 1024;
+/// Far apart, small writes keep a hard disk busy with moving its head.
+const MAX_WRITE_BATCH: usize = 1024 * 1024;
 const MAX_BATCH_DELAY: Duration = Duration::from_millis(25);
 /// So long may every connection be refused after some have worked: a server can count one
 /// that has just ended for a moment longer.
@@ -312,6 +313,7 @@ pub(crate) async fn attempt_range(
         // A writer acknowledgement also updates the segment map and progress
         // watch. Amortize that handoff across small HTTP/TLS reads. Keep the
         // original per-read rate limit and commit partial data before retrying.
+        let batch = batch_size(current_end - pos);
         let mut ended = None;
         let deadline = tokio::time::Instant::now() + MAX_BATCH_DELAY;
         let piece_bytes = loop {
@@ -345,14 +347,14 @@ pub(crate) async fn attempt_range(
                 _ = ctx.limiter.acquire(take as u64) => {}
             }
             let last = take as u64 == remaining;
-            if pending.is_empty() && (take >= WRITE_BATCH || last) {
+            if pending.is_empty() && (take >= batch || last) {
                 break bytes.slice(..take);
             }
             if pending.is_empty() {
                 pending.reserve(WRITE_BATCH);
             }
             pending.extend_from_slice(&bytes[..take]);
-            if pending.len() >= WRITE_BATCH || last {
+            if pending.len() >= batch || last {
                 break pending.split().freeze();
             }
         };
@@ -411,11 +413,32 @@ pub(crate) fn classify_write_error(err: Error) -> Failure {
     }
 }
 
+/// How much to collect for one write when `left` bytes of the piece are missing. Well
+/// under half of them, as another worker can take the second half at any time.
+fn batch_size(left: u64) -> usize {
+    (left / 4).clamp(WRITE_BATCH as u64, MAX_WRITE_BATCH as u64) as usize
+}
+
 /// Returns `true` when cancelled while sleeping.
 pub(crate) async fn sleep_or_cancel(duration: Duration, cancel: &CancellationToken) -> bool {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => true,
         _ = tokio::time::sleep(duration) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_never_reaches_into_the_half_somebody_may_take() {
+        assert_eq!(batch_size(1 << 30), MAX_WRITE_BATCH);
+        assert_eq!(batch_size(1), WRITE_BATCH);
+        // The smallest piece that is still split.
+        for left in [512 * 1024, 2 << 20, 3 << 20, 1 << 30] {
+            assert!((batch_size(left) as u64) < left / 2, "{left}");
+        }
     }
 }
