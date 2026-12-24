@@ -2,6 +2,7 @@
 //! Messages never include cookies, Authorization values or URL query strings.
 
 use std::{
+    io::Read,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -12,6 +13,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use sluice_core::{Error, ErrorKind, RequestSpec, Result};
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+use crate::playlist::MAX_PLAYLIST_BYTES;
 
 /// Generic desktop browser UA; carries no information about this machine.
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -28,6 +31,7 @@ pub struct Fetched {
     pub content_type: Option<String>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    encoding: Option<String>,
 }
 
 struct AttemptFail {
@@ -300,6 +304,46 @@ pub async fn fetch_bytes(
     .await
 }
 
+/// Fetches a playlist. Some servers store and send them compressed, asked or not.
+pub async fn fetch_playlist(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &[(String, String)],
+    cancel: Option<&CancellationToken>,
+) -> Result<Fetched> {
+    let what = "播放列表";
+    let mut fetched = fetch_bytes(client, url, headers, MAX_PLAYLIST_BYTES, what, cancel).await?;
+    let encoding = fetched.encoding.as_deref().unwrap_or_default().trim();
+    if let Some(body) = unpack(&fetched.body, encoding)? {
+        fetched.body = body;
+    }
+    Ok(fetched)
+}
+
+/// The content of a compressed playlist; `None` when it is not compressed. A few bytes
+/// can unpack to gigabytes, so the limit holds for the result too.
+fn unpack(body: &[u8], encoding: &str) -> Result<Option<Vec<u8>>> {
+    let limit = MAX_PLAYLIST_BYTES as u64 + 1;
+    let mut out = Vec::new();
+    let read = if body.starts_with(&[0x1f, 0x8b]) {
+        let unpacked = flate2::read::MultiGzDecoder::new(body);
+        unpacked.take(limit).read_to_end(&mut out)
+    } else if encoding.eq_ignore_ascii_case("br") && !body.starts_with(b"#EXTM3U") {
+        let unpacked = brotli_decompressor::Decompressor::new(body, 4096);
+        unpacked.take(limit).read_to_end(&mut out)
+    } else {
+        return Ok(None);
+    };
+    let problem = if read.is_err() {
+        "无法读取播放列表：压缩的内容已损坏"
+    } else if out.len() > MAX_PLAYLIST_BYTES {
+        "无法读取播放列表：内容超过大小上限"
+    } else {
+        return Ok(Some(out));
+    };
+    Err(Error::new(ErrorKind::InvalidInput, problem))
+}
+
 /// The size of what is at `url`, as the server says it.
 pub async fn remote_size(
     client: &reqwest::Client,
@@ -409,6 +453,7 @@ async fn fetch_once(
     let content_type = header_string(resp.headers(), "content-type");
     let etag = header_string(resp.headers(), "etag");
     let last_modified = header_string(resp.headers(), "last-modified");
+    let encoding = header_string(resp.headers(), "content-encoding");
     let mut body = Vec::new();
     let mut stream = resp.bytes_stream();
     loop {
@@ -443,6 +488,7 @@ async fn fetch_once(
         content_type,
         etag,
         last_modified,
+        encoding,
     })
 }
 
@@ -583,6 +629,28 @@ mod tests {
             safe_url_of(&parse("http://host/a.ts?token=secret")),
             "http://host/a.ts"
         );
+    }
+
+    #[test]
+    fn compressed_playlists_are_unpacked_within_the_limit() {
+        use std::io::Write;
+        let gzip = |data: &[u8]| {
+            let mut out = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            out.write_all(data).unwrap();
+            out.finish().unwrap()
+        };
+        let list = b"#EXTM3U\n";
+        assert_eq!(unpack(&gzip(list), "gzip"), Ok(Some(list.to_vec())));
+        assert_eq!(unpack(&gzip(list), ""), Ok(Some(list.to_vec())));
+        assert_eq!(unpack(list, "gzip"), Ok(None));
+        assert_eq!(unpack(list, "br"), Ok(None));
+        // An uncompressed block of brotli: 8 bytes, then the end.
+        let brotli = [b"\x8b\x03\x80".as_slice(), list, b"\x03"].concat();
+        assert_eq!(unpack(&brotli, "br"), Ok(Some(list.to_vec())));
+        assert!(unpack(&brotli[..6], "br").is_err());
+        let bomb = gzip(&vec![b'#'; MAX_PLAYLIST_BYTES + 1]);
+        assert!(bomb.len() < 100_000);
+        assert!(unpack(&bomb, "gzip").is_err());
     }
 
     #[test]

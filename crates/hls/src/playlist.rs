@@ -66,7 +66,7 @@ impl MasterPlaylist {
     #[cfg(test)]
     pub fn audio_playlist_uri(&self, variant: &MasterVariant) -> Option<Url> {
         let track = crate::tracks::automatic_audio(self, variant).ok()?;
-        crate::tracks::external_audio(track, variant).ok()?.cloned()
+        crate::tracks::external_audio(track, variant).cloned()
     }
 }
 
@@ -218,7 +218,8 @@ fn track_master_rejects_malformed_bindings_and_resolves_quoted_values() {
     };
     let normal = "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio, commentary = main\",URI=\"../a.m3u8\",DEFAULT=YES";
     for tag in [
-        normal.replace("NAME=\"Audio, commentary = main\"", "NAME=Audio"),
+        normal.replace("GROUP-ID=\"a\"", "GROUP-ID=a"),
+        normal.replace("../a.m3u8", ""),
         normal.replace("DEFAULT=YES", "DEFAULT=YES,DEFAULT=NO"),
         normal.replace("../a.m3u8", "http://user@127.0.0.1/a.m3u8"),
         normal.replace("../a.m3u8", "file:///a"),
@@ -226,12 +227,17 @@ fn track_master_rejects_malformed_bindings_and_resolves_quoted_values() {
         assert!(parse(source(&tag, "\"a\"").as_bytes(), &base).is_err());
     }
     assert!(parse(source(normal, "a").as_bytes(), &base).is_err());
-    for group in ["\"A\"", "\"\""] {
-        let input = source(normal, group);
-        if let Ok(Playlist::Master(master)) = parse(input.as_bytes(), &base) {
-            assert!(crate::tracks::automatic_audio(&master, &master.variants[0]).is_err());
-        }
-    }
+    assert!(parse(source(normal, "\"\"").as_bytes(), &base).is_err());
+    // A group that is not there: no track of another group is taken instead.
+    let Playlist::Master(master) =
+        parse(source(normal, "\"A\"").as_bytes(), &base).expect("master")
+    else {
+        panic!("expected master");
+    };
+    assert_eq!(
+        crate::tracks::automatic_audio(&master, &master.variants[0]),
+        Ok(None)
+    );
     let ambiguous = format!(
         "{normal}\n{}",
         normal.replace("Audio, commentary = main", "Other")
@@ -579,7 +585,7 @@ fn parse_master(lines: &[&str], base: &Url) -> Result<MasterPlaylist> {
             };
             match name {
                 "EXT-X-STREAM-INF" => {
-                    pending = Some(track_attrs(value, &["AUDIO", "SUBTITLES"])?);
+                    pending = Some(track_attrs(value, &["AUDIO"])?);
                 }
                 "EXT-X-MEDIA" => {
                     if let Some(entry) = parse_media_entry(value, base)? {
@@ -639,7 +645,7 @@ fn parse_master(lines: &[&str], base: &Url) -> Result<MasterPlaylist> {
 }
 
 fn parse_media_entry(value: &str, base: &Url) -> Result<Option<MediaEntry>> {
-    let attrs = track_attrs(value, &["GROUP-ID", "NAME", "LANGUAGE", "URI"])?;
+    let attrs = track_attrs(value, &["GROUP-ID", "URI"])?;
     let Some(media_type) = attr(&attrs, "TYPE") else {
         return Ok(None);
     };
@@ -728,54 +734,66 @@ fn resolve(base: &Url, reference: &str) -> Result<Url> {
     Ok(joined)
 }
 
-fn track_attrs(mut input: &str, quoted: &[&str]) -> Result<Vec<(String, String)>> {
+/// The attributes of a rendition or variant. Those in `strict` decide what is downloaded
+/// and have to be right; of the others, what cannot be read is left out.
+fn track_attrs(mut input: &str, strict: &[&str]) -> Result<Vec<(String, String)>> {
     let invalid = || {
         Error::new(
             ErrorKind::InvalidInput,
             "无法解析播放列表：音轨或变体属性格式无效",
         )
     };
-    let mut attrs = Vec::new();
+    let mut attrs: Vec<(String, String)> = Vec::new();
     let mut keys = std::collections::HashSet::new();
-    input = input.trim();
-    while !input.is_empty() {
-        let (key, rest) = input.split_once('=').ok_or_else(invalid)?;
-        let key = key.trim();
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    // The last value had no quotes, so that a comma may belong to it.
+    let mut open = false;
+    loop {
+        input = input.trim_start_matches([',', ' ', '\t']);
+        if input.is_empty() {
+            return Ok(attrs);
+        }
+        let next = input.find(',').unwrap_or(input.len());
+        let Some(equals) = input[..next].find('=') else {
+            // The rest of `CODECS=avc1.42c01e,mp4a.40.2`.
+            if let Some((_, value)) = attrs.last_mut().filter(|_| open) {
+                value.push(',');
+                value.push_str(input[..next].trim_end());
+            }
+            input = &input[next..];
+            continue;
+        };
+        let key = input[..equals].trim().to_ascii_uppercase();
+        let must = strict.contains(&key.as_str());
+        let rest = input[equals + 1..].trim_start();
+        let (value, tail, quoted) = match rest.strip_prefix('"') {
+            Some(value) => {
+                let (value, tail) = value.split_once('"').ok_or_else(invalid)?;
+                (value, tail, true)
+            }
+            None => {
+                let end = rest.find(',').unwrap_or(rest.len());
+                (rest[..end].trim_end(), &rest[end..], false)
+            }
+        };
+        let end = tail.find(',').unwrap_or(tail.len());
+        let clean = tail[..end].trim().is_empty()
+            && !key.is_empty()
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && (quoted || !value.contains(['=', '"']));
+        if must && !(clean && quoted && !value.is_empty()) {
             return Err(invalid());
         }
-        let key = key.to_ascii_uppercase();
+        input = &tail[end..];
+        open = false;
+        if !clean || value.is_empty() {
+            continue;
+        }
         if !keys.insert(key.clone()) {
             return Err(invalid());
         }
-        let rest = rest.trim_start();
-        let (value, tail) = if let Some(value) = rest.strip_prefix('"') {
-            value.split_once('"').ok_or_else(invalid)?
-        } else {
-            if quoted.contains(&key.as_str()) {
-                return Err(invalid());
-            }
-            let end = rest.find(',').unwrap_or(rest.len());
-            let value = rest[..end].trim_end();
-            if value.contains(['=', '"']) {
-                return Err(invalid());
-            }
-            (value, &rest[end..])
-        };
-        if value.is_empty() {
-            return Err(invalid());
-        }
+        open = !quoted;
         attrs.push((key, value.to_string()));
-        let tail = tail.trim_start();
-        if tail.is_empty() {
-            break;
-        }
-        input = tail.strip_prefix(',').ok_or_else(invalid)?.trim_start();
-        if input.is_empty() {
-            return Err(invalid());
-        }
     }
-    Ok(attrs)
 }
 
 fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -1230,6 +1248,32 @@ mod tests {
             .find(|v| v.audio_group.is_none())
             .expect("muxed variant");
         assert_eq!(playlist.audio_playlist_uri(muxed), None);
+    }
+
+    #[test]
+    fn master_forgives_what_does_not_matter() {
+        for (media, variant) in [
+            ("LANGUAGE=\"\"", "RESOLUTION=64x36"),
+            ("NAME=Main", "RESOLUTION=64x36,"),
+            ("LANGUAGE=\"en", "RESOLUTION=64x36,SUBTITLES=\"\""),
+            ("CHANNELS=\"2\"x", "RESOLUTION=64x36,,NAME=\"a\"b,x y=1"),
+        ] {
+            let media = media.replace("\"en", "\"en\"");
+            let list = master(&format!(
+                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,{media},GROUP-ID=\"a\",URI=\"a.m3u8\"\n\
+                 #EXT-X-STREAM-INF:CODECS=avc1.42c01e,mp4a.40.2,{variant},AUDIO=\"a\"\nv.m3u8\n"
+            ));
+            let best = &list.variants[0];
+            assert_eq!(best.resolution, Some((64, 36)), "{variant}");
+            assert_eq!(best.codecs.as_deref(), Some("avc1.42c01e,mp4a.40.2"));
+            assert!(list.audio_playlist_uri(best).is_some(), "{media}");
+        }
+        // The same playlist for both: the sound is in the video.
+        let list = master(
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"v.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\nv.m3u8\n",
+        );
+        assert_eq!(list.audio_playlist_uri(&list.variants[0]), None);
     }
 
     #[test]

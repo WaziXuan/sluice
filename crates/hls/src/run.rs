@@ -27,9 +27,10 @@ use crate::{
     crypto::decrypt_aes128_cbc,
     fetch::{
         self, MAX_ATTEMPTS, backoff_delay, build_headers, cancelled_error, fetch_bytes,
-        map_reqwest_error, origin_of, retry_after_from_headers, safe_url_of, sleep_or_cancel,
-        status_error,
+        fetch_playlist, map_reqwest_error, origin_of, retry_after_from_headers, safe_url_of,
+        sleep_or_cancel, status_error,
     },
+    inspect,
     join::{self, PieceFile, StreamFiles},
     playlist::{self, ByteRange, MediaPlaylist, Playlist, sequence_iv},
     probe::fetch_media_playlist,
@@ -261,6 +262,7 @@ pub async fn run(
     )
     .await?;
     let audio_only = selected.audio_only;
+    let sound_missing = selected.sound_missing;
 
     // Taken out of the joined file at the end; better to say now that it cannot be.
     let extract = job.request.sound_only() && !audio_only;
@@ -348,6 +350,12 @@ pub async fn run(
         let _ = ctx.progress.send(shared.progress(&done, true));
     }
     let video_files = stream_files(&shared, false)?;
+    if sound_missing && inspect::is_silent(&video_files).await? {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "无法合并：播放列表里缺少音轨，视频里也没有声音",
+        ));
+    }
     let audio_files = match shared.audio.as_ref() {
         Some(_) => Some(stream_files(&shared, true)?),
         None => None,
@@ -402,6 +410,8 @@ struct ResolvedPlaylist {
     scope: Option<String>,
     quality: Option<Quality>,
     audio_only: bool,
+    /// The playlist names a sound that it does not have.
+    sound_missing: bool,
     initial: Url,
     spec_headers: Vec<(String, String)>,
 }
@@ -435,19 +445,12 @@ async fn resolve_playlist(
 ) -> Result<ResolvedPlaylist> {
     let (initial, spec_headers) = origin_of(request)?;
     let initial_headers = build_headers(&spec_headers, &initial, Some(&initial), None);
-    let fetched = fetch_bytes(
-        client,
-        &initial,
-        &initial_headers,
-        playlist::MAX_PLAYLIST_BYTES,
-        "播放列表",
-        Some(cancel),
-    )
-    .await?;
+    let fetched = fetch_playlist(client, &initial, &initial_headers, Some(cancel)).await?;
     let final_url = fetched.final_url.clone();
     let parsed = playlist::parse(&fetched.body, &final_url)?;
 
     let mut quality = None;
+    let mut sound_missing = false;
     let (video, audio, scope, audio_only) = match parsed {
         Playlist::Media(media) if variant.is_none() => (media, None, None, false),
         Playlist::Media(_) => return Err(crate::tracks::stale_selection()),
@@ -457,6 +460,7 @@ async fn resolve_playlist(
                 .map(|_| crate::tracks::master_version(&final_url, &fetched.body));
             let selection = crate::tracks::select(&master, variant, version.as_deref(), known)?;
             quality = Some(Quality::of(&selection));
+            sound_missing = selection.variant.audio_group.is_some() && selection.track.is_none();
             let (video, audio, scope, audio_only) = resolve_master(
                 client,
                 selection,
@@ -477,6 +481,7 @@ async fn resolve_playlist(
         scope,
         quality,
         audio_only,
+        sound_missing,
         initial,
         spec_headers,
     })
@@ -527,7 +532,7 @@ async fn resolve_master(
     use crate::tracks::{checkpoint_scope, external_audio};
 
     let chosen = selection.variant;
-    let audio_url = external_audio(selection.track, chosen)?;
+    let audio_url = external_audio(selection.track, chosen);
     // Without a track of its own the sound is inside the video.
     let audio_only = selection.audio_only || (sound_only && audio_url.is_some());
     let mut scope = checkpoint_scope(chosen, selection.track);
@@ -1639,6 +1644,7 @@ mod tests {
             scope: None,
             quality: None,
             audio_only: false,
+            sound_missing: false,
             initial: url,
             spec_headers: Vec::new(),
         };

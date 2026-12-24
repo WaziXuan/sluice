@@ -513,7 +513,14 @@ async fn track_probe_selection_expires_when_master_changes() {
 }
 
 #[tokio::test]
-async fn track_missing_audio_group_stops_before_video_fetch() {
+async fn track_missing_audio_group_never_ends_as_a_silent_video() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let media = media_dir();
+    let (both, _) = generate_ts_media(&ffmpeg, media.path()).expect("media");
+    let (silent, _) = generate_separate_media(&ffmpeg, media.path()).expect("media");
+    let silent = silent.iter().find(|(name, _)| name == "video_seg0.ts");
     let server = TestServer::start().await;
     server.set(
         "/master.m3u8",
@@ -524,20 +531,15 @@ async fn track_missing_audio_group_stops_before_video_fetch() {
         route("#EXTM3U\n#EXTINF:1,\npiece.ts\n#EXT-X-ENDLIST\n"),
     );
     let url = server.url("/master.m3u8");
-    assert!(engine(None).probe(&RequestSpec::new(&url)).await.is_err());
-    let dir = tempfile::tempdir().expect("dir");
-    let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, None, None);
-    assert!(
-        run_job(&engine(None), job, job_context(None))
-            .await
-            .is_err()
-    );
-    assert!(
-        !server
-            .seen()
-            .iter()
-            .any(|request| request.path == "/video.m3u8")
-    );
+    for (piece, sound) in [(&both[0].1, true), (&silent.expect("video").1, false)] {
+        server.set("/piece.ts", route(piece.clone()));
+        assert!(engine(None).probe(&RequestSpec::new(&url)).await.is_ok());
+        let dir = tempfile::tempdir().expect("dir");
+        let job = make_job(&url, vec![], dir.path(), "v.mp4", 1, false, None, None);
+        let result = run_job(&engine(None), job, job_context(None)).await;
+        assert_eq!(result.is_ok(), sound, "{result:?}");
+        assert_eq!(dir.path().join("v.ts").exists(), sound);
+    }
 }
 
 #[tokio::test]

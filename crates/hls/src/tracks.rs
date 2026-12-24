@@ -201,9 +201,10 @@ pub(crate) fn automatic_audio<'a>(
         .media
         .iter()
         .filter(|entry| entry.media_type == "AUDIO" && entry.group_id == group);
-    let first = candidates
-        .next()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "无法下载：播放列表缺少音轨组"))?;
+    // Some playlists name a group and forget it; the sound is then in the video.
+    let Some(first) = candidates.next() else {
+        return Ok(None);
+    };
     let mut default = first.default.then_some(first);
     let mut auto = first.autoselect.then_some(first);
     for entry in candidates {
@@ -220,18 +221,13 @@ pub(crate) fn automatic_audio<'a>(
     Ok(default.or(auto).or(Some(first)))
 }
 
+/// The playlist of the sound, when it has one of its own.
 pub(crate) fn external_audio<'a>(
     entry: Option<&'a MediaEntry>,
     variant: &MasterVariant,
-) -> Result<Option<&'a Url>> {
+) -> Option<&'a Url> {
     let uri = entry.and_then(|entry| entry.uri.as_ref());
-    if uri == Some(&variant.uri) {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "无法下载：独立音轨与视频使用相同的播放列表",
-        ));
-    }
-    Ok(uri)
+    uri.filter(|uri| **uri != variant.uri)
 }
 
 // The selected rendition is part of the checkpoint even when two playlists

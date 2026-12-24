@@ -3,6 +3,7 @@
 mod audio_format;
 mod crypto;
 mod fetch;
+mod inspect;
 mod join;
 mod playlist;
 mod probe;
