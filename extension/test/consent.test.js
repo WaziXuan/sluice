@@ -223,6 +223,27 @@ test('a download that an extension started is left alone, although the event doe
   }
 });
 
+test('a file from an embedded page takes the cookies kept for the page around it, and no others', async (t) => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  const { getAll } = chrome.cookies;
+  t.after(async () => { chrome.cookies.getAll = getAll; await ask({ type: 'setConsent', allowed: false }, welcome); });
+  let old = false;
+  chrome.cookies.getAll = async (query) => {
+    if (!('partitionKey' in query)) return [{ name: 'plain', value: '1' }];
+    if (old) throw new TypeError('Unexpected property');
+    return [{ name: 'plain', value: '1' }, { name: 'here', value: '2', partitionKey: { topLevelSite: 'https://site.test' } },
+      { name: 'elsewhere', value: '3', partitionKey: { topLevelSite: 'https://bank.test' } }];
+  };
+  const sent = async (id) => {
+    listeners.download({ ...download(id), url: `https://cdn.test/${id}.zip`, tabId: 7 });
+    await settle();
+    return calls.sent.at(-1).capture.request.headers.find(([name]) => name === 'Cookie')[1];
+  };
+  assert.equal(await sent(340), 'plain=1; here=2');
+  old = true;
+  assert.equal(await sent(341), 'plain=1');
+});
+
 test('HLS selection resolves only stored choices, including extensionless child playlists', async (t) => {
   await ask({ type: 'setConsent', allowed: true }, welcome);
   t.after(async () => { await ask({ type: 'setConsent', allowed: false }, welcome); });

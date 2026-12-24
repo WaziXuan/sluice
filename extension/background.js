@@ -41,6 +41,7 @@ import {
 import { captureReceiptFromResult, forgetRequests, lookupRequest, recordRequest } from './sw/requests.js';
 import { createSiteService } from './sw/sites.js';
 import { isAllowed, openWelcome, setAllowed, whenAllowed } from './sw/consent.js';
+import { cookieGoesAlong } from './lib/cookies.js';
 import {
   POLL_INTERVAL_MS,
   TASK_PORT_NAME,
@@ -334,9 +335,12 @@ async function groupsForTab(tabId, activePlayerId = null, pageTitleOverride = ''
   return { groups, docGen };
 }
 
-async function cookieHeaderFor(url) {
+/** `page` is the top page the file was asked for from, or the file itself when it was opened there. */
+async function cookieHeaderFor(url, page) {
   try {
-    const cookies = await chrome.cookies.getAll({ url });
+    // Chrome 116 to 118 cannot be asked for cookies kept per page.
+    const cookies = await chrome.cookies.getAll({ url, partitionKey: {} })
+      .then((all) => all.filter((c) => cookieGoesAlong(c, url, page)), () => chrome.cookies.getAll({ url }));
     if (!Array.isArray(cookies) || cookies.length === 0) return '';
     // Only the header line goes to the host; it is never logged or stored.
     return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
@@ -530,7 +534,7 @@ async function handleDownload(created) {
       if (typeof item.referrer === 'string' && /^https?:\/\//i.test(item.referrer)) referrer = item.referrer;
       if (!referrer && reqInfo && typeof reqInfo.referrer === 'string') referrer = reqInfo.referrer;
       if (!referrer) referrer = pageUrlOf(tab);
-      const cookie = await cookieHeaderFor(resolvedUrl);
+      const cookie = await cookieHeaderFor(resolvedUrl, reqInfo?.top ? resolvedUrl : pageUrlOf(tab) || resolvedUrl);
       return {
         postRequest: requestMethod !== '' && requestMethod !== 'GET',
         cookie,
@@ -582,7 +586,7 @@ async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, se
       { url: link },
       {
         kind,
-        cookie: await cookieHeaderFor(link),
+        cookie: await cookieHeaderFor(link, page || referrer),
         referrer: (reqInfo && reqInfo.referrer) || referrer || '',
         userAgent: (reqInfo && reqInfo.ua) || navigator.userAgent,
         size: reqInfo && typeof reqInfo.size === 'number' ? reqInfo.size : null,
@@ -762,6 +766,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     const patch = {};
     if (referer) patch.referrer = referer;
     if (ua) patch.ua = ua;
+    if (details.type) patch.top = details.type === 'main_frame';
     if (typeof details.method === 'string') patch.method = details.method.toUpperCase();
     if (typeof details.tabId === 'number' && details.tabId >= 0) patch.tabId = details.tabId;
     if (Object.keys(patch).length > 0) recordRequest(details.url, patch);
