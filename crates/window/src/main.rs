@@ -9,6 +9,7 @@ mod demo;
 mod dialogs;
 mod fmt;
 mod glyphs;
+mod gpu;
 mod i18n;
 mod model;
 mod motion;
@@ -105,6 +106,25 @@ fn main() {
         None
     };
 
+    let glass = win::mica_available() && !headless;
+    let mut res = run(opt.clone(), headless, glass, false);
+    if res.is_err() {
+        // DirectX 12 has no card to draw with, so whatever else this PC has.
+        res = run(opt, headless, false, true);
+    }
+    if let Err(e) = res {
+        // No console window here; leave a note in the temp folder for diagnosis.
+        let _ = std::fs::write(
+            std::env::temp_dir().join("sluice-window-error.txt"),
+            format!("window failed: {e}\n"),
+        );
+    }
+    drop(lock);
+    update::start_new_window();
+}
+
+/// Shows the window until it is closed. `any_gpu`: not only with DirectX 12.
+fn run(opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::Result {
     let size = parse_size(
         opt.size.as_deref(),
         match opt.mode {
@@ -115,7 +135,6 @@ fn main() {
         },
     );
 
-    let glass = win::mica_available() && !headless;
     theme::set_glass(glass);
     let title = match opt.mode {
         Mode::Confirm(_) => "Sluice - 确认下载",
@@ -124,23 +143,13 @@ fn main() {
         Mode::Main => "Sluice",
     };
 
-    let mut gpu = eframe::WgpuConfiguration::default();
-    if glass && let eframe::egui_wgpu::WgpuSetup::CreateNew(s) = &mut gpu.wgpu_setup {
-        // The one way to a see-through window that every Windows 11 driver has.
-        s.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
-        s.instance_descriptor
-            .backend_options
-            .dx12
-            .presentation_system = eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual;
-    }
-
     let icon_data = egui::IconData {
         rgba: sluice_core::logo::render(64, false, false),
         width: 64,
         height: 64,
     };
     let native = eframe::NativeOptions {
-        wgpu_options: gpu,
+        wgpu_options: gpu::setup(glass, any_gpu),
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_inner_size(size)
@@ -162,10 +171,13 @@ fn main() {
         ..Default::default()
     };
 
-    let res = eframe::run_native(
+    eframe::run_native(
         title,
         native,
         Box::new(move |cc| {
+            if !any_gpu && gpu::only_software() {
+                return Err("no graphics card for DirectX 12".into());
+            }
             // Record the native window handle for the DWM calls (mica, dark title bar).
             if let Some(w) = cc.winit_window() {
                 use eframe::egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
@@ -180,14 +192,5 @@ fn main() {
             }
             Ok(Box::new(App::new(cc, opt)))
         }),
-    );
-    if let Err(e) = res {
-        // No console window here; leave a note in the temp folder for diagnosis.
-        let _ = std::fs::write(
-            std::env::temp_dir().join("sluice-window-error.txt"),
-            format!("window failed: {e}\n"),
-        );
-    }
-    drop(lock);
-    update::start_new_window();
+    )
 }

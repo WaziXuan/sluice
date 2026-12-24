@@ -31,7 +31,7 @@ pub enum Mode {
     Done(TaskId),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     pub mode: Mode,
     pub play: Option<String>,
