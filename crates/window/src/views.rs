@@ -12,7 +12,7 @@ use crate::app::{Act, App, Pull, SEARCH_ID, Tuning, View};
 use crate::fmt;
 use crate::i18n::Lang;
 use crate::model::{self, Filter, Mods, Sort, Status};
-use crate::motion::{self, Feel, feel, glide};
+use crate::motion::{self, Feel, feel, glide_to};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -218,7 +218,10 @@ impl App {
                 if let Some(r) = bar {
                     let y = r.center().y;
                     let place = [y - 8.0, y + 8.0];
-                    let [a, b] = glide(ui.ctx(), Id::new("nav-bar"), place, 0.5, true);
+                    let page = Id::new((self.view == View::List, self.view == View::Plugins));
+                    let what = page.with((self.filter.label(lang), open));
+                    let bar_id = Id::new("nav-bar");
+                    let [a, b] = glide_to(ui.ctx(), bar_id, what, place, 0.5, true);
                     let x = r.left() + 1.5 * pushed;
                     let bar = Rect::from_min_max(
                         egui::pos2(x, a + 3.5 * pushed),
@@ -1318,6 +1321,14 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     }
     if lit > 0.0 {
         p.rect_filled(back, 8, selected_bg().gamma_multiply(lit));
+    }
+    let down = motion::pushed(ui.ctx(), &resp) && ui.ctx().dragged_id().is_none();
+    let press = resp.id.with("press");
+    let press = ui
+        .ctx()
+        .animate_bool_with_time(press, down, motion::secs(0.06));
+    if press > 0.0 {
+        p.rect_filled(back, 8, btn_active().gamma_multiply(0.5 * press));
     }
     if selected {
         if sole {
