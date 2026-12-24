@@ -27,8 +27,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 async function answer(allowed) {
-  const result = await chrome.runtime.sendMessage({ type: 'setConsent', allowed });
-  show(!!(result && result.allowed), true);
+  for (const id of ['allow', 'refuse']) $(id).disabled = true;
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'setConsent', allowed });
+    show(!!(result && result.allowed), true);
+  } catch {
+    $('status').textContent = msg('settingFail');
+  }
+  for (const id of ['allow', 'refuse']) $(id).disabled = false;
 }
 
 $('allow').addEventListener('click', () => answer(true));
