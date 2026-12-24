@@ -12,6 +12,8 @@ The extension processes page and resource URLs, page titles, referring pages, fi
 
 Download details, including applicable cookies, are passed to the local Sluice companion through Chrome Native Messaging. The companion contacts download servers to retrieve files. The extension may request media playlists with browser credentials to identify stream qualities and protection. These requests can contact external hosting providers and follow redirects. The extension has no advertising or analytics service and does not sell data.
 
+The use of information received from Chrome APIs adheres to the [Chrome Web Store User Data Policy](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq), including the Limited Use requirements. It is used only to hand downloads and media to Sluice, and nobody, the developer included, reads it.
+
 ## Storage and controls
 
 Host names of sites with a rule are stored locally and never sent anywhere. Clearing site preferences removes site rules and the temporary pause. Chrome download history, the extension's temporary access records and desktop task records remain separate.
