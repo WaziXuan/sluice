@@ -17,6 +17,7 @@
   let currentDocGen = '';
   let buttonHidden = false;
   let floating = false;
+  let refused = false;
   let panelOpen = false;
 
   function send(message) {
@@ -82,6 +83,7 @@
         }
       }
       if (removed) reportPlayers();
+      if (lastPlayed && !lastPlayed.isConnected) lastPlayed = null;
       if (anchor && !anchor.isConnected) updateVisibility();
       else if (players.size) schedulePlacement();
       for (const mutation of mutations) {
@@ -111,13 +113,11 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.floating) {
       floating = changes.floating.newValue === true;
-      if (floating && resizeObserver) scanMedia(document);
-      else for (const video of players) untrack(video);
       if (embedded) refreshState();
       updateVisibility();
     }
     if (area === 'local' && changes.hiddenSites) refreshState();
-    if (area === 'local' && changes.consent) refreshState();
+    if (area === 'local' && changes.consent) refreshState().then(() => reportPlayers());
   });
 
   // --- playing state ----------------------------------------------------------
@@ -129,6 +129,8 @@
   let lastInteractedPlayerId = null;
   let lastInteractedVideo = null;
   let lockedPlayerId = null;
+  // Paused to open the popup, most likely; still the one that was being watched.
+  let lastPlayed = null;
   let anchor = null;
   let resizeObserver;
   let frame = 0;
@@ -145,7 +147,7 @@
 
   function snapshotPlayers() {
     const out = [];
-    for (const video of players) {
+    for (const video of players.size || !lastPlayed ? players : [lastPlayed]) {
       if (!video.isConnected) continue;
       const sources = [];
       if (typeof video.querySelectorAll === 'function') {
@@ -182,11 +184,20 @@
   function activePlayerIdForRequest() {
     if (panelOpen && lockedPlayerId) return lockedPlayerId;
     if (anchor) return playerIdFor(anchor);
-    return lastInteractedPlayerId || '';
+    if (lastInteractedPlayerId) return lastInteractedPlayerId;
+    let largest = lastPlayed?.isConnected ? lastPlayed : null;
+    let most = -1;
+    for (const video of players) {
+      const { left, right, top, bottom } = video.getBoundingClientRect();
+      const area = (right - left) * (bottom - top);
+      if (area > most) [largest, most] = [video, area];
+    }
+    return largest ? playerIdFor(largest) : '';
   }
 
-  function reportPlayers() {
-    if (!floating) return Promise.resolve(null);
+  // The popup names the video that plays, with or without the button on the page.
+  function reportPlayers(again = false) {
+    if (refused) return Promise.resolve(null);
     return send({
       type: 'reportPlayers',
       docGen: currentDocGen,
@@ -197,6 +208,7 @@
         currentDocGen = res.docGen;
         globalThis.sluiceMedia?.setDocGen?.(currentDocGen);
       }
+      if (res?.stale && !again) return reportPlayers(true);
       return res;
     });
   }
@@ -210,7 +222,7 @@
   }
 
   function trackPlayer(media) {
-    if (!floating || players.has(media)) return;
+    if (players.has(media)) return;
     players.add(media);
     playerIdFor(media);
     if (!playerPlayTs.has(media)) playerPlayTs.set(media, Date.now());
@@ -227,11 +239,16 @@
     resizeObserver.unobserve(media);
   }
 
-  function onMediaStateChange({ target }) {
+  function onMediaStateChange({ target, type }) {
     if (!target.matches?.('video')) return;
     observeDom();
     if (!target.paused && !target.ended) trackPlayer(target);
-    else if (!panelOpen || target !== anchor) untrack(target);
+    else if (!panelOpen || target !== anchor) {
+      untrack(target);
+      // Emptied means another video takes its place.
+      if (type === 'emptied') lastPlayed = null;
+      else if (!players.size) lastPlayed = target;
+    }
     updateVisibility();
     reportPlayers();
     if (embedded) refreshState();
@@ -702,6 +719,7 @@
     currentGroups = state.groups && typeof state.groups === 'object' ? state.groups : null;
     entries = Array.isArray(state.entries) ? state.entries : [];
     buttonHidden = state.hidden === true;
+    refused = state.needsConsent === true;
     updateVisibility();
     render();
   }
@@ -723,7 +741,7 @@
     resizeObserver.observe(document.documentElement);
     if (!embedded || document.querySelector('video, audio')) observeDom();
     if (embedded) window.addEventListener('pagehide', () => { if (players.size) { players.clear(); reportPlayers(); } });
-    window.addEventListener('pageshow', (event) => { if (event.persisted) refreshState(); });
+    window.addEventListener('pageshow', (event) => { if (event.persisted) refreshState().then(() => reportPlayers()); });
     window.addEventListener('scroll', schedulePlacement, { capture: true, passive: true });
     window.addEventListener('resize', schedulePlacement, { passive: true });
     document.addEventListener('fullscreenchange', schedulePlacement);
@@ -733,7 +751,7 @@
         dismiss();
         return;
       }
-      if (event.isTrusted === false || !floating) return;
+      if (event.isTrusted === false) return;
       const video = path.find((node) => node && typeof node.matches === 'function' && node.matches('video'))
         || (event.target && typeof event.target.matches === 'function' && event.target.matches('video') ? event.target : null);
       if (video && video.isConnected && players.has(video)) {

@@ -51,6 +51,9 @@ const server = createServer((req, res) => {
     return res.end(clip);
   }
   res.setHeader('Content-Type', 'text/html');
+  if (req.url.startsWith('/two')) {
+    return res.end('<video muted autoplay loop width="480" height="300" src="/clip.mp4"></video><video muted preload="auto" width="200" src="/clip.mp4?other=1"></video>');
+  }
   if (req.url.startsWith('/outer')) {
     // Another site as far as Chrome is concerned, so the frame gets a process of its own.
     return res.end(`<title>Outer</title><iframe id="f" width="500" height="320" src="${site.replace('127.0.0.1', 'localhost')}/inner"></iframe>`);
@@ -150,6 +153,23 @@ try {
     await b.run(page, `history.back()`).catch(() => {});
     await wait(500);
     page = await open(`${site}/watch`);
+  });
+
+  // What the popup would say for the tab at this address, once `ready` likes it.
+  const popupList = async (url, ready) => {
+    await until('popup list', async () => {
+      const state = JSON.parse(await b.run(popup, `chrome.tabs.query({}).then((tabs) => chrome.runtime.sendMessage({
+        type: 'popupState', tabId: tabs.find((t) => t.url === '${url}').id })).then((s) => JSON.stringify(s))`));
+      return ready(state);
+    });
+  };
+
+  await step('the popup knows which video plays, without the button on the page and after a pause', async () => {
+    page = await open(`${site}/two`);
+    await popupList(`${site}/two`, (s) => s.current.length === 1 && s.current[0].name === 'clip.mp4' && s.others.length === 1);
+    await b.run(page, `document.querySelectorAll('video').forEach((v) => v.pause())`);
+    await wait(400);
+    await popupList(`${site}/two`, (s) => s.current.length === 1);
   });
 
   await step('a video in an embedded page gets its button, which downloads that video', async () => {
