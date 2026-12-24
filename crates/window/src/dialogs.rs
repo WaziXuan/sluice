@@ -3,7 +3,7 @@
 use eframe::egui::{self, Align, Id, Key, Layout, Modifiers, ScrollArea, TextEdit, Ui, vec2};
 use sluice_core::{ProbeInfo, TaskKind, Variant};
 
-use crate::app::{App, NewPanel};
+use crate::app::{App, NewPanel, wake};
 use crate::fmt;
 use crate::i18n::Lang;
 use crate::model;
@@ -125,6 +125,29 @@ pub fn variant_menu(ui: &mut Ui, lang: Lang, variants: &[Variant], chosen: &mut 
     });
 }
 
+/// While the service is asked nothing can be changed. It only looks like that once it takes
+/// longer than a moment, so that a quick answer does not flash.
+pub(crate) fn hold_still(ui: &mut Ui, now: f64, adding: Option<&crate::app::Adding>) {
+    if adding.is_some_and(|a| !a.slow(now)) {
+        ui.visuals_mut().disabled_alpha = 1.0;
+        wake(ui.ctx(), crate::app::ADDING_SHOWN);
+    }
+}
+
+/// Above the buttons: that the service is asked, or why it did not take everything.
+pub(crate) fn add_note(ui: &mut Ui, lang: Lang, now: f64, p: &crate::app::NewPanel) {
+    if p.adding.as_ref().is_some_and(|a| a.slow(now)) {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            busy_mark(ui);
+            ui.label(txt(lang.adding(), 12.0, text3()));
+        });
+    } else if let Some(why) = &p.failed {
+        ui.add_space(8.0);
+        say(ui, Tone::Red, why);
+    }
+}
+
 impl App {
     pub fn new_dialog(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
@@ -136,7 +159,7 @@ impl App {
             return;
         };
         if p.batch.is_some() {
-            if let Some(paused) = crate::batch::show(ctx, lang, p, &dir, online) {
+            if let Some(paused) = crate::batch::show(ctx, lang, p, &dir, online, now) {
                 self.submit_batch(paused);
             }
             return;
@@ -148,106 +171,113 @@ impl App {
 
         let resp = dialog("new-download", ctx, 520.0, |ui| {
             title(ui, lang.act_new());
-            let before = p.links.clone();
-            let sign_in = (p.user.clone(), p.password.clone());
-            // One line for one short link, up to four for a long one or for several.
-            ScrollArea::vertical()
-                .id_salt("links")
-                .max_height(92.0)
-                .show(ui, |ui| {
-                    let edit = TextEdit::multiline(&mut p.links)
-                        .id(link_id)
-                        .desired_rows(1)
-                        .hint_text(txt(lang.link_hint(), 13.0, text3()))
-                        .desired_width(f32::INFINITY);
-                    take_focus(&mut p.focus, &field(ui, edit));
-                });
-            if p.links != before {
-                p.link_changed();
-            }
-            let links = model::links_in(&p.links);
-            let one = links.as_ref().is_none_or(|l| l.len() == 1);
-            let many = links.as_ref().map(Vec::len).filter(|n| *n > 1);
-            if let Some(fixed) = link_note(ui, lang, p, many, online) {
-                p.links = fixed;
-                p.link_changed();
-                p.focus = true;
-            }
-            ui.add_space(8.0);
-            if one {
-                applied = self.plugins.suggest(ui, p, lang);
-                p.plugin.ui(ui, lang);
-            }
-            if one && p.plugin.found.as_ref().is_none_or(|f| f.files.len() == 1) {
-                form_row(ui, lang.file_name(), |ui| {
-                    let edit = line_edit(&mut p.file_name, "new-name", lang.auto_name());
-                    if field(ui, edit).changed() {
-                        p.name_edited = !p.file_name.trim().is_empty();
+            hold_still(ui, now, p.adding.as_ref());
+            ui.add_enabled_ui(p.adding.is_none(), |ui| {
+                let before = p.links.clone();
+                let sign_in = (p.user.clone(), p.password.clone());
+                // One line for one short link, up to four for a long one or for several.
+                ScrollArea::vertical()
+                    .id_salt("links")
+                    .max_height(92.0)
+                    .show(ui, |ui| {
+                        let edit = TextEdit::multiline(&mut p.links)
+                            .id(link_id)
+                            .desired_rows(1)
+                            .hint_text(txt(lang.link_hint(), 13.0, text3()))
+                            .desired_width(f32::INFINITY);
+                        take_focus(&mut p.focus, &field(ui, edit));
+                    });
+                if p.links != before {
+                    p.link_changed();
+                    p.failed = None;
+                }
+                let links = model::links_in(&p.links);
+                let one = links.as_ref().is_none_or(|l| l.len() == 1);
+                let many = links.as_ref().map(Vec::len).filter(|n| *n > 1);
+                if let Some(fixed) = link_note(ui, lang, p, many, online) {
+                    p.links = fixed;
+                    p.link_changed();
+                    p.focus = true;
+                }
+                ui.add_space(8.0);
+                if one {
+                    applied = self.plugins.suggest(ui, p, lang);
+                    p.plugin.ui(ui, lang);
+                }
+                if one && p.plugin.found.as_ref().is_none_or(|f| f.files.len() == 1) {
+                    form_row(ui, lang.file_name(), |ui| {
+                        let edit = line_edit(&mut p.file_name, "new-name", lang.auto_name());
+                        if field(ui, edit).changed() {
+                            p.name_edited = !p.file_name.trim().is_empty();
+                        }
+                    });
+                }
+                form_row(ui, lang.save_to(), |ui| {
+                    let shown = match &p.dir {
+                        Some(dir) => dir.display().to_string(),
+                        None if by_kind => lang.by_kind().to_string(),
+                        None => dir.display().to_string(),
+                    };
+                    if folder(ui, lang, &shown) {
+                        let start = p.dir.clone().unwrap_or(dir);
+                        p.folder.open(ctx, start, lang.save_to());
                     }
                 });
-            }
-            form_row(ui, lang.save_to(), |ui| {
-                let shown = match &p.dir {
-                    Some(dir) => dir.display().to_string(),
-                    None if by_kind => lang.by_kind().to_string(),
-                    None => dir.display().to_string(),
-                };
-                if folder(ui, lang, &shown) {
-                    let start = p.dir.clone().unwrap_or(dir);
-                    p.folder.open(ctx, start, lang.save_to());
+                if let Some(info) = p.probe.as_ref().filter(|i| one && i.variants.len() > 1) {
+                    form_row(ui, lang.quality(), |ui| {
+                        variant_menu(ui, lang, &info.variants, &mut p.variant);
+                    });
+                }
+                ui.add_space(2.0);
+                if disclosure(ui, lang.more_options(), p.more).clicked() {
+                    p.more = !p.more;
+                }
+                let k = motion::opening(ctx, Id::new("new-more"), p.more);
+                if k > 0.0 {
+                    reveal(ui, "new-more-size", k, |ui| {
+                        form_row(ui, lang.connections(), |ui| {
+                            let drag = egui::DragValue::new(&mut p.connections).range(1..=32);
+                            number(ui, drag.speed(0.1));
+                            ui.add_space(16.0);
+                            ui.label(txt(lang.speed_limit(), 13.0, text2()));
+                            limit_number(ui, &mut p.speed_limit, lang.no_limit());
+                        });
+                        form_row(ui, lang.user(), |ui| {
+                            let label = ui.painter().layout_no_wrap(
+                                lang.password().into(),
+                                plain(13.0),
+                                text2(),
+                            );
+                            // Two equal fields with a label between them.
+                            let w = (ui.available_width() - label.size().x - 16.0) / 2.0;
+                            let edit = line_edit(&mut p.user, "new-user", lang.optional());
+                            field(ui, edit.desired_width(w));
+                            ui.label(txt(lang.password(), 13.0, text2()));
+                            let edit = line_edit(&mut p.password, "new-password", lang.optional());
+                            field(ui, edit.password(true).desired_width(w));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().interact_size.y = 16.0;
+                            ui.add_space(86.0);
+                            wrap_label(ui, lang.sign_in_note(), 12.0, text3());
+                        });
+                        form_row(ui, lang.referer(), |ui| {
+                            field(ui, line_edit(&mut p.referer, "new-page", lang.optional()));
+                        });
+                    });
+                }
+                if p.links != before || sign_in != (p.user.clone(), p.password.clone()) {
+                    p.probe_at = Some(now + 0.4);
                 }
             });
-            if let Some(info) = p.probe.as_ref().filter(|i| one && i.variants.len() > 1) {
-                form_row(ui, lang.quality(), |ui| {
-                    variant_menu(ui, lang, &info.variants, &mut p.variant);
-                });
-            }
-            ui.add_space(2.0);
-            if disclosure(ui, lang.more_options(), p.more).clicked() {
-                p.more = !p.more;
-            }
-            let k = motion::opening(ctx, Id::new("new-more"), p.more);
-            if k > 0.0 {
-                reveal(ui, "new-more-size", k, |ui| {
-                    form_row(ui, lang.connections(), |ui| {
-                        let drag = egui::DragValue::new(&mut p.connections).range(1..=32);
-                        number(ui, drag.speed(0.1));
-                        ui.add_space(16.0);
-                        ui.label(txt(lang.speed_limit(), 13.0, text2()));
-                        limit_number(ui, &mut p.speed_limit, lang.no_limit());
-                    });
-                    form_row(ui, lang.user(), |ui| {
-                        let label = ui.painter().layout_no_wrap(
-                            lang.password().into(),
-                            plain(13.0),
-                            text2(),
-                        );
-                        // Two equal fields with a label between them.
-                        let w = (ui.available_width() - label.size().x - 16.0) / 2.0;
-                        let edit = line_edit(&mut p.user, "new-user", lang.optional());
-                        field(ui, edit.desired_width(w));
-                        ui.label(txt(lang.password(), 13.0, text2()));
-                        let edit = line_edit(&mut p.password, "new-password", lang.optional());
-                        field(ui, edit.password(true).desired_width(w));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().interact_size.y = 16.0;
-                        ui.add_space(86.0);
-                        wrap_label(ui, lang.sign_in_note(), 12.0, text3());
-                    });
-                    form_row(ui, lang.referer(), |ui| {
-                        field(ui, line_edit(&mut p.referer, "new-page", lang.optional()));
-                    });
-                });
-            }
-            if p.links != before || sign_in != (p.user.clone(), p.password.clone()) {
-                p.probe_at = Some(now + 0.4);
-            }
+            add_note(ui, lang, now, p);
             // As it is now, after everything that was typed or clicked above.
             let links = model::links_in(&p.links);
             let one = links.as_ref().is_some_and(|l| l.len() == 1);
             let nothing = p.plugin.found.is_some() && !p.plugin.picked.contains(&true);
-            let ready = links.is_some() && online && !(one && nothing);
+            let many = links.as_ref().is_some_and(|l| l.len() > 1);
+            let free = p.adding.is_none();
+            let ready = links.is_some() && online && free && !(one && nothing);
             ui.add_space(16.0);
             buttons(ui, |ui| {
                 let label = match &links {
@@ -269,12 +299,14 @@ impl App {
                     close = true;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let label = if many.is_some() {
+                    let label = if many {
                         lang.act_review_links()
                     } else {
                         lang.act_open_batch()
                     };
-                    batch = ico_button(ui, I_ALL, label).clicked();
+                    ui.add_enabled_ui(free, |ui| {
+                        batch = ico_button(ui, I_ALL, label).clicked();
+                    });
                 });
             });
             if enter && ready && !applied {

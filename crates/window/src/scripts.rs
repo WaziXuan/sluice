@@ -580,10 +580,17 @@ impl Found {
     }
 
     /// Tasks for the chosen files. Several go into a folder of their own.
-    pub fn tasks(&self, found: &Resolved, dir: Option<&Path>, usual: &Path) -> Vec<NewTask> {
-        let chosen = found.files.iter().zip(&self.picked).filter(|(_, on)| **on);
+    /// Each comes with the place of its file.
+    pub fn tasks(
+        &self,
+        found: &Resolved,
+        dir: Option<&Path>,
+        usual: &Path,
+    ) -> Vec<(usize, NewTask)> {
+        let files = found.files.iter().zip(&self.picked).enumerate();
+        let chosen = files.filter(|(_, (_, on))| **on);
         chosen
-            .map(|(f, _)| {
+            .map(|(which, (f, _))| {
                 let mut task = NewTask::new(f.request.clone());
                 task.file_name = Some(f.name.clone());
                 let mut below = PathBuf::new();
@@ -596,7 +603,7 @@ impl Found {
                 } else {
                     Some(dir.unwrap_or(usual).join(below))
                 };
-                task
+                (which, task)
             })
             .collect()
     }
@@ -631,15 +638,19 @@ mod tests {
         f.picked[2] = false;
         let usual = Path::new("D:/down");
         let tasks = f.tasks(f.found.as_ref().unwrap(), None, usual);
-        let dirs: Vec<_> = tasks.iter().map(|t| t.dir.clone().unwrap()).collect();
+        let dirs: Vec<_> = tasks.iter().map(|(_, t)| t.dir.clone().unwrap()).collect();
         assert_eq!(
             dirs,
             [usual.join("set"), usual.join("set").join("x").join("y")]
         );
+        assert_eq!((tasks[0].0, tasks[1].0), (0, 1));
 
         let f = found(&[("", "a")]);
         let one = f.tasks(f.found.as_ref().unwrap(), None, usual);
-        assert_eq!(one[0].dir, None, "a single file goes where files always go");
+        assert_eq!(
+            one[0].1.dir, None,
+            "a single file goes where files always go"
+        );
     }
 
     #[test]

@@ -843,7 +843,13 @@ async fn set_capture(
         return;
     };
     settings.capture = mode;
-    if let Reply::Error { error } = manager.handle(Command::SetSettings { settings }).await {
+    if let Reply::Error { error } = manager
+        .handle(Command::SetSettings {
+            settings,
+            only: Some(vec!["capture".into()]),
+        })
+        .await
+    {
         log.warn(&format!("cannot save the capture mode: {}", error.message));
     }
 }

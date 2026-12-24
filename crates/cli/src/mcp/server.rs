@@ -376,7 +376,13 @@ impl Server {
                 ))?;
                 let mut settings = self.settings().await?;
                 settings.speed_limit = limit;
-                match self.request(Command::SetSettings { settings }).await {
+                match self
+                    .request(Command::SetSettings {
+                        settings,
+                        only: Some(vec!["speed_limit".into()]),
+                    })
+                    .await
+                {
                     Ok(Reply::Ok) => to_json(&json!({"speed_limit": limit})),
                     Ok(other) => Err(output::unexpected_reply(&other).message),
                     Err(error) => Err(output::user_message(&error)),

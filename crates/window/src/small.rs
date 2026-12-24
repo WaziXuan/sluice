@@ -346,7 +346,10 @@ impl App {
             if always {
                 let mut settings = self.settings.clone();
                 settings.capture = CaptureMode::Direct;
-                commands.push(Command::SetSettings { settings });
+                commands.push(Command::SetSettings {
+                    settings,
+                    only: Some(vec!["capture".into()]),
+                });
             }
             self.small_requests(commands, lang.err_confirm());
         }

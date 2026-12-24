@@ -960,7 +960,11 @@ async fn manager_04d_revalidation_and_policy_off_before_dedupe() {
     // Switching policy to Off declines even with a matching correlation id.
     let mut off = fast_settings(CaptureMode::Off);
     off.download_dir = h.downloads.clone();
-    h.cmd(Command::SetSettings { settings: off }).await;
+    h.cmd(Command::SetSettings {
+        only: None,
+        settings: off,
+    })
+    .await;
     let declined = h
         .manager
         .capture_checked(capture_req(

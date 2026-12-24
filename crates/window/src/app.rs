@@ -170,29 +170,56 @@ pub struct NewPanel {
     pub referer: String,
     pub connections: u8,
     pub speed_limit: u64,
+    /// What was asked for and has no answer yet. Until then the dialog stays.
+    pub(crate) adding: Option<Adding>,
+    /// Why some of it was not added.
+    pub failed: Option<String>,
 }
 
+/// Downloads on their way to the service. Those it does not take stay in the dialog.
+#[derive(Debug, Default)]
+pub(crate) struct Adding {
+    /// The requests, and what each is for: the place of its link, file or row.
+    left: HashMap<u64, usize>,
+    added: BTreeSet<usize>,
+    failed: BTreeSet<usize>,
+    why: Option<String>,
+    links: Vec<String>,
+    paused: bool,
+    since: f64,
+}
+
+impl Adding {
+    /// It takes long enough to say so. Usually the answer is there at once.
+    pub fn slow(&self, now: f64) -> bool {
+        now - self.since >= ADDING_SHOWN
+    }
+}
+
+/// Seconds before a dialog shows that it waits for the service.
+pub(crate) const ADDING_SHOWN: f64 = 0.15;
+
 impl NewPanel {
-    /// The request for one link, with what was filled in under "more options".
-    /// One task for each link chosen in the batch dialog.
-    fn batch_tasks(&self) -> Vec<NewTask> {
+    /// One task for each link chosen in the batch dialog, with the number of its row.
+    fn batch_tasks(&self) -> Vec<(usize, NewTask)> {
         let Some(batch) = &self.batch else {
             return Vec::new();
         };
         let dir = batch.dir().map(PathBuf::from).or_else(|| self.dir.clone());
         let chosen = batch.chosen().into_iter();
         chosen
-            .map(|(link, name)| {
+            .map(|(number, link, name)| {
                 let mut task = NewTask::new(self.request(&link));
                 task.dir = dir.clone();
                 task.file_name = name;
                 task.connections = Some(self.connections);
                 task.speed_limit = (self.speed_limit > 0).then_some(self.speed_limit);
-                task
+                (number, task)
             })
             .collect()
     }
 
+    /// The request for one link, with what was filled in under "more options".
     pub fn request(&self, link: &str) -> RequestSpec {
         let url = model::with_sign_in(link, self.user.trim(), &self.password);
         let mut request = RequestSpec::new(url);
@@ -330,6 +357,9 @@ pub struct SettingsForm {
     base: Settings,
     /// Saves that have no answer yet, the oldest first; also those cut off with the connection.
     sent: Vec<Settings>,
+    /// The fields that saves without an answer are about. A later save names them again:
+    /// it may set one back, or follow one that is refused.
+    touched: Vec<String>,
     /// What the service had when it last said so while a save was on its way.
     heard: Option<Settings>,
     /// The last save did not work: what is on the page is not what the service has.
@@ -346,6 +376,7 @@ impl SettingsForm {
         SettingsForm {
             base: settings.clone(),
             sent: Vec::new(),
+            touched: Vec::new(),
             heard: None,
             unsaved: false,
             saved_at: None,
@@ -856,6 +887,7 @@ impl App {
                         batch.forget_sizes();
                     }
                 }
+                self.adding_cut_off();
                 self.plugins.scripts.on_error(None);
                 if let Some(r) = &mut self.relink {
                     (r.busy, r.waiting) = (false, false);
@@ -967,6 +999,20 @@ impl App {
         self.nothing_to_save();
     }
 
+    /// What the service has once it has said yes to the oldest save without an answer. The
+    /// news of it may still be on its way, and may bring changes made elsewhere.
+    fn just_saved(&self) -> Settings {
+        let form = &self.form;
+        let on_the_way = self.pending.values().filter(|i| **i == Intent::Settings);
+        let last = form.sent.len().checked_sub(on_the_way.count() + 1);
+        let Some(sent) = last.and_then(|i| form.sent.get(i)) else {
+            return self.settings.clone();
+        };
+        let had = form.heard.as_ref().unwrap_or(&form.base);
+        had.with(sent, &form.touched)
+            .unwrap_or_else(|_| sent.clone())
+    }
+
     /// The service did not take the settings: the window goes by the old ones, while the
     /// page keeps the new ones for the next try.
     fn settings_refused(&mut self) {
@@ -1026,6 +1072,16 @@ impl App {
         let Some(intent) = self.pending.remove(&seq) else {
             return;
         };
+        if intent == Intent::Add && self.is_adding(seq) {
+            let refusal = result.as_ref().err().map(|e| e.ui_text(self.lang));
+            if let Ok(reply) = result {
+                if !matches!(self.filter, Filter::All | Filter::Active) {
+                    self.show(Filter::All);
+                }
+                self.on_answer(reply, intent, ctx);
+            }
+            return self.on_added(seq, refusal);
+        }
         match result {
             result if matches!(intent, Intent::Resolve) => self.on_resolved(seq, result),
             Err(_) if intent == Intent::Size => self.on_probe(seq, Err(String::new())),
@@ -1112,6 +1168,11 @@ impl App {
                     self.selection.select_only(id);
                     self.scroll_to = Some(id);
                 }
+            }
+            (Intent::Settings, Reply::Ok) => {
+                self.form.unsaved = false;
+                self.form.saved_at = Some(self.now);
+                self.on_settings(self.just_saved(), true);
             }
             (intent, Reply::Settings { settings }) => {
                 if intent == Intent::Settings {
@@ -1576,7 +1637,89 @@ impl App {
         }
     }
 
-    /// Adds what the dialog describes and closes it.
+    fn is_adding(&self, seq: u64) -> bool {
+        let adding = self.new_panel.as_ref().and_then(|p| p.adding.as_ref());
+        adding.is_some_and(|a| a.left.contains_key(&seq))
+    }
+
+    /// The answer to one of the downloads the dialog waits for.
+    fn on_added(&mut self, seq: u64, refusal: Option<String>) {
+        let Some(adding) = self.new_panel.as_mut().and_then(|p| p.adding.as_mut()) else {
+            return;
+        };
+        let Some(which) = adding.left.remove(&seq) else {
+            return;
+        };
+        match refusal {
+            Some(why) => {
+                adding.failed.insert(which);
+                adding.why.get_or_insert(why);
+            }
+            None => {
+                adding.added.insert(which);
+            }
+        }
+        if adding.left.is_empty() {
+            self.end_adding(false);
+        }
+    }
+
+    /// Whether the rest arrived is not known, so it stays in the dialog, and that is said.
+    fn adding_cut_off(&mut self) {
+        let Some(adding) = self.new_panel.as_mut().and_then(|p| p.adding.as_mut()) else {
+            return;
+        };
+        let left: Vec<usize> = adding.left.drain().map(|(_, which)| which).collect();
+        adding.failed.extend(left);
+        self.end_adding(true);
+    }
+
+    /// Everything is answered. The dialog closes, or goes on with what was not added.
+    fn end_adding(&mut self, cut_off: bool) {
+        let lang = self.lang;
+        let Some(p) = &mut self.new_panel else {
+            return;
+        };
+        let Some(done) = p.adding.take() else {
+            return;
+        };
+        let (added, failed) = (done.added.len(), done.failed.len());
+        if failed == 0 {
+            self.new_panel = None;
+        } else {
+            let why = done.why.unwrap_or_default();
+            p.failed = Some(match (cut_off, failed) {
+                (true, _) => lang.err_add_unsure().into(),
+                (_, 1) if added == 0 => lang.because(lang.err_add(), &why),
+                _ => lang.because(&lang.not_added(failed), &why),
+            });
+            if added > 0 {
+                if let Some(batch) = &mut p.batch {
+                    batch.drop_rows(&done.added);
+                } else if p.plugin.found.is_some() && done.links.len() == 1 {
+                    for which in &done.added {
+                        p.plugin.picked[*which] = false;
+                    }
+                } else {
+                    let left = done.failed.iter().filter_map(|i| done.links.get(*i));
+                    p.links = left.cloned().collect::<Vec<_>>().join("\n");
+                    p.link_changed();
+                    p.probe_at = Some(self.now);
+                }
+            }
+            p.focus = true;
+        }
+        if added > 0 {
+            let note = match (added, done.paused) {
+                (1, true) => lang.added_later().into(),
+                (1, false) => lang.added().into(),
+                (n, _) => lang.added_many(n),
+            };
+            self.toast(note, Tone::Green);
+        }
+    }
+
+    /// Adds what the dialog describes. It closes once the service has it.
     pub fn submit_new(&mut self, paused: bool) {
         let Some(p) = &self.new_panel else {
             return;
@@ -1589,7 +1732,7 @@ impl App {
         if one && let Some(found) = &p.plugin.found {
             let chosen = p.plugin.tasks(found, p.dir.as_deref(), &self.default_dir());
             let alone = found.files.len() == 1;
-            let tasks = chosen.into_iter().map(|mut task| {
+            let tasks = chosen.into_iter().map(|(which, mut task)| {
                 if alone && !name.is_empty() {
                     task.file_name = Some(name.to_string());
                 }
@@ -1597,14 +1740,15 @@ impl App {
                     (p.connections != self.settings.connections).then_some(p.connections);
                 task.speed_limit = (p.speed_limit > 0).then_some(p.speed_limit);
                 task.paused = paused;
-                task
+                (which, task)
             });
-            let tasks: Vec<NewTask> = tasks.collect();
-            return self.add_tasks(tasks, paused);
+            let tasks: Vec<_> = tasks.collect();
+            return self.add_tasks(tasks, links, paused);
         }
-        let tasks: Vec<NewTask> = links
+        let tasks: Vec<_> = links
             .iter()
-            .map(|link| {
+            .enumerate()
+            .map(|(which, link)| {
                 let mut task = NewTask::new(p.request(link));
                 task.dir = p.dir.clone();
                 task.file_name = (one && !name.is_empty()).then(|| name.to_string());
@@ -1613,42 +1757,54 @@ impl App {
                     (p.connections != self.settings.connections).then_some(p.connections);
                 task.speed_limit = (p.speed_limit > 0).then_some(p.speed_limit);
                 task.paused = paused;
-                task
+                (which, task)
             })
             .collect();
-        self.add_tasks(tasks, paused);
+        self.add_tasks(tasks, links, paused);
     }
 
     /// Adds what was chosen in the batch dialog.
     pub fn submit_batch(&mut self, paused: bool) {
         let tasks = self.new_panel.as_ref().map(NewPanel::batch_tasks);
         let own = self.settings.connections;
-        let tasks = tasks.unwrap_or_default().into_iter().map(|mut task| {
-            task.connections = task.connections.filter(|n| *n != own);
-            task.paused = paused;
-            task
-        });
-        let tasks: Vec<NewTask> = tasks.collect();
-        self.add_tasks(tasks, paused);
+        let tasks = tasks
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(row, mut task)| {
+                task.connections = task.connections.filter(|n| *n != own);
+                task.paused = paused;
+                (row, task)
+            });
+        let tasks: Vec<_> = tasks.collect();
+        self.add_tasks(tasks, Vec::new(), paused);
     }
 
-    fn add_tasks(&mut self, tasks: Vec<NewTask>, paused: bool) {
-        if tasks.is_empty() {
+    fn add_tasks(&mut self, tasks: Vec<(usize, NewTask)>, links: Vec<String>, paused: bool) {
+        let waits = self.new_panel.as_ref().is_some_and(|p| p.adding.is_some());
+        if tasks.is_empty() || waits {
             return;
         }
-        self.new_panel = None;
-        let note = match (tasks.len() == 1, paused) {
-            (false, _) => self.lang.added_many(tasks.len()),
-            (true, true) => self.lang.added_later().into(),
-            (true, false) => self.lang.added().into(),
+        let mut adding = Adding {
+            links,
+            paused,
+            since: self.now,
+            ..Default::default()
         };
-        for task in tasks {
-            self.request(Command::Add { task }, Intent::Add);
+        for (which, task) in tasks {
+            if self.backend.is_some() {
+                let seq = self.request(Command::Add { task }, Intent::Add);
+                adding.left.insert(seq, which);
+            } else {
+                adding.added.insert(which);
+            }
         }
-        if !matches!(self.filter, Filter::All | Filter::Active) {
-            self.show(Filter::All);
+        let over = adding.left.is_empty();
+        if let Some(p) = &mut self.new_panel {
+            (p.adding, p.failed) = (Some(adding), None);
         }
-        self.toast(note, Tone::Green);
+        if over {
+            self.end_adding(false);
+        }
     }
 
     pub fn submit_relink(&mut self) {
@@ -1738,10 +1894,18 @@ impl App {
         if settings == self.settings {
             return self.nothing_to_save();
         }
+        if !self.pending.values().any(|i| *i == Intent::Settings) {
+            self.form.touched.clear();
+        }
+        let changed = settings.differing(&self.settings);
+        self.form.touched.extend(changed);
+        self.form.touched.sort();
+        self.form.touched.dedup();
+        let only = Some(self.form.touched.clone());
         self.settings = settings.clone();
         self.form.sent.push(settings.clone());
         self.lang = Lang::pick(&settings.language, crate::win::system_lang_zh());
-        self.request(Command::SetSettings { settings }, Intent::Settings);
+        self.request(Command::SetSettings { settings, only }, Intent::Settings);
         // The port opens or closes a moment after the change.
         self.bridge_at = self.now + 0.5;
     }

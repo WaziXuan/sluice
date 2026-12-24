@@ -265,6 +265,11 @@ pub enum Command {
     GetSettings,
     SetSettings {
         settings: Settings,
+        /// The fields that are meant. All others stay as the service has them, whatever
+        /// `settings` says, so that two places can change different things at once.
+        /// `None` = all of them, which is also what a service up to 0.3.3 does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<Vec<String>>,
     },
     /// After the reply, this connection also receives `ServerMessage::Event`.
     Subscribe,

@@ -239,7 +239,7 @@ impl Handler for FakeDaemon {
                 Command::GetSettings => Reply::Settings {
                     settings: state.settings.clone(),
                 },
-                Command::SetSettings { settings } => {
+                Command::SetSettings { settings, .. } => {
                     state.settings = settings;
                     Reply::Ok
                 }

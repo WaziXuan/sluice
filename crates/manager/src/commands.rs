@@ -315,8 +315,12 @@ impl Actor {
                     settings: self.settings.clone(),
                 }));
             }
-            Command::SetSettings { settings } => {
-                let out = self.handle_set_settings(settings);
+            Command::SetSettings { settings, only } => {
+                let settings = match only {
+                    Some(only) => self.settings.with(&settings, &only),
+                    None => Ok(settings),
+                };
+                let out = settings.and_then(|settings| self.handle_set_settings(settings));
                 let _ = reply.send(out);
             }
             // The daemon handles these before they reach the manager.

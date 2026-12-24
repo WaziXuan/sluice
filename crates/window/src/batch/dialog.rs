@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use crate::app::{FolderPick, NewPanel};
-use crate::dialogs::{buttons, folder, leaves, take_focus, title};
+use crate::dialogs::{add_note, buttons, folder, hold_still, leaves, take_focus, title};
 use crate::i18n::Lang;
 use crate::theme::*;
 use crate::widgets::*;
@@ -83,7 +83,7 @@ impl Dialog {
     }
 
     /// What would be added now: nothing while the names are still being worked out.
-    pub(crate) fn chosen(&self) -> Vec<(String, Option<String>)> {
+    pub(crate) fn chosen(&self) -> Vec<(usize, String, Option<String>)> {
         let settled = self.scan.is_none() && self.template == self.applied_template;
         match &self.preview {
             Some(preview) if settled && !self.editing => {
@@ -91,6 +91,23 @@ impl Dialog {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// These rows are on the list of downloads now; the links that are left stay.
+    pub(crate) fn drop_rows(&mut self, numbers: &std::collections::BTreeSet<usize>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        preview.drop_rows(numbers);
+        // One row for each line that is not empty.
+        let lines = self.read.lines().filter(|l| !l.trim().is_empty());
+        let left = lines
+            .enumerate()
+            .filter(|(i, _)| !numbers.contains(&(i + 1)));
+        self.read = left.map(|(_, line)| line).collect::<Vec<_>>().join("\n");
+        self.input.clone_from(&self.read);
+        self.asked.clear();
+        self.probes = None;
     }
 
     /// The folder picked here, if any.
@@ -143,8 +160,29 @@ pub(crate) fn show(
     panel: &mut NewPanel,
     default_dir: &Path,
     online: bool,
+    now: f64,
 ) -> Option<bool> {
-    let batch = panel.batch.as_mut()?;
+    let free = panel.adding.is_none();
+    // Taken out for this frame: the note above the buttons needs the rest of the panel.
+    let mut batch = panel.batch.take()?;
+    let go = show_batch(ctx, lang, panel, &mut batch, default_dir, (online, now));
+    if let Some(go) = go {
+        panel.batch = Some(batch);
+        return go.filter(|_| free);
+    }
+    None
+}
+
+/// `None` when the batch dialog was left for the one it came from.
+fn show_batch(
+    ctx: &egui::Context,
+    lang: Lang,
+    panel: &mut NewPanel,
+    batch: &mut Dialog,
+    default_dir: &Path,
+    (online, now): (bool, f64),
+) -> Option<Option<bool>> {
+    let free = panel.adding.is_none();
     if let Some(folder) = batch.folder.poll() {
         batch.picked_dir = Some(folder);
     }
@@ -164,19 +202,22 @@ pub(crate) fn show(
     let shown = dialog(id, ctx, width, |ui| {
         title(ui, lang.batch_add());
         if reviewing {
-            go = batch.preview_ui(ui, lang, &dir, online);
+            hold_still(ui, now, panel.adding.as_ref());
+            ui.add_enabled_ui(free, |ui| {
+                go = batch.preview_ui(ui, lang, &dir, online, |ui| add_note(ui, lang, now, panel));
+            });
         } else {
             back = batch.links_ui(ui, lang, &dir);
         }
     });
-    if back || leaves(&shown, !batch.input.trim().is_empty()) {
+    if free && (back || leaves(&shown, !batch.input.trim().is_empty())) {
         if reviewing {
             (batch.editing, batch.focus) = (true, true);
+            panel.failed = None;
         } else {
             // The links go along to where the user came from.
             let links = std::mem::take(&mut batch.input);
             let dir = batch.picked_dir.take();
-            panel.batch = None;
             if links.trim() != panel.links.trim() {
                 panel.links = links.trim().into();
                 panel.link_changed();
@@ -184,11 +225,13 @@ pub(crate) fn show(
             }
             panel.dir = dir.or(panel.dir.take());
             panel.focus = true;
+            ctx.request_repaint();
+            return None;
         }
         ctx.request_repaint();
-        return None;
+        return Some(None);
     }
-    go
+    Some(go)
 }
 
 impl Dialog {
@@ -241,7 +284,14 @@ impl Dialog {
     }
 
     /// The second step: what the links are and what they will be called.
-    fn preview_ui(&mut self, ui: &mut Ui, lang: Lang, dir: &Path, online: bool) -> Option<bool> {
+    fn preview_ui(
+        &mut self,
+        ui: &mut Ui,
+        lang: Lang,
+        dir: &Path,
+        online: bool,
+        note: impl FnOnce(&mut Ui),
+    ) -> Option<bool> {
         let mut retarget = false;
         if self.directory.as_deref() != Some(dir) {
             self.scan(ui.ctx(), dir);
@@ -348,6 +398,7 @@ impl Dialog {
                 ui.label(txt(sum, 12.0, text3()));
             }
         });
+        note(ui);
         ui.add_space(10.0);
         let mut go = None;
         buttons(ui, |ui| {
@@ -622,7 +673,7 @@ mod tests {
         };
         let dir = Path::new("chosen");
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui.ctx(), Lang::En, &mut panel, dir, true);
+            show(ui.ctx(), Lang::En, &mut panel, dir, true, 0.0);
         });
         ctx.memory_mut(|m| m.request_focus(egui::Id::new("batch-paste")));
         let typed = egui::RawInput {
@@ -630,7 +681,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(typed, |ui| {
-            show(ui.ctx(), Lang::En, &mut panel, dir, true);
+            show(ui.ctx(), Lang::En, &mut panel, dir, true, 0.0);
         });
         assert_eq!(panel.batch.as_ref().unwrap().input, "typed");
         // A paste goes to the cursor and leaves the rest.
@@ -646,7 +697,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(pasted, |ui| {
-            show(ui.ctx(), Lang::En, &mut panel, dir, true);
+            show(ui.ctx(), Lang::En, &mut panel, dir, true, 0.0);
         });
         let input = &panel.batch.as_ref().unwrap().input;
         assert_eq!(input, "http://127.0.0.1/file\ntyped");
@@ -699,7 +750,7 @@ mod tests {
                     ..Default::default()
                 };
                 let _ = ctx.run_ui(input, |ui| {
-                    show(ui.ctx(), Lang::En, panel, dir, true);
+                    show(ui.ctx(), Lang::En, panel, dir, true, 0.0);
                 });
             }
         };
@@ -759,7 +810,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run_ui(input, |ui| {
-                show(ui.ctx(), Lang::En, &mut panel, dir, true);
+                show(ui.ctx(), Lang::En, &mut panel, dir, true, 0.0);
             });
             let batch = panel.batch.as_ref().unwrap();
             assert!(batch.problems);

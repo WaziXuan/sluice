@@ -113,6 +113,14 @@ impl Preview {
         }
     }
 
+    /// Without these rows. The others move up, so what was asked about them is void.
+    pub fn drop_rows(&mut self, numbers: &std::collections::BTreeSet<usize>) {
+        self.rows.retain(|r| !numbers.contains(&r.number));
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            row.number = i + 1;
+        }
+    }
+
     pub fn cancel_selection(&mut self) {
         for row in &mut self.rows {
             row.selected = false;
@@ -137,7 +145,7 @@ impl Preview {
 
     /// The links to download, each with the name it must get. Unless the user chose one,
     /// by hand or with a template of their own, the server's name is the better one.
-    pub fn chosen(&self, own_template: bool) -> Vec<(String, Option<String>)> {
+    pub fn chosen(&self, own_template: bool) -> Vec<(usize, String, Option<String>)> {
         self.rows
             .iter()
             .filter(|r| r.selected && r.downloadable())
@@ -148,7 +156,7 @@ impl Preview {
                     (stem, ext) if r.manual.is_none() && says_nothing(ext) => stem.to_owned(),
                     _ => r.target.clone(),
                 });
-                Some((r.source()?.to_string(), name))
+                Some((r.number, r.source()?.to_string(), name))
             })
             .collect()
     }
@@ -728,12 +736,12 @@ mod tests {
         assert_eq!(
             p.chosen(false),
             [
-                (link("download.php?id=1"), None),
-                (link("c.pdf"), Some("mine.pdf".into())),
+                (1, link("download.php?id=1"), None),
+                (4, link("c.pdf"), Some("mine.pdf".into())),
             ]
         );
         assert!(p.retarget("Lesson-{index}.{ext}", &[]));
-        assert_eq!(p.chosen(true)[0].1.as_deref(), Some("Lesson-01"));
+        assert_eq!(p.chosen(true)[0].2.as_deref(), Some("Lesson-01"));
         // The problems are the broken link and the repeated one.
         let shown: Vec<_> = p.visible(true).map(|r| r.number).collect();
         assert_eq!(shown, [3, 5]);

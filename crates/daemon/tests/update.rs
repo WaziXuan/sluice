@@ -390,7 +390,11 @@ async fn turning_automatic_updates_on_installs_what_was_found() {
     pc.start();
     pc.status_when(|s| s.offer.is_some()).await;
     let settings = pc.settings(true);
-    pc.ask(Ask::SetSettings { settings }).await;
+    pc.ask(Ask::SetSettings {
+        only: None,
+        settings,
+    })
+    .await;
     pc.running(NEW).await;
     pc.first_ends().await;
     pc.end().await;

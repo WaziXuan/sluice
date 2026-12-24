@@ -103,7 +103,10 @@ impl Running {
     }
 
     async fn settings(&self, settings: Settings) {
-        let reply = self.client.request(IpcCommand::SetSettings { settings });
+        let reply = self.client.request(IpcCommand::SetSettings {
+            only: None,
+            settings,
+        });
         assert_eq!(reply.await.expect("settings"), Reply::Ok);
     }
 

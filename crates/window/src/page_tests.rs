@@ -15,7 +15,7 @@ fn asked(from: &Receiver<WorkerMsg>) -> Vec<(u64, Command)> {
 
 fn saved(from: &Receiver<WorkerMsg>) -> Vec<(u64, Settings)> {
     let sets = asked(from).into_iter().filter_map(|(seq, c)| match c {
-        Command::SetSettings { settings } => Some((seq, settings)),
+        Command::SetSettings { settings, .. } => Some((seq, settings)),
         _ => None,
     });
     sets.collect()
@@ -221,7 +221,11 @@ fn frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) {
 }
 
 fn added(from: &Receiver<WorkerMsg>) -> Vec<NewTask> {
-    let adds = asked(from).into_iter().filter_map(|(_, c)| match c {
+    adds(asked(from))
+}
+
+fn adds(sent: Vec<(u64, Command)>) -> Vec<NewTask> {
+    let adds = sent.into_iter().filter_map(|(_, c)| match c {
         Command::Add { task } => Some(task),
         _ => None,
     });
@@ -258,13 +262,20 @@ fn enter_right_after_typing_adds_that_link_and_nothing_of_the_last_one() {
             press(Key::Enter),
         ];
         frame(&ctx, &mut app, typed);
-        let tasks = added(&from);
+        let sent = asked(&from);
+        let (seq, _) = *sent
+            .iter()
+            .find(|(_, c)| matches!(c, Command::Add { .. }))
+            .unwrap();
+        let tasks = adds(sent);
         assert_eq!(tasks.len(), 1, "plugin: {plugin}");
         assert_eq!(tasks[0].request.url, "https://a.test/s/xyz");
         assert_eq!((&tasks[0].file_name, &tasks[0].variant), (&None, &None));
-        assert!(app.new_panel.is_none());
         frame(&ctx, &mut app, vec![press(Key::Enter)]);
         assert!(added(&from).is_empty(), "once is enough");
+        let result = Ok(Reply::Ok);
+        app.on_incoming(Incoming::Reply { seq, result }, &ctx);
+        assert!(app.new_panel.is_none());
     }
 }
 
@@ -430,4 +441,168 @@ fn the_pages_and_dialogs_come_to_rest() {
         let least = if ctx.text_edit_focused() { 0.3 } else { 1.0 };
         assert!(wait > least, "{name}: awake again after {wait} s");
     }
+}
+
+fn answer(app: &mut App, ctx: &egui::Context, seq: u64, ok: bool) {
+    let result = if ok { Ok(Reply::Ok) } else { Err(refused()) };
+    app.on_incoming(Incoming::Reply { seq, result }, ctx);
+}
+
+/// The fields a save is about.
+fn named(from: &Receiver<WorkerMsg>) -> Vec<(u64, Vec<String>)> {
+    let sets = asked(from).into_iter().filter_map(|(seq, c)| match c {
+        Command::SetSettings { only, .. } => Some((seq, only.expect("never all of them"))),
+        _ => None,
+    });
+    sets.collect()
+}
+
+#[test]
+fn a_save_names_what_changed_and_what_is_still_on_its_way() {
+    let (ctx, mut app, from) = settings_page();
+    let was = app.settings.connections;
+    change(&mut app, |s| s.connections = 5);
+    let (first, names) = named(&from).pop().unwrap();
+    assert_eq!(names, ["connections"]);
+    // Set back, with something else, before the first one is answered.
+    change(&mut app, |s| (s.connections, s.max_active) = (was, 7));
+    let (second, names) = named(&from).pop().unwrap();
+    assert_eq!(names, ["connections", "max_active"]);
+    answer(&mut app, &ctx, first, true);
+    answer(&mut app, &ctx, second, true);
+    change(&mut app, |s| s.server_date = !s.server_date);
+    assert_eq!(named(&from).pop().unwrap().1, ["server_date"]);
+}
+
+/// The service answers a save with a plain yes; what it has now comes as news, before or
+/// after that.
+#[test]
+fn after_a_save_the_page_follows_changes_made_elsewhere() {
+    for news_first in [true, false] {
+        let (ctx, mut app, from) = settings_page();
+        change(&mut app, |s| s.connections = 5);
+        let (seq, _) = named(&from).pop().unwrap();
+        let settings = app.settings.clone();
+        let news = |settings| Incoming::Settings { settings };
+        if news_first {
+            app.on_incoming(news(settings.clone()), &ctx);
+        }
+        answer(&mut app, &ctx, seq, true);
+        assert_eq!(app.form.draft.connections, 5);
+        assert!(app.form.saved_at.is_some(), "it says that it is saved");
+        if !news_first {
+            app.on_incoming(news(settings.clone()), &ctx);
+        }
+        // Another program sets the same field.
+        let mut other = settings;
+        other.connections = 9;
+        app.on_incoming(news(other), &ctx);
+        assert_eq!(app.form.draft.connections, 9, "news first: {news_first}");
+        app.form.due = Some(app.now);
+        app.save_settings();
+        assert!(named(&from).is_empty(), "nothing was changed here");
+    }
+}
+
+fn open_links(links: &str) -> (egui::Context, App, Receiver<WorkerMsg>) {
+    let (ctx, mut app, from) = main_window(vec![]);
+    app.connected = true;
+    app.open_new(links);
+    (ctx, app, from)
+}
+
+fn seqs(from: &Receiver<WorkerMsg>) -> Vec<u64> {
+    let adds = asked(from).into_iter();
+    let adds = adds.filter(|(_, c)| matches!(c, Command::Add { .. }));
+    adds.map(|(seq, _)| seq).collect()
+}
+
+#[test]
+fn a_refused_download_stays_in_the_dialog_with_all_that_was_filled_in() {
+    let (ctx, mut app, from) = open_links("https://a.test/x");
+    let p = app.new_panel.as_mut().unwrap();
+    (p.file_name, p.name_edited, p.user) = ("mine.zip".into(), true, "me".into());
+    app.submit_new(false);
+    app.submit_new(false);
+    let sent = seqs(&from);
+    assert_eq!(sent.len(), 1, "once, however often it is clicked");
+    answer(&mut app, &ctx, sent[0], false);
+    let p = app.new_panel.as_ref().expect("it stays");
+    assert_eq!((&*p.links, &*p.file_name), ("https://a.test/x", "mine.zip"));
+    assert_eq!(p.user, "me");
+    assert!(p.failed.as_ref().unwrap().starts_with("无法添加下载："));
+    assert!(app.toasts.is_empty(), "it is said in the dialog");
+    app.submit_new(false);
+    let sent = seqs(&from);
+    answer(&mut app, &ctx, sent[0], true);
+    assert!(app.new_panel.is_none());
+}
+
+#[test]
+fn of_several_only_what_was_not_added_stays() {
+    let links = "https://a.test/1\nhttps://a.test/2\nhttps://a.test/3";
+    for batch in [false, true] {
+        // Every way the three answers can turn out, forwards and backwards.
+        for case in 0..16u32 {
+            let (ctx, mut app, from) = open_links(links);
+            if batch {
+                let p = app.new_panel.as_mut().unwrap();
+                p.batch = Some(crate::batch::Dialog::preview_of(links));
+                app.submit_batch(false);
+            } else {
+                app.submit_new(false);
+            }
+            let mut sent: Vec<(usize, u64)> = seqs(&from).into_iter().enumerate().collect();
+            assert_eq!(sent.len(), 3);
+            if case & 8 != 0 {
+                sent.reverse();
+            }
+            for (i, seq) in &sent {
+                assert!(app.new_panel.is_some());
+                answer(&mut app, &ctx, *seq, case & (1 << i) == 0);
+            }
+            let left: Vec<String> = (0..3)
+                .filter(|i| case & (1 << i) != 0)
+                .map(|i| format!("https://a.test/{}", i + 1))
+                .collect();
+            if left.is_empty() {
+                assert!(app.new_panel.is_none());
+                continue;
+            }
+            // Trying again asks for these and for nothing else.
+            if batch {
+                app.submit_batch(false);
+            } else {
+                app.submit_new(false);
+            }
+            let again: Vec<String> = added(&from).into_iter().map(|t| t.request.url).collect();
+            assert_eq!(again, left, "batch: {batch}, case {case}");
+        }
+    }
+}
+
+#[test]
+fn a_connection_lost_while_adding_is_said_and_keeps_the_links() {
+    let (ctx, mut app, from) = open_links("https://a.test/1\nhttps://a.test/2");
+    app.submit_new(false);
+    let sent = seqs(&from);
+    answer(&mut app, &ctx, sent[0], true);
+    let gone = crate::backend::Trouble::Lost;
+    app.on_incoming(Incoming::Disconnected(gone), &ctx);
+    let p = app.new_panel.as_ref().unwrap();
+    assert_eq!(p.links, "https://a.test/2");
+    assert_eq!(p.failed.as_deref(), Some(app.lang.err_add_unsure()));
+    assert!(p.adding.is_none());
+}
+
+#[test]
+fn an_answer_to_a_closed_dialog_leaves_the_next_one_alone() {
+    let (ctx, mut app, from) = open_links("https://a.test/1");
+    app.submit_new(false);
+    let sent = seqs(&from);
+    app.open_new("https://b.test/2");
+    answer(&mut app, &ctx, sent[0], false);
+    let p = app.new_panel.as_ref().unwrap();
+    assert!(p.links == "https://b.test/2" && p.failed.is_none());
+    assert_eq!(app.toasts.len(), 1, "and it is not kept quiet");
 }

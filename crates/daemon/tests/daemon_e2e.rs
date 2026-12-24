@@ -328,6 +328,7 @@ async fn correlated_capture_retries_create_one_task_and_save_anyway_creates_anot
     let client = daemon.connect(Duration::from_secs(10)).await;
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: Settings {
                 download_dir: home.downloads(),
                 capture: CaptureMode::Ask,
@@ -398,6 +399,7 @@ async fn forged_correlation_and_policy_changes_cannot_rebind_an_intent() {
     let mut daemon = Daemon::start(&home, &random_pipe("forged-correlation"), &[]);
     let client = daemon.connect(Duration::from_secs(10)).await;
     let settings = |mode| IpcCommand::SetSettings {
+        only: None,
         settings: Settings {
             download_dir: home.downloads(),
             capture: mode,
@@ -496,6 +498,7 @@ async fn capture_variant_and_track_reach_the_loopback_hls_engine() {
     assert!(client.supports("track") && client.supports("corr"));
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: Settings {
                 download_dir: home.downloads(),
                 capture: CaptureMode::Direct,
@@ -571,6 +574,7 @@ async fn wire_queue_priority_sets_restores_and_keeps_legacy_pause() {
     assert!(client.supports("qprio"));
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: Settings {
                 download_dir: home.downloads(),
                 max_active: 1,
@@ -776,7 +780,10 @@ async fn set_download_dir(client: &Client, home: &Home) {
         ..Settings::default()
     };
     client
-        .request(IpcCommand::SetSettings { settings })
+        .request(IpcCommand::SetSettings {
+            only: None,
+            settings,
+        })
         .await
         .expect("set settings");
 }
@@ -1158,6 +1165,7 @@ async fn await_confirm_launches_the_window_next_to_the_daemon() {
     set_download_dir(&client, &home).await;
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: Settings {
                 download_dir: home.downloads(),
                 capture: CaptureMode::Ask,
@@ -1415,6 +1423,7 @@ async fn correlation_and_queue_priority_survive_a_daemon_restart() {
     let client = daemon.connect(Duration::from_secs(10)).await;
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: Settings {
                 download_dir: home.downloads(),
                 max_active: 1,
@@ -1536,6 +1545,7 @@ async fn site_rules_reject_bad_hosts_and_keep_previous_rules() {
     };
     let reply = client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: rules(&[
                 ("SITE-A.TEST.", SiteCaptureRule::Browser),
                 ("site-b.test", SiteCaptureRule::Ask),
@@ -1563,6 +1573,7 @@ async fn site_rules_reject_bad_hosts_and_keep_previous_rules() {
     ] {
         let error = client
             .request(IpcCommand::SetSettings {
+                only: None,
                 settings: Settings {
                     download_dir: home.downloads(),
                     capture_site_rules: Some(bad.into_iter().collect()),
@@ -1576,6 +1587,7 @@ async fn site_rules_reject_bad_hosts_and_keep_previous_rules() {
     // An update that omits the field preserves the stored rules; an empty map clears them.
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: Settings {
                 download_dir: home.downloads(),
                 capture: sluice_core::CaptureMode::Ask,
@@ -1591,6 +1603,7 @@ async fn site_rules_reject_bad_hosts_and_keep_previous_rules() {
     assert_eq!(settings.capture_site_rules.expect("rules").len(), 2);
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: rules(&[]),
         })
         .await
@@ -1675,6 +1688,7 @@ async fn priority_waiting_task_starts_before_normal_waiter_after_slot_frees() {
     let client = daemon.connect(Duration::from_secs(10)).await;
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: Settings {
                 download_dir: home.downloads(),
                 connections: 1,
@@ -2385,6 +2399,7 @@ async fn real_daemon_duplicate_candidate_reused_and_save_anyway_match_wire_contr
     let client = daemon.connect(Duration::from_secs(10)).await;
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: Settings {
                 download_dir: home.downloads(),
                 capture: CaptureMode::Direct,
@@ -2561,6 +2576,7 @@ async fn real_daemon_priority_finishes_byte_exact_and_keeps_manual_pause_across_
     let client = daemon.connect(Duration::from_secs(10)).await;
     client
         .request(IpcCommand::SetSettings {
+            only: None,
             settings: Settings {
                 download_dir: home.downloads(),
                 connections: 1,

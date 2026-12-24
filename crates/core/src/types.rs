@@ -333,6 +333,42 @@ pub struct Settings {
     pub language: String,
 }
 
+impl Settings {
+    fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        match serde_json::to_value(self) {
+            Ok(serde_json::Value::Object(fields)) => fields,
+            _ => Default::default(),
+        }
+    }
+
+    /// The names of the fields that are not as in `other`.
+    pub fn differing(&self, other: &Settings) -> Vec<String> {
+        let (mine, theirs) = (self.fields(), other.fields());
+        let mut names: Vec<String> = mine.keys().chain(theirs.keys()).cloned().collect();
+        names.sort();
+        names.dedup();
+        names.retain(|name| mine.get(name) != theirs.get(name));
+        names
+    }
+
+    /// These settings with the fields `only` taken from `new`. A name that is no field is an
+    /// error: what it stands for would not be saved.
+    pub fn with(&self, new: &Settings, only: &[String]) -> Result<Settings, crate::Error> {
+        let (mut fields, new) = (self.fields(), new.fields());
+        for name in only {
+            if let Some(value) = new.get(name) {
+                fields.insert(name.clone(), value.clone());
+            } else if name != "capture_site_rules" {
+                // Without site rules in an update the ones there are stay.
+                let what = format!("没有名为“{name}”的设置");
+                return Err(crate::Error::new(crate::ErrorKind::InvalidInput, what));
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(fields))
+            .map_err(|e| crate::Error::new(crate::ErrorKind::InvalidInput, e.to_string()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteCaptureRule {
@@ -478,6 +514,54 @@ mod tests {
             assert_eq!(Category::of(name, TaskKind::Http), want, "{name}");
         }
         assert_eq!(Category::of("index", TaskKind::Hls), Category::Video);
+    }
+
+    /// Two places start from the same settings and each changes one field. For every two
+    /// fields both changes last; for the same field the later one does.
+    #[test]
+    fn changes_to_different_settings_do_not_undo_each_other() {
+        let old = Settings::default();
+        let new = Settings {
+            download_dir: "D:/x".into(),
+            connections: 5,
+            max_active: 7,
+            speed_limit: 9,
+            capture: CaptureMode::Off,
+            capture_min_bytes: 1,
+            capture_skip_ext: vec!["iso".into()],
+            capture_site_rules: Some([("a.test".to_string(), SiteCaptureRule::Ask)].into()),
+            proxy: ProxySetting::System,
+            proxy_fallback: false,
+            remux_mp4: false,
+            notify_done: false,
+            progress_window: false,
+            done_window: true,
+            category_folders: true,
+            server_date: true,
+            user_agent: "me".into(),
+            ndm_bridge: false,
+            ndm_panel: false,
+            auto_update: true,
+            language: "en".into(),
+        };
+        let names = new.differing(&old);
+        assert_eq!(names.len(), 21, "every field: {names:?}");
+        for a in &names {
+            let first = old.with(&new, std::slice::from_ref(a)).unwrap();
+            assert_eq!(first.differing(&old), [a.as_str()]);
+            for b in &names {
+                let both = first.with(&new, std::slice::from_ref(b)).unwrap();
+                let mut want = vec![a.clone(), b.clone()];
+                want.sort();
+                want.dedup();
+                assert_eq!(both.differing(&old), want);
+            }
+        }
+        assert_eq!(old.with(&new, &[]).unwrap(), old);
+        assert_eq!(old.with(&new, &names).unwrap(), new);
+        // Leaving out the site rules keeps them.
+        assert_eq!(new.with(&old, &["capture_site_rules".into()]).unwrap(), new);
+        assert!(old.with(&new, &["speed_limits".into()]).is_err());
     }
 
     #[test]

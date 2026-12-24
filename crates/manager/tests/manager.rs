@@ -1095,6 +1095,36 @@ async fn events_report_state_changes_and_limit_progress() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn two_places_that_save_from_the_same_view_both_keep_their_change() {
+    let h = Harness::new(fast_settings()).await;
+    let view = fast_settings();
+    let save = |settings, name: &str| Command::SetSettings {
+        settings,
+        only: Some(vec![name.to_string()]),
+    };
+    let mut page = view.clone();
+    page.max_active = 7;
+    let mut client = view.clone();
+    client.speed_limit = 12_345;
+    assert!(matches!(h.cmd(save(page, "max_active")).await, Reply::Ok));
+    let reply = h.cmd(save(client.clone(), "speed_limit")).await;
+    assert!(matches!(reply, Reply::Ok));
+    let has = || async {
+        match h.cmd(Command::GetSettings).await {
+            Reply::Settings { settings } => settings,
+            other => panic!("{other:?}"),
+        }
+    };
+    let settings = has().await;
+    assert_eq!((settings.max_active, settings.speed_limit), (7, 12_345));
+    // A name nobody knows is refused, and nothing is saved.
+    client.speed_limit = 1;
+    let reply = h.cmd(save(client, "speedlimit")).await;
+    assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
+    assert_eq!(has().await, settings);
+}
+
+#[tokio::test(start_paused = true)]
 async fn capture_off_within_two_seconds_declines_same_url() {
     let h = Harness::new(Settings {
         capture: CaptureMode::Ask,
@@ -1128,7 +1158,11 @@ async fn capture_off_within_two_seconds_declines_same_url() {
         ..fast_settings()
     };
     assert!(matches!(
-        h.cmd(Command::SetSettings { settings: next }).await,
+        h.cmd(Command::SetSettings {
+            only: None,
+            settings: next
+        })
+        .await,
         Reply::Settings { .. } | Reply::Ok
     ));
     let reply = h.cmd(Command::Capture { capture: make() }).await;

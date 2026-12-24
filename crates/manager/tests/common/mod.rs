@@ -440,7 +440,11 @@ impl Harness {
     }
 
     pub async fn set_settings(&self, settings: Settings) -> Reply {
-        self.cmd(Command::SetSettings { settings }).await
+        self.cmd(Command::SetSettings {
+            only: None,
+            settings,
+        })
+        .await
     }
 
     pub async fn wait_until_probe_calls(&self, count: usize) {

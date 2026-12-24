@@ -202,6 +202,8 @@ texts! {
     err_show: "无法打开主窗口", "Couldn't open Sluice";
     err_relink: "无法更换链接", "Couldn't replace the link";
     err_add: "无法添加下载", "Couldn't add the download";
+    err_add_unsure: "无法确认是否已添加：连接断开了，请先看一下列表", "Couldn't confirm that this was added: the connection was lost. Check the list first";
+    adding: "正在添加…", "Adding…";
     err_refused: "无法获取文件信息：网站拒绝访问，可能需要登录", "Couldn't get the file details: the site refused. It may need a sign-in";
     err_tune: "无法更改任务", "Couldn't change the download";
     // Settings
@@ -321,6 +323,14 @@ impl Lang {
         match self {
             Lang::Zh => format!("已添加 {n} 个下载"),
             Lang::En => format!("{n} downloads added"),
+        }
+    }
+
+    pub fn not_added(self, n: usize) -> String {
+        match (self, n) {
+            (Lang::Zh, n) => format!("有 {n} 个没有加上"),
+            (Lang::En, 1) => "One download wasn't added".into(),
+            (Lang::En, n) => format!("{n} downloads weren't added"),
         }
     }
 

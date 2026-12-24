@@ -377,7 +377,13 @@ async fn run_limit(client: &Client, bytes: u64, json: bool) -> i32 {
         Err(error) => return report_error(json, &error, EXIT_FAILURE),
     };
     settings.speed_limit = bytes;
-    match client.request(Command::SetSettings { settings }).await {
+    match client
+        .request(Command::SetSettings {
+            settings,
+            only: Some(vec!["speed_limit".into()]),
+        })
+        .await
+    {
         Ok(Reply::Ok) => {
             if json {
                 finish_json(&json!({"speed_limit": bytes}))
