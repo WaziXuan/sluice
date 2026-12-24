@@ -502,6 +502,11 @@ impl Updater {
             }
             before += file.size;
         }
+        let folder = stage.to_path_buf();
+        tokio::task::spawn_blocking(move || swap::sync(&folder))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            .map_err(io)?;
         // Better to find out now than after the old version has ended.
         let exe = stage.join("sluice.exe");
         let says = tokio::task::spawn_blocking(move || says_version(&exe)).await;
