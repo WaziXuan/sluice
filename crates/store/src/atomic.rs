@@ -66,6 +66,19 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// `read_optional` that gives another program half a second to let go of the file.
+pub(crate) fn read_patiently(path: &Path) -> Result<Option<Vec<u8>>> {
+    for _ in 0..10 {
+        match fs::read(path) {
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => break,
+        }
+    }
+    read_optional(path)
+}
+
 /// Renames a damaged file to `<name>.bad`, or `<name>.bad.1`, `<name>.bad.2`...
 /// when that name is taken. Never deletes anything.
 pub(crate) fn quarantine(path: &Path) -> Result<PathBuf> {
@@ -95,7 +108,7 @@ pub(crate) fn quarantine(path: &Path) -> Result<PathBuf> {
         }
         match fs::rename(path, &candidate) {
             Ok(()) => {
-                eprintln!("sluice-store: 已损坏的文件改为 {}", candidate.display());
+                sluice_core::note(&format!("已损坏的文件改为 {}", candidate.display()));
                 return Ok(candidate);
             }
             // Someone else created the candidate in the meantime; try the next number.

@@ -51,8 +51,8 @@ pub(crate) fn encode(fields: serde_json::Map<String, serde_json::Value>) -> Resu
 
 /// Prints a one-line notice about a skipped newer file (no secrets involved).
 pub(crate) fn report_future(path: &Path, version: u64) {
-    eprintln!(
-        "sluice-store: 跳过 {}：格式版本 {version} 比当前支持的 {FORMAT_VERSION} 新，未改动该文件",
+    sluice_core::note(&format!(
+        "跳过 {}：格式版本 {version} 比当前支持的 {FORMAT_VERSION} 新，未改动该文件",
         path.display()
-    );
+    ));
 }

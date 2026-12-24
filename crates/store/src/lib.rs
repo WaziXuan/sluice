@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use sluice_core::{CheckpointSink, Error, ErrorKind, Result, Settings, TaskId, TaskRecord};
+use sluice_core::{CheckpointSink, Error, ErrorKind, Result, Settings, TaskId, TaskRecord, note};
 
 pub use indexes::*;
 
@@ -67,7 +67,10 @@ impl Store {
             settings_lock: Mutex::new(()),
             index_lock: Mutex::new(()),
         };
-        store.persist_counter(next)?;
+        // A full or read-only drive must not keep the program from starting.
+        if counter != Some(next) {
+            store.persist_counter(next)?;
+        }
         Ok(store)
     }
 
@@ -83,14 +86,27 @@ impl Store {
         Ok(TaskId(id))
     }
 
-    /// Damaged files are renamed to `.bad` and skipped.
+    /// Damaged files are renamed to `.bad` and skipped. One that cannot be read stays as
+    /// it is and is only left out until the next start.
     pub fn load_tasks(&self) -> Result<Vec<TaskRecord>> {
         let tasks_dir = self.root.join("tasks");
         let mut records = Vec::new();
+        let mut skipped = 0;
         for (id, path) in task_files(&tasks_dir)? {
-            let bytes = match atomic::read_optional(&path)? {
-                Some(bytes) => bytes,
-                None => continue,
+            // When something holds the whole folder, waiting for each file takes too long.
+            let read = if skipped < 4 {
+                atomic::read_patiently(&path)
+            } else {
+                atomic::read_optional(&path)
+            };
+            let bytes = match read {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(error) => {
+                    skipped += 1;
+                    note(&format!("task {id} is left out: {}", error.message));
+                    continue;
+                }
             };
             match tasks::decode(&bytes) {
                 Loaded::Task(record) => {
@@ -102,7 +118,9 @@ impl Store {
                 Loaded::Damaged => {
                     let task_lock = self.task_lock(id);
                     let _guard = lock(&task_lock);
-                    atomic::quarantine(&path)?;
+                    if let Err(error) = atomic::quarantine(&path) {
+                        note(&format!("task {id} is left out: {}", error.message));
+                    }
                 }
             }
         }

@@ -52,6 +52,8 @@ fn main() {
         }
     };
     daemon::install_panic_hook(Arc::clone(&log));
+    let notes = Arc::clone(&log);
+    sluice_core::set_note_sink(move |line| notes.warn(line));
     if panic_test {
         // Test hook: verify the panic hook writes a scrubbed line to the log.
         panic!("simulated panic?token=SECRET");
