@@ -702,13 +702,11 @@ fn handle_task_event(
         }
         TaskState::Failed { error } => {
             state.no_question(task.id);
-            if state.under_way.remove(&task.id) {
-                if !live.progress.shows(task.id) {
-                    let notify = live.notify_done.load(Ordering::SeqCst);
-                    let body = format!("{}\n{}", task.file_name, words::reason(error));
-                    let title = words::t("下载失败", "Download failed");
-                    notify_result(title, body, log, notify);
-                }
+            if state.under_way.remove(&task.id) && !live.progress.shows(task.id) {
+                let notify = live.notify_done.load(Ordering::SeqCst);
+                let body = format!("{}\n{}", task.file_name, words::reason(error));
+                let title = words::t("下载失败", "Download failed");
+                notify_result(title, body, log, notify);
             }
         }
         _ => {
