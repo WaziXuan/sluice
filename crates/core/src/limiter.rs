@@ -5,12 +5,19 @@ use std::{
 
 use tokio::{sync::Notify, time::Instant};
 
+/// Timers fire up to this much late. The time lost is made up for, or many short turns one
+/// after the other would never reach a high limit.
+const LATE: Duration = Duration::from_millis(50);
+
 /// Speed limit shared by all connections. Callers reserve bytes, then wait for their turn.
 /// A limiter can have a parent, so one task's own limit also counts towards the global one.
 pub struct RateLimiter {
     state: Mutex<State>,
     changed: Notify,
     parent: Option<Arc<RateLimiter>>,
+    /// Held while waiting at the parent, so that each child stands there only once:
+    /// a task with many connections gets no more than one with few.
+    at_parent: tokio::sync::Mutex<()>,
 }
 
 struct State {
@@ -31,6 +38,7 @@ impl RateLimiter {
             }),
             changed: Notify::new(),
             parent: None,
+            at_parent: tokio::sync::Mutex::default(),
         }
     }
 
@@ -46,11 +54,12 @@ impl RateLimiter {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Takes effect at once, also for callers that are already waiting.
     /// The limit in bytes per second; 0 = none.
     pub fn limit(&self) -> u64 {
         self.lock().bytes_per_sec
     }
+
+    /// Takes effect at once, also for callers that are already waiting.
     pub fn set(&self, bytes_per_sec: u64) {
         {
             let mut s = self.lock();
@@ -64,14 +73,18 @@ impl RateLimiter {
     /// Call after receiving `n` bytes; returns when the next read may start.
     /// Dropping the future gives the unused part of its turn back.
     pub async fn acquire(&self, n: u64) {
-        let mut limiter = self;
-        loop {
-            limiter.wait(n).await;
-            match &limiter.parent {
-                Some(parent) => limiter = parent,
-                None => return,
-            }
+        self.wait(n).await;
+        let Some(parent) = &self.parent else { return };
+        if parent.is_free() {
+            return;
         }
+        let _turn = self.at_parent.lock().await;
+        Box::pin(parent.acquire(n)).await;
+    }
+
+    /// No limit here or above.
+    fn is_free(&self) -> bool {
+        self.limit() == 0 && self.parent.as_ref().is_none_or(|parent| parent.is_free())
     }
 
     async fn wait(&self, n: u64) {
@@ -87,7 +100,9 @@ impl RateLimiter {
                 }
                 let rate = s.bytes_per_sec as f64;
                 let cost = Duration::from_secs_f64(left / rate);
-                s.next_free = s.next_free.max(Instant::now()) + cost;
+                let now = Instant::now();
+                let start = s.next_free.max(now.checked_sub(LATE).unwrap_or(now));
+                s.next_free = start + cost;
                 let turn = Turn {
                     limiter: self,
                     until: s.next_free,
@@ -199,5 +214,68 @@ mod tests {
         let t = Instant::now();
         slow.acquire(100).await;
         assert!(t.elapsed().as_secs() >= 10);
+    }
+
+    /// Real time: timers fire late, and that must not add up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_high_limit_is_reached() {
+        let rate = 100 << 20;
+        for parent_rate in [0, rate] {
+            let parent = Arc::new(RateLimiter::new(parent_rate));
+            let child = Arc::new(RateLimiter::child(parent, rate));
+            let t = Instant::now();
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..16 {
+                let child = child.clone();
+                tasks.spawn(async move {
+                    for _ in 0..200 {
+                        child.acquire(16 << 10).await;
+                    }
+                });
+            }
+            while tasks.join_next().await.is_some() {}
+            // 50 MiB.
+            let secs = t.elapsed().as_secs_f64();
+            assert!((0.4..1.5).contains(&secs), "{parent_rate}: {secs}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn children_share_the_parent_equally_however_many_callers_they_have() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let parent = Arc::new(RateLimiter::new(1000));
+        let mut children = Vec::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        for callers in [16, 2] {
+            let child = Arc::new(RateLimiter::child(parent.clone(), 0));
+            let got = Arc::new(AtomicU64::new(0));
+            children.push(got.clone());
+            for _ in 0..callers {
+                let (child, got) = (child.clone(), got.clone());
+                tasks.spawn(async move {
+                    loop {
+                        child.acquire(10).await;
+                        got.fetch_add(10, Ordering::Relaxed);
+                    }
+                });
+            }
+        }
+        // Callers that give up while waiting must not block the others.
+        for _ in 0..50 {
+            let child = RateLimiter::child(parent.clone(), 0);
+            tokio::select! {
+                _ = async { tokio::join!(child.acquire(10), child.acquire(10)) } => {}
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        let before: Vec<_> = children.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let got: Vec<_> = children
+            .iter()
+            .zip(before)
+            .map(|(c, before)| c.load(Ordering::Relaxed) - before)
+            .collect();
+        assert!(got[0].abs_diff(got[1]) <= 500, "{got:?}");
+        assert!((19_000..=21_000).contains(&(got[0] + got[1])), "{got:?}");
     }
 }
