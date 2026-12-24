@@ -333,7 +333,7 @@ impl App {
                 Tone::Accent => (FontId::new(13.0, semibold()), text()),
                 _ => (plain(12.0), text2()),
             };
-            let g = cut_tabular(p, &first, font, color, room);
+            let g = cut(p, &first, font, color, room);
             p.galley(egui::pos2(left, r.top() + y - g.size().y / 2.0), g, color);
             let g = cut(p, &second, plain(11.0), text3(), room);
             p.galley(
@@ -1686,7 +1686,11 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
             let speed = fmt::fmt_speed(t.bytes_per_sec);
             let at = egui::pos2(from, lower);
             let font = plain(12.0);
-            from = paint_tabular(p, at, Align2::LEFT_CENTER, &speed, font, text2()).right() + 8.0;
+            // Plain digits: padded ones would not begin under the bar.
+            from = p
+                .text(at, Align2::LEFT_CENTER, &speed, font, text2())
+                .right()
+                + 8.0;
         }
         if t.eta_secs.is_some() {
             let left = fmt::fmt_eta(lang, t.eta_secs);
