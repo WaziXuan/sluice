@@ -23,6 +23,7 @@ async fn start_mcp(pipe: &str, home: &std::path::Path) -> McpSession {
         .env("SLUICE_PIPE", pipe)
         .env("SLUICE_HOME", home)
         .env("SLUICE_NO_AUTOSTART", "1")
+        .env("SLUICE_LANG", "zh")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -76,6 +77,19 @@ impl McpSession {
             .await;
     }
 
+    /// Calls one tool and gives its text, and whether it is an error.
+    async fn call(&mut self, name: &str, arguments: Value) -> (String, bool) {
+        self.send(&json!({
+            "jsonrpc": "2.0", "id": 99, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }))
+        .await;
+        let response = self.recv().await;
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        (text.to_string(), result["isError"] == true)
+    }
+
     async fn finish(mut self) -> (i32, String) {
         drop(self.stdin);
         let status = tokio::time::timeout(std::time::Duration::from_secs(10), self.child.wait())
@@ -94,7 +108,12 @@ impl McpSession {
 async fn mcp_initialize_list_and_tool_calls_against_fake_daemon() {
     let home = tempfile::TempDir::new().unwrap();
     let pipe = unique_pipe_name("mcp-basic");
-    let running = start_daemon(&pipe, Settings::default()).await;
+    let downloads = home.path().join("dl");
+    let settings = Settings {
+        download_dir: downloads.clone(),
+        ..Settings::default()
+    };
+    let running = start_daemon(&pipe, settings).await;
     {
         let mut state = lock(&running.daemon.state);
         state.tasks.insert(
@@ -148,7 +167,7 @@ async fn mcp_initialize_list_and_tool_calls_against_fake_daemon() {
         "jsonrpc": "2.0", "id": 4, "method": "tools/call",
         "params": {"name": "add_download", "arguments": {
             "url": "https://example.test/new.bin?token=topsecret",
-            "dir": "C:/tmp/dl",
+            "dir": downloads.join("sub"),
             "name": "renamed.bin",
             "connections": 5,
             "audio_url": "https://example.test/sound.m4a?token=topsecret"
@@ -178,7 +197,7 @@ async fn mcp_initialize_list_and_tool_calls_against_fake_daemon() {
             sent.request.sound_link().unwrap().url,
             "https://example.test/sound.m4a?token=topsecret"
         );
-        assert_eq!(sent.dir.as_deref(), Some(std::path::Path::new("C:/tmp/dl")));
+        assert_eq!(sent.dir.as_deref(), Some(downloads.join("sub").as_path()));
     }
 
     // list_downloads never exposes the query string
@@ -359,4 +378,79 @@ async fn mcp_tool_error_when_daemon_is_missing() {
     assert!(text.contains("后台"), "{text}");
     let (code, _stderr) = mcp.finish().await;
     assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn mcp_saves_only_in_the_download_folder_or_below() {
+    let home = tempfile::TempDir::new().unwrap();
+    let downloads = home.path().join("dl");
+    let outside = home.path().join("Startup");
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let junction = downloads.join("link");
+    let made = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([&junction, &outside])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+
+    let pipe = unique_pipe_name("mcp-folder");
+    let settings = Settings {
+        download_dir: downloads.clone(),
+        ..Settings::default()
+    };
+    let running = start_daemon(&pipe, settings).await;
+    let mut mcp = start_mcp(&pipe, home.path()).await;
+    mcp.handshake().await;
+
+    let inside = |path: &str| downloads.join(path).display().to_string();
+    for dir in [
+        outside.display().to_string(),
+        inside("..\\Startup"),
+        inside("sub\\..\\..\\Startup"),
+        inside("link"),
+        inside("link\\new"),
+        inside("a:stream"),
+        format!("{}2", downloads.display()),
+        format!("\\\\?\\{}", outside.display()),
+        "\\\\127.0.0.1\\share".into(),
+        "//127.0.0.1/share".into(),
+        "sub".into(),
+        ".".into(),
+        "C:sub".into(),
+        "\\sub".into(),
+    ] {
+        let (text, error) = mcp
+            .call(
+                "add_download",
+                json!({"url": "https://example.test/run.bat", "dir": dir}),
+            )
+            .await;
+        assert!(error, "{dir} was accepted: {text}");
+    }
+    assert!(
+        !lock(&running.daemon.state)
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::Add { .. }))
+    );
+
+    for dir in [
+        downloads.display().to_string(),
+        inside("new\\deeper"),
+        inside("new\\..\\other"),
+        downloads.display().to_string().to_uppercase(),
+    ] {
+        let (text, error) = mcp
+            .call(
+                "add_download",
+                json!({"url": "https://example.test/a.bin", "dir": dir}),
+            )
+            .await;
+        assert!(!error, "{dir}: {text}");
+    }
+    let _ = std::fs::remove_dir(&junction);
+    mcp.finish().await;
+    running.shutdown().await;
 }

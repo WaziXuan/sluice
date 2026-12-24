@@ -125,7 +125,7 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "http://, https:// or ftp:// address to download."},
-                    "dir": {"type": "string", "description": "Folder to save the file in."},
+                    "dir": {"type": "string", "description": "Full path of the folder to save the file in: the download folder of Sluice or one below it. Leave out for the usual folder."},
                     "name": {"type": "string", "description": "File name to save as."},
                     "connections": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Number of connections to use."},
                     "speed_limit": {"type": ["integer", "string"], "description": "Speed limit for this task alone: bytes per second, or text such as 500k, 2M or off."},

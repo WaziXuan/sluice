@@ -10,6 +10,7 @@ use sluice_core::{Error, ErrorKind, NewTask, RequestSpec, TaskId, TaskState, Tas
 use sluice_ipc::Client;
 
 use crate::cli::parse::{AddOptions, Cli, ClientCommand, parse_args};
+use crate::lang::say;
 use crate::{backend, mcp, output};
 
 pub const EXIT_OK: i32 = 0;
@@ -153,12 +154,21 @@ async fn run_list(client: &Client, json: bool) -> i32 {
 }
 
 async fn run_add(client: &Client, options: AddOptions, json: bool) -> i32 {
+    // The service has a working folder of its own, so `.` would mean another place there.
+    let dir = match options.dir.as_deref().map(std::path::absolute).transpose() {
+        Ok(dir) => dir,
+        Err(_) => {
+            let message = say!("无法使用这个保存目录", "Cannot use this folder");
+            let error = Error::new(ErrorKind::InvalidInput, message);
+            return report_error(json, &error, EXIT_USAGE);
+        }
+    };
     let mut request = RequestSpec::new(options.url.clone());
     request.sound = options.sound.clone();
     let task = NewTask {
         request,
         kind: None,
-        dir: options.dir.clone(),
+        dir,
         file_name: options.name.clone(),
         connections: options.connections,
         variant: None,

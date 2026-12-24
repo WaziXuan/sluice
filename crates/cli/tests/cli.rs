@@ -427,6 +427,7 @@ async fn autostart_starts_only_a_sibling_daemon_and_waits_up_to_five_seconds() {
         .env("SLUICE_PIPE", &pipe)
         .env("SLUICE_HOME", home.path())
         .env("SLUICE_NO_AUTOSTART", "1")
+        .env("SLUICE_LANG", "zh")
         .stdin(Stdio::null())
         .output()
         .await
@@ -437,4 +438,40 @@ async fn autostart_starts_only_a_sibling_daemon_and_waits_up_to_five_seconds() {
         elapsed < std::time::Duration::from_secs(3),
         "SLUICE_NO_AUTOSTART should skip the wait (took {elapsed:?})"
     );
+}
+
+#[tokio::test]
+async fn a_relative_folder_means_the_folder_of_the_caller() {
+    let home = temp_home();
+    let elsewhere = home.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let pipe = unique_pipe_name("cli-relative");
+    let running = start_daemon(&pipe, Settings::default()).await;
+
+    for (given, expected) in [
+        (".", elsewhere.clone()),
+        ("sub", elsewhere.join("sub")),
+        ("..\\other", home.path().join("other")),
+    ] {
+        let output = sluicectl(
+            &pipe,
+            home.path(),
+            &["add", "https://example.test/a.bin", "-d", given],
+        )
+        .current_dir(&elsewhere)
+        .output()
+        .await
+        .unwrap();
+        assert!(output.status.success());
+        let sent = lock(&running.daemon.state)
+            .commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::Add { task } => task.dir.clone(),
+                _ => None,
+            });
+        assert_eq!(sent, Some(expected), "{given}");
+    }
+    running.shutdown().await;
 }

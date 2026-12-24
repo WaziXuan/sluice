@@ -2,10 +2,11 @@
 
 use serde_json::{Value, json};
 use sluice_core::protocol::{Command, Reply};
-use sluice_core::{Error, ErrorKind, NewTask, RequestSpec, Sound, TaskId, TaskView};
+use sluice_core::{Error, ErrorKind, NewTask, RequestSpec, Settings, Sound, TaskId, TaskView};
 use sluice_ipc::Client;
 
 use crate::cli::{self, is_download_url};
+use crate::mcp::folder;
 use crate::mcp::protocol::{
     INVALID_PARAMS, INVALID_REQUEST, Incoming, LATEST_PROTOCOL_VERSION, METHOD_NOT_FOUND,
     NOT_INITIALIZED, SUPPORTED_PROTOCOL_VERSIONS, parse_incoming, rpc_error, rpc_result,
@@ -73,7 +74,10 @@ impl Server {
     /// connection when the old one died; mutating ones are not, so an `Add`
     /// can never be sent twice.
     async fn request(&mut self, command: Command) -> Result<Reply, Error> {
-        let retryable = matches!(command, Command::List | Command::Get { .. });
+        let retryable = matches!(
+            command,
+            Command::List | Command::Get { .. } | Command::GetSettings
+        );
         let first = self.connect().await?.request(command.clone()).await;
         match first {
             Ok(reply) => Ok(reply),
@@ -249,7 +253,10 @@ impl Server {
                     Some(link) => Some(Sound::From(Box::new(RequestSpec::new(link)))),
                     None => only.then_some(Sound::Only),
                 };
-                let dir = string_arg(arguments, "dir")?.map(std::path::PathBuf::from);
+                let dir = match string_arg(arguments, "dir")?.filter(|dir| !dir.is_empty()) {
+                    Some(dir) => Some(folder::checked(dir, &self.settings().await?.download_dir)?),
+                    None => None,
+                };
                 let file_name = string_arg(arguments, "name")?.map(str::to_string);
                 let connections = match arguments.get("connections") {
                     None | Some(Value::Null) => None,
@@ -331,6 +338,14 @@ impl Server {
                 }
             }
             other => Err(format!("未知工具：{other}")),
+        }
+    }
+
+    async fn settings(&mut self) -> Result<Settings, String> {
+        match self.request(Command::GetSettings).await {
+            Ok(Reply::Settings { settings }) => Ok(settings),
+            Ok(other) => Err(output::unexpected_reply(&other).message),
+            Err(error) => Err(output::user_message(&error)),
         }
     }
 

@@ -299,6 +299,7 @@ pub fn sluicectl(pipe: &str, home: &std::path::Path, args: &[&str]) -> TokioComm
         .env("SLUICE_PIPE", pipe)
         .env("SLUICE_HOME", home)
         .env("SLUICE_NO_AUTOSTART", "1")
+        .env("SLUICE_LANG", "zh")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -312,6 +313,7 @@ pub fn sluice_host(pipe: &str, home: &std::path::Path, origin: &str) -> TokioCom
         .env("SLUICE_PIPE", pipe)
         .env("SLUICE_HOME", home)
         .env("SLUICE_NO_AUTOSTART", "1")
+        .env("SLUICE_LANG", "zh")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -33,6 +33,17 @@ pub(crate) fn ensure_dir(dir: &Path) -> sluice_core::Result<()> {
     })
 }
 
+/// A relative folder would mean one below wherever this program happens to run.
+pub(crate) fn check_full_path(dir: &Path) -> sluice_core::Result<()> {
+    if dir.is_absolute() {
+        return Ok(());
+    }
+    Err(sluice_core::Error::new(
+        sluice_core::ErrorKind::InvalidInput,
+        format!("无法使用下载文件夹 {}：请写完整路径", dir.display()),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

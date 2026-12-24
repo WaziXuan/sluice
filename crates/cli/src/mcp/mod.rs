@@ -1,6 +1,7 @@
 //! `sluicectl mcp`: a minimal MCP server over stdio (JSON-RPC 2.0, one message per line).
 //! stdout carries protocol messages only; diagnostics go to stderr.
 
+mod folder;
 mod protocol;
 mod server;
 mod stdio;

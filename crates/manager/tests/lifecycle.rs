@@ -1354,3 +1354,45 @@ async fn the_date_of_the_server_is_used_only_when_asked_for() {
         assert_eq!(date == old, wanted);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_relative_folder_is_refused() {
+    let h = Harness::new(Settings {
+        capture: CaptureMode::Ask,
+        ..fast_settings()
+    })
+    .await;
+    let waiting = captured(&h, "https://example.test/ask", None).await;
+    for dir in [".", "sub", "C:sub", "\\sub"] {
+        let added = h
+            .cmd(Command::Add {
+                task: NewTask {
+                    request: RequestSpec::new("https://example.test/a.bin"),
+                    kind: None,
+                    dir: Some(dir.into()),
+                    file_name: None,
+                    connections: None,
+                    variant: None,
+                    speed_limit: None,
+                    paused: false,
+                },
+            })
+            .await;
+        let confirmed = h
+            .cmd(Command::Confirm {
+                id: waiting,
+                dir: Some(dir.into()),
+                file_name: None,
+                connections: None,
+                variant: None,
+            })
+            .await;
+        for reply in [added, confirmed] {
+            assert!(
+                matches!(&reply, Reply::Error { error } if error.kind == ErrorKind::InvalidInput),
+                "{dir}: {reply:?}"
+            );
+        }
+    }
+    assert_eq!(h.list().await.len(), 1);
+}
