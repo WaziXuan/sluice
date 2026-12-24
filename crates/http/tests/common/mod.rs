@@ -15,7 +15,7 @@ use sluice_core::{
     CheckpointSink, Engine, Error, ErrorKind, Job, JobContext, Outcome, ProbeInfo, RateLimiter,
     RequestSpec, Result, TaskId,
 };
-use sluice_http::{HttpEngine, build_client};
+use sluice_http::{HttpEngine, build_file_client};
 use sluice_testserver::TestServer;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -52,7 +52,7 @@ impl CheckpointSink for RecordingSink {
 }
 
 pub fn engine() -> HttpEngine {
-    let client = build_client(&ProxySetting::None, true).expect("build client");
+    let client = build_file_client(&ProxySetting::None, true).expect("build client");
     HttpEngine::new(client)
 }
 

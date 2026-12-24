@@ -20,7 +20,7 @@ use crate::pace::LOOK_EVERY;
 use crate::plan::initial_pieces;
 use crate::range::{ConnectionLimiter, Failure, Meta, WorkerCtx, attempt_range, sleep_or_cancel};
 use crate::single::run_single;
-use crate::source::{Source, parse_url};
+use crate::source::{Mirror, Source, parse_url};
 use crate::state::Shared;
 use crate::writer::{FlushKind, WriterHandle, WriterThread};
 
@@ -31,11 +31,20 @@ const MAX_REPLACED: u32 = 3;
 /// Checkpoint interval; also flushed when 16 MiB more have arrived.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
-pub(crate) async fn run(client: &reqwest::Client, job: Job, ctx: JobContext) -> Result<Outcome> {
+/// `mirror` is where the link led when it was probed.
+pub(crate) async fn run(
+    client: &reqwest::Client,
+    job: Job,
+    ctx: JobContext,
+    mirror: Option<Mirror>,
+) -> Result<Outcome> {
     let url = parse_url(&job.request.url)?;
     let source = Arc::new(Source::new(client, url, &job.request));
     let resumable = job.probe.resumable && job.probe.total.is_some_and(|total| total > 0);
     if resumable {
+        if let Source::Http(http) = &*source {
+            http.use_mirror(mirror);
+        }
         run_resumable(source, job, ctx).await
     } else {
         run_single(&source, job, ctx).await

@@ -9,7 +9,7 @@ use crate::checkpoint::{Checkpoint, FORMAT_VERSION};
 use crate::client::{backoff, retry_after, status_error};
 use crate::disk;
 use crate::probe::parse_content_range;
-use crate::range::{Failure, classify_send_error, classify_write_error, sleep_or_cancel};
+use crate::range::{Failure, classify_write_error, sleep_or_cancel};
 use crate::run::{
     MAX_RETRIES, cancelled_error, internal, part_path, place_finished, remote_changed,
 };
@@ -260,10 +260,8 @@ async fn open_whole(
     http: &HttpSource,
     expect: &TargetExpect<'_>,
 ) -> std::result::Result<(Body, Option<u64>), Failure> {
-    let response = http
-        .send(None, None)
-        .await
-        .map_err(|err| classify_send_error(&err))?;
+    // Without ranges nothing shows whether an address used before still gives the file.
+    let (response, _) = http.ask_link(None, None).await?;
     let status = response.status().as_u16();
     let headers = response.headers();
     match status {

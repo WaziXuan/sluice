@@ -899,7 +899,8 @@ async fn goes_on_directly_when_the_local_proxy_quits_midway() {
     let url = server.url("/proxied");
     let (address, proxy) = forward_proxy().await;
     let setting = sluice_core::ProxySetting::Manual { url: address };
-    let engine = sluice_http::HttpEngine::new(sluice_http::build_client(&setting, true).unwrap());
+    let engine =
+        sluice_http::HttpEngine::new(sluice_http::build_file_client(&setting, true).unwrap());
     let info = probe(&engine, &url).await.expect("probe");
     let dir = temp_dir();
     let target = dir.path().join("proxied.bin");

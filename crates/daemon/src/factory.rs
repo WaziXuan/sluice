@@ -1,5 +1,5 @@
-//! Builds the engine set from settings. The HTTP and HLS engines share one
-//! reqwest client so connections and proxy settings are common.
+//! Builds the engine set from settings. The engines have the same proxy settings; the
+//! HTTP engine follows redirects itself, so it has a client of its own.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,8 +16,10 @@ use tokio_util::sync::CancellationToken;
 /// Captures the ffmpeg location once; it does not depend on settings.
 pub fn engine_factory(ffmpeg: Option<PathBuf>) -> EngineFactory {
     Box::new(move |settings: &Settings| -> Result<Vec<Arc<dyn Engine>>> {
-        let client = sluice_http::build_client(&settings.proxy, settings.proxy_fallback)?;
-        let http: Arc<dyn Engine> = Arc::new(HttpEngine::new(client.clone()));
+        let (proxy, fallback) = (&settings.proxy, settings.proxy_fallback);
+        let files = sluice_http::build_file_client(proxy, fallback)?;
+        let http: Arc<dyn Engine> = Arc::new(HttpEngine::new(files));
+        let client = sluice_http::build_client(proxy, fallback)?;
         let hls: Arc<dyn Engine> = Arc::new(HlsEngine::new(client, ffmpeg.clone()));
         let [http, hls] = match &settings.proxy {
             ProxySetting::Manual { url } if !settings.proxy_fallback => [http, hls].map(|inner| {

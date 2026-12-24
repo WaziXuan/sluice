@@ -9,6 +9,8 @@ use reqwest::{
 use sluice_core::{Error, ErrorKind, ProxySetting, RequestSpec, Result};
 
 use crate::local_proxy::LocalProxy;
+use crate::range::Failure;
+use crate::run::cancelled_error;
 use crate::source::HttpSource;
 
 /// Generic desktop browser User-Agent; carries no machine or version details of ours.
@@ -46,6 +48,15 @@ pub(crate) fn build_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwe
         .gzip(false)
         .brotli(false)
         .redirect(redirect_policy());
+    finish(builder, proxy, fallback)
+}
+
+/// For `HttpEngine`, which follows redirects itself.
+pub(crate) fn build_file_client(proxy: &ProxySetting, fallback: bool) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .gzip(false)
+        .brotli(false)
+        .redirect(Policy::none());
     finish(builder, proxy, fallback)
 }
 
@@ -258,7 +269,7 @@ pub(crate) async fn send_get(
 ) -> Result<reqwest::Response> {
     let mut retries = 0u32;
     loop {
-        match source.send(range, None).await {
+        match source.ask(range, None, Ok).await {
             Ok(response) => {
                 let status = response.status().as_u16();
                 if (status == 429 || (500..600).contains(&status)) && retries < PROBE_RETRIES {
@@ -269,14 +280,14 @@ pub(crate) async fn send_get(
                 }
                 return Ok(response);
             }
-            Err(err) => {
-                if !err.is_redirect() && !err.is_builder() && retries < PROBE_RETRIES {
-                    tokio::time::sleep(backoff(retries)).await;
-                    retries += 1;
-                    continue;
-                }
-                return Err(map_request_error(&err));
+            Err(Failure::Retry { .. }) if retries < PROBE_RETRIES => {
+                tokio::time::sleep(backoff(retries)).await;
+                retries += 1;
             }
+            Err(Failure::Retry { err, .. } | Failure::Fatal(err) | Failure::Refused(err)) => {
+                return Err(err);
+            }
+            Err(Failure::Cancelled) => return Err(cancelled_error()),
         }
     }
 }
