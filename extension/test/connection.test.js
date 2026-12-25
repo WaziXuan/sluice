@@ -978,3 +978,37 @@ test('connection.js exports only the minimal public API', async () => {
   const mod = await loadConnection();
   assert.deepEqual(Object.keys(mod).sort(), ['connectionState', 'createCheckTracker', 'hasFeature']);
 });
+
+test('popup connection bar: offers to open Sluice only when it is not running', async () => {
+  const { initConnectionBar } = await loadPopupConnection();
+  const els = { connHint: makeElement('p'), connOpen: makeElement('button') };
+  const sent = [];
+  let answer = { ok: false };
+  let failed = 0;
+  const bar = initConnectionBar({
+    getEl: (id) => els[id],
+    msg: (k) => k,
+    getExtensionVersion: () => '0.1.5',
+    sendMessage: async (m) => {
+      sent.push(m.type);
+      return m.type === 'taskOpenDesktop' ? answer
+        : { status: 'ready', mode: 'ask', features: [], checkedAt: 1 };
+    },
+    onOpenFailed: () => { failed += 1; },
+  });
+  const stopped = { status: 'unreachable', reason: 'daemon_stopped', features: [], checkedAt: 1 };
+  bar.render({ ...stopped, reason: 'missing_host' });
+  assert.deepEqual([els.connOpen.hidden, els.connHint.hidden], [true, false]);
+  bar.render(stopped);
+  assert.deepEqual([els.connOpen.hidden, els.connHint.hidden], [false, true]);
+
+  const first = bar.open();
+  const second = bar.open();
+  assert.deepEqual([els.connOpen.disabled, els.connOpen.textContent], [true, 'connStarting']);
+  await Promise.all([first, second]);
+  assert.deepEqual([failed, els.connOpen.disabled, els.connOpen.textContent], [1, false, 'taskOpenDesktop']);
+  answer = { ok: true };
+  await bar.open();
+  assert.equal(els.connOpen.hidden, true);
+  assert.deepEqual([failed, sent], [1, ['taskOpenDesktop', 'taskOpenDesktop', 'connectionCheck']]);
+});

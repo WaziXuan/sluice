@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use sluice_core::CaptureMode;
+use sluice_core::{CaptureMode, Settings};
 
 use crate::words::t;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -21,12 +21,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, HMENU, IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LoadIconW, LoadImageW,
-    MF_BYCOMMAND, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
-    SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_ENDSESSION, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+    SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NCCREATE, WM_NULL,
+    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 /// What the tray asks the daemon to do.
@@ -36,6 +36,8 @@ pub enum TrayEvent {
     PauseAll,
     ResumeAll,
     SetCapture(CaptureMode),
+    /// Turns the speed limit on or off.
+    ToggleLimit,
     Quit,
     /// Windows is ending the session; finish shutdown quickly.
     SessionEnding,
@@ -59,6 +61,37 @@ const MENU_CAPTURE_ASK: u32 = 104;
 const MENU_CAPTURE_DIRECT: u32 = 105;
 const MENU_CAPTURE_OFF: u32 = 106;
 const MENU_QUIT: u32 = 107;
+const MENU_LIMIT: u32 = 108;
+
+/// The speed limit in the menu, in bytes per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub on: bool,
+    /// The one now, or the one that a click brings back.
+    pub value: u64,
+}
+
+impl Limit {
+    const FIRST: u64 = 1024 * 1024;
+
+    pub fn of(settings: &Settings) -> Self {
+        let known = [settings.speed_limit, settings.last_limit];
+        Self {
+            on: settings.speed_limit > 0,
+            value: known.into_iter().find(|v| *v > 0).unwrap_or(Self::FIRST),
+        }
+    }
+
+    fn text(self) -> String {
+        let kb = self.value / 1024;
+        let speed = match kb {
+            0..1024 => format!("{} KB/s", kb.max(1)),
+            _ if kb.is_multiple_of(1024) => format!("{} MB/s", kb / 1024),
+            _ => format!("{:.1} MB/s", kb as f64 / 1024.0),
+        };
+        t("限速 ({speed})(&L)", "&Limit speed ({speed})").replace("{speed}", &speed)
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -99,6 +132,7 @@ struct TrayShared {
     cb: Callback,
     saved: Arc<Saved>,
     capture: Arc<Mutex<CaptureMode>>,
+    limit: Arc<Mutex<Limit>>,
     taskbar_created: AtomicU32,
     menu_open: AtomicBool,
 }
@@ -120,6 +154,7 @@ fn action_for(id: u32) -> Option<(TrayEvent, Option<CaptureMode>)> {
             TrayEvent::SetCapture(CaptureMode::Off),
             Some(CaptureMode::Off),
         )),
+        MENU_LIMIT => Some((TrayEvent::ToggleLimit, None)),
         MENU_QUIT => Some((TrayEvent::Quit, None)),
         _ => None,
     }
@@ -135,8 +170,12 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
-    /// Adds the icon on its own thread. `capture` is the shared menu state.
-    pub fn spawn(cb: Callback, capture: Arc<Mutex<CaptureMode>>) -> std::io::Result<Self> {
+    /// Adds the icon on its own thread. `capture` and `limit` are the shared menu state.
+    pub fn spawn(
+        cb: Callback,
+        capture: Arc<Mutex<CaptureMode>>,
+        limit: Arc<Mutex<Limit>>,
+    ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let hwnd_bits = Arc::new(AtomicUsize::new(0));
         let stop_thread = Arc::clone(&stop);
@@ -146,6 +185,7 @@ impl TrayHandle {
             cb,
             saved: Arc::clone(&saved),
             capture,
+            limit,
             taskbar_created: AtomicU32::new(0),
             menu_open: AtomicBool::new(false),
         };
@@ -271,13 +311,15 @@ enum Item {
     /// What a click on the symbol does as well, in bold.
     Main(u32, &'static str),
     Do(u32, &'static str),
+    /// Something that is on or off.
+    Check(u32, String, bool),
     Line,
     /// One of these is chosen: the first number, the last and the one now.
     Choice(&'static str, [(u32, &'static str); 3], u32),
 }
 
 /// The same words as in the window. The letter after `&` picks the line on the keyboard.
-fn menu(capture: CaptureMode) -> [Item; 8] {
+fn menu(capture: CaptureMode, limit: Limit) -> [Item; 9] {
     let now = match capture {
         CaptureMode::Ask => MENU_CAPTURE_ASK,
         CaptureMode::Direct => MENU_CAPTURE_DIRECT,
@@ -294,6 +336,7 @@ fn menu(capture: CaptureMode) -> [Item; 8] {
         Item::Do(MENU_RESUME_ALL, t("全部继续(&R)", "&Resume all")),
         Item::Do(MENU_PAUSE_ALL, t("全部暂停(&P)", "&Pause all")),
         Item::Line,
+        Item::Check(MENU_LIMIT, limit.text(), limit.on),
         Item::Choice(t("接管浏览器下载(&B)", "&Browser downloads"), ways, now),
         Item::Line,
         Item::Do(MENU_QUIT, t("退出(&X)", "E&xit")),
@@ -317,6 +360,10 @@ fn build_menu(items: &[Item]) -> Option<HMENU> {
                     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                 }
                 Item::Do(id, text) => add(menu, MF_STRING, *id as usize, text),
+                Item::Check(id, text, on) => {
+                    let tick = if *on { MF_CHECKED } else { 0 };
+                    add(menu, MF_STRING | tick, *id as usize, text);
+                }
                 Item::Main(id, text) => {
                     add(menu, MF_STRING, *id as usize, text);
                     SetMenuDefaultItem(menu, *id, 0);
@@ -368,8 +415,9 @@ fn show_menu(shared: &TrayShared, hwnd: HWND, by_keyboard: bool) {
         return;
     }
     let capture = *shared.capture.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = *shared.limit.lock().unwrap_or_else(|e| e.into_inner());
     let mut chosen = 0;
-    if let Some(menu) = build_menu(&menu(capture)) {
+    if let Some(menu) = build_menu(&menu(capture, limit)) {
         let point = menu_place(hwnd, by_keyboard);
         // SAFETY: the menu was made on this thread and is destroyed once.
         unsafe {
@@ -610,7 +658,11 @@ mod tests {
     #[test]
     fn the_menu_is_built_as_it_is_described() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetMenuDefaultItem, GetMenuItemCount, GetMenuState, GetSubMenu, MF_CHECKED,
+            GetMenuDefaultItem, GetMenuItemCount, GetMenuState, GetSubMenu,
+        };
+        let mut limit = Limit {
+            on: false,
+            value: 1536 * 1024,
         };
         for (mode, now) in [
             (CaptureMode::Ask, MENU_CAPTURE_ASK),
@@ -618,24 +670,28 @@ mod tests {
             (CaptureMode::Off, MENU_CAPTURE_OFF),
         ] {
             // Never shown.
-            let built = build_menu(&menu(mode)).expect("menu");
+            let built = build_menu(&menu(mode, limit)).expect("menu");
             // SAFETY: a menu of this thread, destroyed once.
             unsafe {
-                assert_eq!(GetMenuItemCount(built), 8);
+                assert_eq!(GetMenuItemCount(built), 9);
                 assert_eq!(GetMenuDefaultItem(built, 0, 0), MENU_OPEN);
-                let ways = GetSubMenu(built, 5);
+                let ticked = GetMenuState(built, MENU_LIMIT, MF_BYCOMMAND) & MF_CHECKED != 0;
+                assert_eq!(ticked, limit.on);
+                let ways = GetSubMenu(built, 6);
                 for id in MENU_CAPTURE_ASK..=MENU_CAPTURE_OFF {
                     let on = GetMenuState(ways, id, MF_BYCOMMAND) & MF_CHECKED != 0;
                     assert_eq!(on, id == now, "{mode:?} {id}");
                 }
                 DestroyMenu(built);
             }
+            limit.on = !limit.on;
         }
     }
 
     #[test]
     fn a_letter_picks_one_line_and_every_line_does_something() {
-        let items = menu(CaptureMode::Ask);
+        let limit = Limit::of(&Settings::default());
+        let items = menu(CaptureMode::Ask, limit);
         let letter = |text: &str| {
             let (_, after) = text.split_once('&').expect(text);
             after.chars().next().unwrap().to_ascii_lowercase()
@@ -654,6 +710,10 @@ mod tests {
                     assert!(action_for(*id).is_some());
                     top.push(*text);
                 }
+                Item::Check(id, text, _) => {
+                    assert!(action_for(*id).is_some());
+                    top.push(text);
+                }
                 Item::Choice(text, ways, _) => {
                     top.push(*text);
                     assert!(ways.iter().all(|(id, _)| action_for(*id).is_some()));
@@ -662,6 +722,27 @@ mod tests {
             }
         }
         different(&top);
+    }
+
+    #[test]
+    fn the_limit_offers_what_was_last_used() {
+        let of = |speed_limit, last_limit| {
+            Limit::of(&Settings {
+                speed_limit,
+                last_limit,
+                ..Settings::default()
+            })
+        };
+        let mb = 1024 * 1024;
+        for (now, last, on, value, text) in [
+            (0, 0, false, mb, "1 MB/s"),
+            (0, 512 * 1024, false, 512 * 1024, "512 KB/s"),
+            (3 * mb / 2, mb, true, 3 * mb / 2, "1.5 MB/s"),
+        ] {
+            let limit = of(now, last);
+            assert_eq!(limit, Limit { on, value });
+            assert!(limit.text().contains(text), "{}", limit.text());
+        }
     }
 
     #[test]
@@ -699,6 +780,7 @@ mod tests {
             cb: Arc::new(cb),
             saved,
             capture: Arc::new(Mutex::new(CaptureMode::Ask)),
+            limit: Arc::new(Mutex::new(Limit::of(&Settings::default()))),
             taskbar_created: AtomicU32::new(0),
             menu_open: AtomicBool::new(false),
         };

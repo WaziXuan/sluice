@@ -1,10 +1,11 @@
 //! The settings page. Every change is saved a moment after it was made.
 
 use eframe::egui::{self, Align, Id, Layout, ScrollArea, Ui, vec2};
-use sluice_core::protocol::BridgeStatus;
+use sluice_core::protocol::{BridgeStatus, Startup};
 use sluice_core::{CaptureMode, ProxySetting};
 
 use crate::app::App;
+use crate::i18n::Lang;
 use crate::motion;
 use crate::theme::*;
 use crate::widgets::*;
@@ -20,11 +21,24 @@ pub fn group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(16.0);
 }
 
+/// Place of "Browser" among the sections.
+pub const BROWSER: usize = 1;
 /// Place of "Network" among the sections.
 pub const NETWORK: usize = 2;
 
 /// Widest the settings get: a control further away is hard to match with its name.
 pub const PAGE_W: f32 = 760.0;
+/// Installs what turns m3u8 video into MP4, with the package manager of Windows.
+const GET_FFMPEG: &str = "winget install Gyan.FFmpeg";
+
+/// How to connect the browser, in the readme.
+fn extension_page(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => "https://github.com/WaziXuan/sluice/blob/master/README.zh-CN.md#连接浏览器",
+        Lang::En => "https://github.com/WaziXuan/sluice#connect-the-browser",
+    }
+}
+
 /// How long "Saved" is shown.
 const SAID: f64 = 2.0;
 
@@ -236,10 +250,24 @@ impl App {
     fn set_browser(&mut self, ui: &mut Ui) {
         let lang = self.lang;
         let (status, saved) = (self.bridge, self.settings.ndm_bridge);
+        let seen = self.around.map(|around| around.extension);
         let form = &mut self.form;
         let d = &mut form.draft;
         let quiet = Tone::Gray;
         group(ui, |ui| {
+            if let Some(seen) = seen {
+                let (note, tone) = if seen {
+                    (lang.extension_seen(), Tone::Green)
+                } else {
+                    (lang.extension_missing(), quiet)
+                };
+                setting_row(ui, I_EXTENSION, lang.set_extension(), note, tone, |ui| {
+                    if button(ui, lang.act_how_to_install()).clicked() {
+                        crate::win::open_page(extension_page(lang));
+                    }
+                });
+                divider(ui);
+            }
             let modes = [CaptureMode::Ask, CaptureMode::Direct, CaptureMode::Off];
             let notes = [
                 lang.capture_ask_note(),
@@ -312,7 +340,7 @@ impl App {
                 }
                 _ => String::new(),
             };
-            setting_row(ui, I_EXTENSION, lang.set_ndm(), &note, quiet, |ui| {
+            setting_row(ui, I_LINK, lang.set_ndm(), &note, quiet, |ui| {
                 toggle(ui, &mut d.ndm_bridge);
                 if let Some((icon, label, tone)) = state {
                     pill(ui, icon, &label, tone);
@@ -410,8 +438,10 @@ impl App {
 
     fn set_finish(&mut self, ui: &mut Ui) {
         let lang = self.lang;
+        let no_ffmpeg = self.around.is_some_and(|around| !around.ffmpeg);
         let d = &mut self.form.draft;
         let quiet = Tone::Gray;
+        let mut copied = false;
         group(ui, |ui| {
             setting_row(ui, I_BELL, lang.set_notify(), "", quiet, |ui| {
                 toggle(ui, &mut d.notify_done);
@@ -439,23 +469,44 @@ impl App {
                 },
             );
             divider(ui);
-            setting_row(
-                ui,
-                I_KIND_VIDEO,
-                lang.set_remux(),
-                lang.set_remux_note(),
-                quiet,
-                |ui| {
-                    toggle(ui, &mut d.remux_mp4);
-                },
-            );
+            let lacking = no_ffmpeg && d.remux_mp4;
+            let (note, tone) = if lacking {
+                (lang.remux_missing(), Tone::Yellow)
+            } else {
+                (lang.set_remux_note(), quiet)
+            };
+            setting_row(ui, I_KIND_VIDEO, lang.set_remux(), note, tone, |ui| {
+                toggle(ui, &mut d.remux_mp4);
+                if lacking {
+                    let get = button(ui, lang.act_copy_install()).on_hover_text(GET_FFMPEG);
+                    copied = get.clicked();
+                }
+            });
         });
+        if copied {
+            ui.ctx().copy_text(GET_FFMPEG.into());
+            self.toast(lang.install_copied(), Tone::Gray);
+        }
     }
 
     fn set_look(&mut self, ui: &mut Ui) {
         let lang = self.lang;
+        let startup = self.around.map(|around| around.startup);
+        let mut starts = startup == Some(Startup::On);
+        let was = starts;
         let d = &mut self.form.draft;
         group(ui, |ui| {
+            if startup.is_some_and(|s| s != Startup::Unavailable) {
+                let (note, tone) = if startup == Some(Startup::Blocked) {
+                    (lang.set_startup_blocked(), Tone::Yellow)
+                } else {
+                    (lang.set_startup_note(), Tone::Gray)
+                };
+                setting_row(ui, I_PLAY, lang.set_startup(), note, tone, |ui| {
+                    toggle(ui, &mut starts);
+                });
+                divider(ui);
+            }
             setting_row(ui, I_LANGUAGE, lang.set_language(), "", Tone::Gray, |ui| {
                 let codes = ["", "zh-CN", "en"];
                 let at = codes.iter().position(|c| *c == d.language).unwrap_or(0);
@@ -486,6 +537,9 @@ impl App {
                 });
             }
         });
+        if starts != was {
+            self.set_startup(starts);
+        }
     }
 }
 

@@ -10,6 +10,8 @@ export const MAX_ACTIVE_BATCH = 20;
 export const MAX_STORED_ITEMS = 40;
 export const POLL_INTERVAL_MS = 1000;
 export const HOST_TIMEOUT_MS = 2000;
+/** The host gives Sluice 5 s to start. */
+export const OPEN_TIMEOUT_MS = 7000;
 export const ALLOWED_ACTIONS = ['confirm', 'pause', 'resume', 'cancel'];
 
 const MAX_NAME_CHARS = 160;
@@ -310,7 +312,7 @@ export function createTaskStore({
     return port;
   }
 
-  function sendFrame(payload) {
+  function sendFrame(payload, limit = timeoutMs) {
     const active = ensurePort();
     if (!active) return Promise.resolve({ outcome: 'error' });
     seqCounter += 1;
@@ -319,7 +321,7 @@ export function createTaskStore({
       const timer = setTimeout(() => {
         pending.delete(seq);
         resolve({ outcome: 'timeout' });
-      }, timeoutMs);
+      }, limit);
       pending.set(seq, { resolve, timer });
       try {
         active.postMessage({ seq, ...payload });
@@ -756,7 +758,7 @@ export function createTaskStore({
   }
 
   async function openDesktop() {
-    const res = await sendFrame({ cmd: 'show_window' });
+    const res = await sendFrame({ cmd: 'show_window' }, OPEN_TIMEOUT_MS);
     return { ok: res.outcome === 'reply' && res.message?.reply === 'ok' };
   }
 

@@ -7,6 +7,8 @@ import { buildSiteDecision } from './sites.js';
 export const HOST_NAME = 'com.wazixuan.sluice';
 export const PROTOCOL_VERSION = 1;
 export const CAPTURE_TIMEOUT_MS = 3000;
+/** On top of it when Sluice has to be started first; the host gives it 5 s. */
+export const START_TIMEOUT_MS = 4000;
 // How long an Alt+click reported by the content script keeps suppressing capture.
 export const ALT_SKIP_MS = 1500;
 

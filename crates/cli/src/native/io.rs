@@ -133,6 +133,18 @@ fn strip_scheme<'a>(url: &'a str, prefix: &str) -> Option<&'a str> {
 /// whitelist and forwards allowed commands to one handshaken `ipc::Client`.
 pub struct Host {
     client: Option<Client>,
+    /// The service knows that the extension is there.
+    introduced: bool,
+}
+
+/// What to do when Sluice is not running.
+#[derive(Clone, Copy, PartialEq)]
+enum Start {
+    No,
+    /// For a download, unless it was ended on purpose.
+    ForDownload,
+    /// The user asks for it.
+    Yes,
 }
 
 impl Default for Host {
@@ -143,12 +155,23 @@ impl Default for Host {
 
 impl Host {
     pub fn new() -> Self {
-        Self { client: None }
+        Self {
+            client: None,
+            introduced: false,
+        }
     }
 
     async fn connected(&mut self) -> Result<&Client, Error> {
+        self.connected_or(Start::No).await
+    }
+
+    async fn connected_or(&mut self, start: Start) -> Result<&Client, Error> {
         if self.client.is_none() {
-            let client = backend::connect_direct().await?;
+            let client = match start {
+                Start::No => backend::connect_direct().await?,
+                Start::ForDownload => backend::connect_for_download().await?,
+                Start::Yes => backend::connect_with_autostart().await?,
+            };
             self.client = Some(client);
         }
         match self.client.as_ref() {
@@ -205,10 +228,21 @@ impl Host {
                         ),
                     );
                 }
-                self.forward(Command::Hello {
-                    version: PROTOCOL_VERSION,
-                })
-                .await
+                if object.get("start").and_then(Value::as_bool) == Some(true)
+                    && let Err(error) = self.connected_or(Start::ForDownload).await
+                {
+                    return encode_error(seq, error);
+                }
+                let hello = self
+                    .forward(Command::Hello {
+                        version: PROTOCOL_VERSION,
+                    })
+                    .await;
+                if hello.is_ok() && !self.introduced {
+                    // A service before 0.3.6 does not know this and says so.
+                    self.introduced = self.forward(Command::ExtensionHere).await.is_ok();
+                }
+                hello
             }
             "capture" => match serde_json::from_value::<Capture>(
                 object.get("capture").cloned().unwrap_or(Value::Null),
@@ -238,7 +272,13 @@ impl Host {
                     "无法执行：缺少任务编号",
                 )),
             },
-            "show_window" => self.forward(Command::ShowWindow).await,
+            "show_window" => {
+                // A click of the user.
+                if let Err(error) = self.connected_or(Start::Yes).await {
+                    return encode_error(seq, error);
+                }
+                self.forward(Command::ShowWindow).await
+            }
             "summary" => return crate::native::summary::handle_summary(self, seq, object).await,
             "summaries" => {
                 return crate::native::summary::handle_summaries(self, seq, object).await;

@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use sluice_core::protocol::{BridgeStatus, Command as IpcCommand, Reply};
+use sluice_core::protocol::{BridgeStatus, Command as IpcCommand, Reply, Startup};
 use sluice_core::{CaptureMode, Settings, TaskState, TaskView};
 use sluice_ipc::Client;
 use sluice_testserver::{Route, TestServer, pattern};
@@ -422,6 +422,57 @@ async fn the_finished_window_opens_when_asked_for() {
 
 #[tokio::test]
 async fn the_finished_window_stays_away_from_a_game() {
-    let windows = finish_one(GAME, "finished window suppressed").await;
+    let windows = finish_one(GAME, "finished window held back").await;
     assert!(!windows.contains("--done"), "{windows}");
+}
+
+#[tokio::test]
+async fn the_finished_window_comes_after_the_game() {
+    let folder = tempfile::tempdir().expect("folder");
+    let desktop = folder.path().join("desktop");
+    fs::write(&desktop, GAME).expect("game");
+    let server = TestServer::start().await;
+    server.set("/a.bin", Route::default());
+    let change = |settings: &mut Settings| settings.done_window = true;
+    let said = format!("@{}", desktop.display());
+    let running = Running::start_on(&said, free_port(), change).await;
+    let task = sluice_core::NewTask::new(sluice_core::RequestSpec::new(server.url("/a.bin")));
+    let reply = running.client.request(IpcCommand::Add { task }).await;
+    assert!(matches!(reply, Ok(Reply::Task { .. })), "{reply:?}");
+    running.wait_done(1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let log = running.home.path().join("window.log");
+    let opened = fs::read_to_string(log).unwrap_or_default();
+    assert!(!opened.contains("--done"), "{opened}");
+    fs::write(&desktop, FREE_DESKTOP).expect("free");
+    windows(&running, "--done 1").await;
+}
+
+#[tokio::test]
+async fn the_service_says_what_it_found_and_marks_a_wanted_end() {
+    let mut running = Running::start(free_port(), |_| {}).await;
+    let ask = async |command| running.client.request(command).await.expect("answer");
+    let found = |reply| match reply {
+        Reply::Surroundings { found } => found,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let first = found(ask(IpcCommand::Surroundings).await);
+    // With a folder of its own it must leave the real registry alone.
+    assert_eq!(first.startup, Startup::Unavailable);
+    let change = IpcCommand::SetStartup { on: true };
+    let refused = running.client.request(change).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!first.extension);
+    ask(IpcCommand::ExtensionHere).await;
+    assert!(found(ask(IpcCommand::Surroundings).await).extension);
+
+    let home = running.home.path().to_path_buf();
+    assert!(!sluice_core::home::stopped(&home));
+    assert_eq!(ask(IpcCommand::Quit).await, Reply::Ok);
+    let deadline = Instant::now() + LIMIT;
+    while running.child.try_wait().expect("wait").is_none() {
+        assert!(Instant::now() < deadline, "still there");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(sluice_core::home::stopped(&home));
 }

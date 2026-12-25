@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use eframe::egui;
 use sluice_core::TaskId;
+use sluice_core::protocol::{Startup, Surroundings};
 
 use crate::app::{Act, App, Mode, NewPanel, View};
 use crate::model::Filter;
 
-const MAIN: [&str; 28] = [
+const MAIN: [&str; 31] = [
     "1-main-empty",
     "2-main-tasks",
     "3-main-failed",
@@ -37,6 +38,9 @@ const MAIN: [&str; 28] = [
     "9-plugins-rule",
     "9-plugins-add",
     "9-plugins-review",
+    "9-settings-lacking-browser",
+    "9-settings-lacking-finish",
+    "9-settings-lacking-general",
     "9-settings-wrong-proxy",
 ];
 
@@ -115,8 +119,16 @@ impl App {
         self.new_panel = None;
         (self.relink, self.confirm_delete) = (None, None);
         match step {
-            0 => self.replace_tasks(Vec::new()),
+            0 => {
+                self.replace_tasks(Vec::new());
+                if let Some(around) = &mut self.around {
+                    around.extension = false;
+                }
+            }
             1 => {
+                if let Some(around) = &mut self.around {
+                    around.extension = true;
+                }
                 self.replace_tasks(crate::demo::demo_tasks(dir));
                 self.selection.select_only(TaskId(1001));
             }
@@ -152,6 +164,14 @@ impl App {
             21..=26 => {
                 self.open_plugins();
                 self.plugins.set_up_screen(step - 21);
+            }
+            27..=29 => {
+                self.open_settings();
+                self.around = Some(Surroundings {
+                    startup: Startup::Blocked,
+                    ..Default::default()
+                });
+                self.section = [1, 3, 4][step - 27];
             }
             _ => {
                 self.open_settings();

@@ -154,6 +154,9 @@ body:not([data-panel="options"]) .conn:is([data-status="ready"], [data-status="o
 .conn-off::before, .conn-unchecked::before { background: var(--muted); }
 .conn-offline, .conn-hint { font-size: 12px; line-height: 18px; }
 .conn-hint { color: var(--muted); }
+.conn-open { margin: 8px 0 4px; }
+/* One way to open it is enough, and without an app there is nothing to open. */
+.conn[data-status="unreachable"] ~ .status #taskOpenDesktop { display: none; }
 
 .conn-summary {
   display: flex;

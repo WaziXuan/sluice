@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { sendCapture } from '../host.js';
+import { START_TIMEOUT_MS } from '../lib/capture.js';
 import { trackCatalog } from '../lib/tracks.js';
 import { captureReceiptFromResult } from '../sw/requests.js';
 
@@ -172,4 +173,14 @@ test('native catalog matches engine sort order and rendition indexes', async () 
   assert.equal(low.track, low.variant.replace(/^v1:1:/, 't1:1:'));
   const unsafe = await trackCatalog(master.replace('high.m3u8', '//other.test/high.m3u8'), capture.request.url);
   assert.deepEqual(unsafe.nativeChoices, []);
+});
+
+test('only a download asks the host to start Sluice, and it gets the time for that', async (t) => {
+  const frames = [];
+  fakeHost(t, (frame) => { frames.push(frame); return { reply: 'error', error: { kind: 'not_found' } }; });
+  const { checkHost } = await import('../host.js');
+  await checkHost(50);
+  await sendCapture(capture, 50);
+  assert.deepEqual(frames.map((f) => [f.cmd, f.start]), [['hello', undefined], ['hello', true]]);
+  assert.ok(START_TIMEOUT_MS + 3000 > 5000);
 });

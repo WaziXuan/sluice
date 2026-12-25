@@ -7,7 +7,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::{self, Key, Modifiers, TextureHandle};
-use sluice_core::protocol::{BridgeStatus, Command, PluginChange, Reply, UpdateStatus};
+use sluice_core::protocol::{
+    BridgeStatus, Command, PluginChange, Reply, Startup, Surroundings, UpdateStatus,
+};
 use sluice_core::{
     ErrorKind, NewTask, ProbeInfo, ProxySetting, RequestSpec, Settings, TaskId, TaskState, TaskView,
 };
@@ -67,6 +69,9 @@ pub enum Intent {
     Hold,
     Settings,
     Bridge,
+    Surroundings,
+    /// The switch for starting with Windows.
+    Startup,
     Update,
     Tune,
     /// The small window's question about its task.
@@ -488,6 +493,9 @@ pub struct App {
     pub form: SettingsForm,
     pub bridge: Option<BridgeStatus>,
     bridge_at: f64,
+    /// What the service found on this computer. `None`: not known yet.
+    pub around: Option<Surroundings>,
+    around_at: f64,
     pub update: Option<UpdateStatus>,
     pub update_at: f64,
     /// Since when the service is away to be replaced.
@@ -612,6 +620,12 @@ impl App {
             settings,
             bridge: demo.then_some(BridgeStatus::Listening { browsers: 1 }),
             bridge_at: 0.0,
+            around: demo.then_some(Surroundings {
+                startup: Startup::On,
+                ffmpeg: true,
+                extension: true,
+            }),
+            around_at: 0.0,
             update: None,
             update_at: 0.0,
             updating: None,
@@ -863,7 +877,7 @@ impl App {
             Incoming::Connected => {
                 self.connected = true;
                 self.offline_reason = None;
-                self.bridge_at = 0.0;
+                (self.bridge_at, self.around_at) = (0.0, 0.0);
                 self.ask_for_updates();
                 if self.small.is_none() {
                     self.request(Command::Plugins, Intent::Plugin);
@@ -895,7 +909,7 @@ impl App {
                 if let Some(s) = &mut self.small {
                     s.waiting = 0;
                 }
-                self.bridge = None;
+                (self.bridge, self.around) = (None, None);
             }
             Incoming::Tasks { tasks } => {
                 // What a lost connection kept from being removed shows up again.
@@ -1148,6 +1162,13 @@ impl App {
                 }
             }
             (Intent::Bridge, Reply::Bridge { status }) => self.bridge = Some(status),
+            (intent, Reply::Surroundings { found }) => {
+                // Asked before the switch was used, it would turn it back for a moment.
+                let newer = self.pending.values().any(|i| *i == Intent::Startup);
+                if intent == Intent::Startup || !newer {
+                    self.around = Some(found);
+                }
+            }
             (Intent::Plugin, reply) => {
                 if self.plugins.on_reply(reply) {
                     self.toast(self.lang.t("插件已安装", "Plugin installed"), Tone::Green);
@@ -1228,7 +1249,15 @@ impl App {
                 self.lang.err_save()
             }
             Intent::Tune => self.lang.err_tune(),
-            Intent::Bridge | Intent::Update | Intent::Resolve | Intent::Size => return,
+            Intent::Startup => {
+                self.around_at = 0.0;
+                self.lang.err_startup()
+            }
+            Intent::Bridge
+            | Intent::Surroundings
+            | Intent::Update
+            | Intent::Resolve
+            | Intent::Size => return,
             Intent::Plugin | Intent::Allow => "",
             Intent::Other => "",
             // It ended or failed just before: there is nothing left to pause or go on with.
@@ -1875,8 +1904,20 @@ impl App {
             if self.form.due.is_none() && !self.form.unsaved {
                 self.form.renew(&self.settings.clone());
             }
-            self.bridge_at = 0.0;
+            (self.bridge_at, self.around_at) = (0.0, 0.0);
         }
+    }
+
+    pub fn set_startup(&mut self, on: bool) {
+        if let Some(around) = &mut self.around {
+            around.startup = if on { Startup::On } else { Startup::Off };
+        }
+        self.request(Command::SetStartup { on }, Intent::Startup);
+    }
+
+    /// Our extension has never called. `false` also while that is not known.
+    pub fn extension_missing(&self) -> bool {
+        self.around.is_some_and(|around| !around.extension)
     }
 
     fn leave_settings(&mut self) {
@@ -1923,6 +1964,19 @@ impl App {
             } else {
                 wake(ctx, due - self.now);
             }
+        }
+        let hinted = self.view == View::List && self.tasks.is_empty() && self.extension_missing();
+        let unknown = self.around.is_none() && self.small.is_none();
+        if (self.view == View::Settings || hinted || unknown)
+            && self.connected
+            && !self.demo
+            && ctx.input(|i| i.focused)
+        {
+            if self.around_at <= self.now {
+                self.around_at = self.now + 5.0;
+                self.request(Command::Surroundings, Intent::Surroundings);
+            }
+            wake(ctx, self.around_at - self.now);
         }
         if self.view != View::Settings {
             return;

@@ -205,6 +205,7 @@ texts! {
     err_add_unsure: "无法确认是否已添加：连接断开了，请先看一下列表", "Couldn't confirm that this was added: the connection was lost. Check the list first";
     adding: "正在添加…", "Adding…";
     err_refused: "无法获取文件信息：网站拒绝访问，可能需要登录", "Couldn't get the file details: the site refused. It may need a sign-in";
+    err_startup: "无法更改开机启动", "Couldn't change the start with Windows";
     err_tune: "无法更改任务", "Couldn't change the download";
     // Settings
     sec_downloads: "下载", "Downloads";
@@ -213,8 +214,11 @@ texts! {
     pill_idle: "未连接", "Not connected";
     pill_busy: "端口被占用", "Port in use";
     sec_done: "下载完成后", "When done";
-    sec_look: "界面", "Appearance";
+    sec_look: "常规", "General";
     sec_update: "更新", "Updates";
+    set_startup: "开机时启动", "Start with Windows";
+    set_startup_note: "登录 Windows 后在后台运行，不打开窗口", "Runs in the background after you sign in, without a window";
+    set_startup_blocked: "已在任务管理器中禁用，打开这里的开关可重新启用", "Turned off in Task Manager. Turn it on here to start again";
     set_dir: "下载文件夹", "Download folder";
     set_kinds: "按类型分文件夹", "Sort into folders by type";
     set_kinds_note: "保存到下载文件夹里的“视频”“音乐”等子文件夹", "Saves into Video, Audio and other folders inside the download folder";
@@ -236,7 +240,13 @@ texts! {
     set_min_note: "更小的文件留给浏览器", "Smaller files stay in the browser";
     set_skip: "不接管的扩展名", "Extensions to leave alone";
     set_skip_note: "用逗号分隔，例如 exe, msi", "Separate with commas, for example exe, msi";
-    set_ndm: "支持 Neat Download Manager 扩展", "Work with the Neat Download Manager extension";
+    set_extension: "Sluice 浏览器扩展", "Sluice browser extension";
+    extension_missing: "尚未连接，安装后才能接管浏览器下载", "Not seen yet. Install it to catch browser downloads";
+    extension_seen: "已安装并连接过", "Installed and has connected";
+    act_how_to_install: "查看安装方法", "How to install";
+    act_get_extension: "安装浏览器扩展…", "Install the browser extension…";
+    hint_extension: "浏览器里点的下载，也可以由 Sluice 接管", "Sluice can also take over downloads from your browser";
+    set_ndm: "兼容 Neat Download Manager 扩展", "Also work with the Neat Download Manager extension";
     ndm_off: "已关闭", "Off";
     ndm_busy: "无法连接扩展：请先退出 Neat Download Manager", "Couldn't connect: exit Neat Download Manager first";
     ndm_ready: "已就绪，等待浏览器连接", "Ready for the browser to connect";
@@ -262,6 +272,9 @@ texts! {
     set_window_note: "可以直接打开文件或文件夹", "Lets you open the file or its folder";
     set_remux: "把 m3u8 视频转成 MP4", "Turn m3u8 video into MP4";
     set_remux_note: "播放器里可以正常拖动进度", "So players can jump to any point";
+    remux_missing: "无法转换：未找到 ffmpeg，将保留 .ts 文件", "Couldn't convert: ffmpeg wasn't found, so .ts files are kept";
+    act_copy_install: "复制安装命令", "Copy install command";
+    install_copied: "已复制，在终端中运行即可", "Copied. Run it in Terminal";
     set_auto_update: "安装更新", "Install updates";
     update_auto: "自动", "Automatically";
     update_manual: "手动", "Manually";
@@ -487,10 +500,10 @@ impl Lang {
 
     pub fn ndm_connected(self, n: u32) -> String {
         match (self, n) {
-            (Lang::Zh, 1) => "浏览器已连接".into(),
-            (Lang::Zh, n) => format!("{n} 个浏览器已连接"),
-            (Lang::En, 1) => "Browser connected".into(),
-            (Lang::En, n) => format!("{n} browsers connected"),
+            (Lang::Zh, 1) => "NDM 扩展已连接".into(),
+            (Lang::Zh, n) => format!("NDM 扩展已连接 {n} 个浏览器"),
+            (Lang::En, 1) => "NDM connected".into(),
+            (Lang::En, n) => format!("NDM connected in {n} browsers"),
         }
     }
 

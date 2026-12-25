@@ -48,6 +48,7 @@ export function initConnectionBar({
   msg,
   getExtensionVersion,
   sendMessage,
+  onOpenFailed = () => {},
   formatTime = defaultFormatTime,
 }) {
   const wrap = getEl('connWrap');
@@ -58,9 +59,11 @@ export function initConnectionBar({
   const checkBtn = getEl('connCheck');
   const offline = getEl('connOffline');
   const line = getEl('connLine');
+  const openBtn = getEl('connOpen');
 
   let seq = 0;
   let checking = false;
+  let opening = false;
   let current = null;
 
   function setText(el, text) {
@@ -123,6 +126,13 @@ export function initConnectionBar({
       const stopped = ['daemon_stopped', 'pipe_unavailable'].includes(effective.reason);
       offline.textContent = msg(stopped ? 'connOfflineStopped' : 'connOffline');
       offline.hidden = status !== 'unreachable';
+    }
+    if (openBtn) {
+      openBtn.hidden = !(status === 'unreachable' && effective.reason === 'daemon_stopped');
+      openBtn.textContent = msg(opening ? 'connStarting' : 'taskOpenDesktop');
+      openBtn.disabled = opening;
+      // The button says it already.
+      if (hint) hint.hidden = !openBtn.hidden;
     }
     if (line) {
       // The one line at the bottom while there is nothing to report.
@@ -193,11 +203,24 @@ export function initConnectionBar({
     return state;
   }
 
+  async function open() {
+    if (opening) return;
+    opening = true;
+    if (current) render(current);
+    const result = await sendMessage({ type: 'taskOpenDesktop' }).catch(() => null);
+    opening = false;
+    if (current) render(current);
+    if (result?.ok) await check();
+    else onOpenFailed();
+  }
+
+  openBtn?.addEventListener('click', open);
+
   if (checkBtn) {
     checkBtn.addEventListener('click', () => {
       check();
     });
   }
 
-  return { render, sync, check };
+  return { render, sync, check, open };
 }

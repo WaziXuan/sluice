@@ -754,3 +754,50 @@ async fn native_host_omits_rules_and_rejects_await_link_for_old_daemon() {
     assert!(child.wait().await.unwrap().success());
     running.shutdown().await;
 }
+
+/// Only a download or a click starts Sluice, and a download not after the user ended it.
+#[tokio::test]
+async fn host_starts_sluice_only_when_it_may() {
+    let home = tempfile::TempDir::new().unwrap();
+    let bin = tempfile::TempDir::new().unwrap();
+    let host = bin.path().join("sluice-host.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_sluice-host"), &host).unwrap();
+    // Ends at once, so that a start shows as the wait for it.
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_sluicectl"),
+        bin.path().join("sluice.exe"),
+    )
+    .unwrap();
+    let ask = async |frame: &str| {
+        let mut child = tokio::process::Command::new(&host)
+            .arg(id())
+            .env("SLUICE_PIPE", unique_pipe_name("host-start"))
+            .env("SLUICE_HOME", home.path())
+            .env_remove("SLUICE_NO_AUTOSTART")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let begun = std::time::Instant::now();
+        write_frame_async(&mut stdin, frame.as_bytes())
+            .await
+            .unwrap();
+        let body = read_frame_async(&mut stdout).await.expect("reply");
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["kind"], "not_found", "{value}");
+        drop(stdin);
+        child.wait().await.unwrap();
+        begun.elapsed() > Duration::from_secs(4)
+    };
+    let check = r#"{"seq":1,"cmd":"hello","version":1}"#;
+    let download = r#"{"seq":1,"cmd":"hello","version":1,"start":true}"#;
+    let click = r#"{"seq":1,"cmd":"show_window"}"#;
+    let (checked, downloaded) = tokio::join!(ask(check), ask(download));
+    assert_eq!((checked, downloaded), (false, true));
+    sluice_core::home::set_stopped(home.path(), true).unwrap();
+    let (downloaded, clicked) = tokio::join!(ask(download), ask(click));
+    assert_eq!((downloaded, clicked), (false, true));
+}

@@ -606,3 +606,37 @@ fn an_answer_to_a_closed_dialog_leaves_the_next_one_alone() {
     assert!(p.links == "https://b.test/2" && p.failed.is_none());
     assert_eq!(app.toasts.len(), 1, "and it is not kept quiet");
 }
+
+#[test]
+fn the_switch_for_starting_with_windows_shows_what_was_asked_last() {
+    let (ctx, mut app, from) = settings_page();
+    let found = |startup| Surroundings {
+        startup,
+        ..Default::default()
+    };
+    let answer = |seq, startup| Incoming::Reply {
+        seq,
+        result: Ok(Reply::Surroundings {
+            found: found(startup),
+        }),
+    };
+    let seq = |sent: &[(u64, Command)], what: &Command| {
+        sent.iter().find(|(_, c)| c == what).expect("asked").0
+    };
+    app.request(Command::Surroundings, Intent::Surroundings);
+    let first = seq(&asked(&from), &Command::Surroundings);
+    app.on_incoming(answer(first, Startup::Blocked), &ctx);
+    assert_eq!(app.around.unwrap().startup, Startup::Blocked);
+
+    // An answer that is older than the click does not turn the switch back.
+    app.request(Command::Surroundings, Intent::Surroundings);
+    app.set_startup(true);
+    let sent = asked(&from);
+    let old = seq(&sent, &Command::Surroundings);
+    let new = seq(&sent, &Command::SetStartup { on: true });
+    app.on_incoming(answer(old, Startup::Blocked), &ctx);
+    assert_eq!(app.around.unwrap().startup, Startup::On);
+    app.on_incoming(answer(new, Startup::On), &ctx);
+    assert_eq!(app.around.unwrap().startup, Startup::On);
+    assert!(app.extension_missing());
+}

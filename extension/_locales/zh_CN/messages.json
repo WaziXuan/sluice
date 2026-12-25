@@ -221,6 +221,12 @@
   "connOfflineStopped": {
     "message": "Sluice 没有运行，下载由 Chrome 完成"
   },
+  "connStarting": {
+    "message": "正在启动…"
+  },
+  "startFailed": {
+    "message": "无法启动 Sluice，请从开始菜单打开"
+  },
   "connHintError": {
     "message": "无法检查连接，Chrome 下载仍可正常进行。"
   },

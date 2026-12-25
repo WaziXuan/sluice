@@ -1,7 +1,7 @@
 // Native messaging client for sluice-host. One connection per request keeps the
 // capture path free of stale ports after a service worker restart.
 
-import { CAPTURE_TIMEOUT_MS, HOST_NAME, PROTOCOL_VERSION, hostReplyOutcome } from './lib/capture.js';
+import { CAPTURE_TIMEOUT_MS, HOST_NAME, PROTOCOL_VERSION, START_TIMEOUT_MS, hostReplyOutcome } from './lib/capture.js';
 
 let seqCounter = 0;
 const MAX_ACTIVE_CAPTURES = 4;
@@ -66,11 +66,11 @@ function request(command, timeoutMs, signal, captureIntent) {
     let negotiating = !!captureIntent;
     let correlation;
     signal?.addEventListener('abort', abort, { once: true });
-    const startTimer = () => {
+    const startTimer = (limit) => {
       clearTimeout(timer);
-      timer = setTimeout(() => finish({ outcome: 'timeout', correlation }), timeoutMs);
+      timer = setTimeout(() => finish({ outcome: 'timeout', correlation }), limit);
     };
-    startTimer();
+    startTimer(negotiating ? timeoutMs + START_TIMEOUT_MS : timeoutMs);
     port.onMessage.addListener((message) => {
       if (!message || typeof message !== 'object' || Array.isArray(message)) return;
       if ((negotiating || correlation || signal || command.cmd === 'diag' || message.seq !== undefined)
@@ -112,7 +112,7 @@ function request(command, timeoutMs, signal, captureIntent) {
         if (captureIntent.relink) capture.relink = captureIntent.relink;
         seq = nextSeq();
         // The app looks at the file before it answers. Starting the host must not use up that time.
-        startTimer();
+        startTimer(timeoutMs);
         try {
           port.postMessage({ seq, cmd: 'capture', capture });
         } catch {
@@ -145,7 +145,8 @@ function request(command, timeoutMs, signal, captureIntent) {
     });
     try {
       port.postMessage(negotiating
-        ? { seq, cmd: 'hello', version: PROTOCOL_VERSION }
+        // A download may start Sluice, unless the user has ended it.
+        ? { seq, cmd: 'hello', version: PROTOCOL_VERSION, start: true }
         : { seq, ...command });
     } catch {
       finish({ outcome: 'error' });

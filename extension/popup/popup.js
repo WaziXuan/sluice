@@ -35,6 +35,7 @@ const connBar = initConnectionBar({
   msg,
   getExtensionVersion: () => { try { return chrome.runtime.getManifest().version || ''; } catch { return ''; } },
   sendMessage: (m) => chrome.runtime.sendMessage(m),
+  onOpenFailed: () => showNotice(msg('startFailed')),
 });
 const diagPanel = initDiagPanel({
   getEl: $,
@@ -361,7 +362,7 @@ async function init() {
       button.disabled = true;
       chrome.runtime.sendMessage({ type: 'taskOpenDesktop' }).catch(() => null).then((result) => {
         button.disabled = false;
-        if (!result?.ok) showNotice(msg('hostMissing'));
+        if (!result?.ok) showNotice(msg('startFailed'));
       });
     },
   });

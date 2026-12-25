@@ -13,10 +13,12 @@ A download manager for Windows, written in Rust. It downloads over several conne
 - **Expired links.** Replace the link, or click the download in the browser again; what is already there is kept.
 - **Many at once.** Pull a box over the list to select, or use Ctrl, Shift and Shift with the arrow keys, then pause, resume or remove them together.
 - **Proxy.** Off, the one set in Windows, or a manual one. When a proxy on this PC isn't running, Sluice can go direct or refuse to.
+- **Speed limit.** Set it in Settings, or switch it on and off from the tray menu.
+- **Out of the way.** Nothing pops up over a full-screen game or film; what finished in the meantime is told afterwards, in one notification.
 - **Light.** The service and the window are separate programs, so a closed window uses no graphics memory.
 - **Updates.** Sluice looks for a new version at every start. It can install updates by itself or leave that to you. Updates must carry the author's signature. If a new version doesn't start, the one before it comes back.
 
-The interface is available in English and Simplified Chinese. Notifications and the tray menu are in Chinese only for now.
+The interface is available in English and Simplified Chinese.
 
 ## Install
 
@@ -25,18 +27,20 @@ Requires 64-bit Windows 10 or 11.
 1. Download `Sluice-<version>-windows-x64.zip` from the [latest release](https://github.com/WaziXuan/sluice/releases/latest) and extract all of it.
 2. Open `Install.cmd` in the extracted folder.
 
-It installs to `%LOCALAPPDATA%\Programs\Sluice`, needs no administrator rights and puts a shortcut in the Start menu. The first time, it also makes Sluice start when you sign in; installing again leaves that as it is. To choose yourself, run it in a terminal as `.\Install.cmd -NoAutostart` or `.\Install.cmd -Autostart`. To uninstall, find Sluice under Installed apps in Windows settings.
+It installs to `%LOCALAPPDATA%\Programs\Sluice`, needs no administrator rights and puts a shortcut in the Start menu. The first time, it also makes Sluice start when you sign in; installing again leaves that as it is. You can change it under Settings → General, or choose while installing: `.\Install.cmd -NoAutostart` or `.\Install.cmd -Autostart`. To uninstall, find Sluice under Installed apps in Windows settings.
 
 **If Windows warns or refuses.** The programs aren't code-signed.
 - SmartScreen may say "Windows protected your PC". Choose More info, then Run anyway, if you trust the download.
 - Smart App Control, on some Windows 11 PCs, can block unsigned programs altogether, and it has no exception for a single app. Sluice then can't run while it is on. You find it in Windows Security under App & browser control.
 
-**ffmpeg** is optional. Sluice needs it to turn m3u8 video into MP4 and to join or keep sound. To install it: `winget install Gyan.FFmpeg`, then restart Sluice.
+**ffmpeg** is optional. Sluice needs it to turn m3u8 video into MP4 and to join or keep sound. To install it: `winget install Gyan.FFmpeg`. Settings shows when it is missing.
 
 ## Connect the browser
 
 - **With the Neat Download Manager extension:** it works as it is, with nothing to set up. Neat Download Manager itself can't run at the same time, because both use the same port.
 - **With Sluice's own extension:** open `chrome://extensions`, turn on Developer mode, click Load unpacked and choose `%LOCALAPPDATA%\Programs\Sluice\extension` (paste that into the address bar of the folder dialog). The installer puts the extension there, and always in the same place. One of the two extensions is enough.
+
+When Sluice isn't running, a download you click in the browser starts it. After you quit Sluice yourself, downloads stay in the browser until you open it again; the extension has a button for that.
 
 From 0.3.5 on, Sluice also puts the new extension into this folder after an update, and the extension reloads itself when you switch to another program. Pages that are already open need a reload. Extensions up to 0.3.4 can't do that yet: press the reload button in `chrome://extensions` the first time. If you loaded the extension from another folder before, remove it there and load it from this one.
 

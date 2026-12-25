@@ -267,6 +267,7 @@ pub fn unexpected_reply(reply: &Reply) -> Error {
         Reply::Settings { .. } => "settings",
         Reply::AwaitingLink { .. } => "awaiting_link",
         Reply::Bridge { .. } => "bridge",
+        Reply::Surroundings { .. } => "surroundings",
         Reply::Update { .. } => "update",
         Reply::Plugins { .. } => "plugins",
         Reply::Plugin { .. } => "plugin",

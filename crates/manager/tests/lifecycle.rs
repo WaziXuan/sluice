@@ -680,6 +680,12 @@ async fn settings_speed_limit_applies_immediately() {
     // Saved, and the event announced it.
     let stored = h.store.load_settings().unwrap();
     assert_eq!(stored.speed_limit, 1000);
+    settings.speed_limit = 0;
+    let reply = h.set_settings(settings).await;
+    assert_eq!(reply, Reply::Ok);
+    let stored = h.store.load_settings().unwrap();
+    // The tray menu brings it back.
+    assert_eq!((stored.speed_limit, stored.last_limit), (0, 1000));
     let events = h.drain_events();
     assert!(
         events

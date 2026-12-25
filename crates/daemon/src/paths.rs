@@ -1,34 +1,8 @@
 //! Where the daemon keeps its data and finds its sibling programs.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// `%LOCALAPPDATA%\Sluice`, replaced by `SLUICE_HOME` (see docs/DESIGN.md 7).
-pub fn home_dir_from_env() -> PathBuf {
-    home_dir(&|name| std::env::var_os(name))
-}
-
-pub fn home_dir(env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
-    if let Some(value) = env("SLUICE_HOME")
-        && !value.to_string_lossy().trim().is_empty()
-    {
-        return PathBuf::from(value);
-    }
-    if let Some(value) = env("LOCALAPPDATA")
-        && !value.to_string_lossy().trim().is_empty()
-    {
-        return PathBuf::from(value).join("Sluice");
-    }
-    if let Some(value) = env("USERPROFILE")
-        && !value.to_string_lossy().trim().is_empty()
-    {
-        return PathBuf::from(value)
-            .join("AppData")
-            .join("Local")
-            .join("Sluice");
-    }
-    std::env::temp_dir().join("Sluice")
-}
+pub use sluice_core::home::home_dir_from_env;
 
 /// Folder holding the running executable; sibling tools are looked up only here.
 pub fn exe_dir() -> Option<PathBuf> {
@@ -48,6 +22,10 @@ pub fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
+    use sluice_core::home::home_dir;
+
     use super::*;
 
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {

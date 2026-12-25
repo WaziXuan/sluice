@@ -101,6 +101,30 @@ pub enum BridgeStatus {
     },
 }
 
+/// Whether Sluice starts with Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Startup {
+    On,
+    Off,
+    /// It would, but was switched off in Task Manager or in the settings of Windows.
+    Blocked,
+    /// This copy cannot be the one that starts with Windows.
+    #[default]
+    Unavailable,
+}
+
+/// What the service finds around it on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Surroundings {
+    pub startup: Startup,
+    /// Needed to turn m3u8 video into MP4.
+    pub ffmpeg: bool,
+    /// Sluice's own browser extension has called at least once.
+    pub extension: bool,
+}
+
 /// What the updater is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "phase", rename_all = "snake_case")]
@@ -275,6 +299,14 @@ pub enum Command {
     Subscribe,
     /// State of the Neat Download Manager extension port.
     BridgeStatus,
+    /// Answered with `Reply::Surroundings`, and so is `SetStartup`.
+    Surroundings,
+    /// Whether to start with Windows.
+    SetStartup {
+        on: bool,
+    },
+    /// The host passes on that the browser extension is there.
+    ExtensionHere,
     UpdateStatus,
     /// Looks for a new version in the background. Without `force` only if the last look
     /// was a while ago. Answered at once with `Reply::Update`.
@@ -403,6 +435,9 @@ pub enum Reply {
     },
     Bridge {
         status: BridgeStatus,
+    },
+    Surroundings {
+        found: Surroundings,
     },
     Update {
         status: UpdateStatus,

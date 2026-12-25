@@ -298,6 +298,8 @@ pub struct Settings {
     pub max_active: u8,
     /// Bytes per second for all tasks together; 0 = no limit.
     pub speed_limit: u64,
+    /// What `speed_limit` was before the tray menu switched it off; 0 = never set.
+    pub last_limit: u64,
     pub capture: CaptureMode,
     /// Browser downloads smaller than this stay in the browser.
     pub capture_min_bytes: u64,
@@ -384,6 +386,7 @@ impl Default for Settings {
             connections: 16,
             max_active: 3,
             speed_limit: 0,
+            last_limit: 0,
             capture: CaptureMode::Ask,
             capture_min_bytes: 1024 * 1024,
             capture_skip_ext: Vec::new(),
@@ -526,6 +529,7 @@ mod tests {
             connections: 5,
             max_active: 7,
             speed_limit: 9,
+            last_limit: 7,
             capture: CaptureMode::Off,
             capture_min_bytes: 1,
             capture_skip_ext: vec!["iso".into()],
@@ -545,7 +549,7 @@ mod tests {
             language: "en".into(),
         };
         let names = new.differing(&old);
-        assert_eq!(names.len(), 21, "every field: {names:?}");
+        assert_eq!(names.len(), 22, "every field: {names:?}");
         for a in &names {
             let first = old.with(&new, std::slice::from_ref(a)).unwrap();
             assert_eq!(first.differing(&old), [a.as_str()]);

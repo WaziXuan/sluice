@@ -221,6 +221,12 @@
   "connOfflineStopped": {
     "message": "Sluice is not running. Chrome does the downloading"
   },
+  "connStarting": {
+    "message": "Starting…"
+  },
+  "startFailed": {
+    "message": "Couldn't start Sluice. Open it from the Start menu"
+  },
   "connHintError": {
     "message": "Couldn't check the connection. Chrome downloads continue normally."
   },

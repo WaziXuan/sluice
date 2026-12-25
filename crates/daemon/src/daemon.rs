@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use sluice_core::protocol::{Capture, Command, Event, Reply};
+use sluice_core::protocol::{Capture, Command, Event, Reply, Startup, Surroundings};
 use sluice_core::{
-    BoxFuture, CaptureMode, Error, ErrorKind, Result, Settings, TaskId, TaskState, TaskView,
+    BoxFuture, CaptureMode, Error, ErrorKind, Result, Settings, TaskId, TaskState, TaskView, home,
 };
 use sluice_ipc::{Client, Handler};
 use sluice_manager::Manager;
@@ -26,6 +26,7 @@ use crate::journal::Journal;
 use crate::launcher::WindowLauncher;
 use crate::logs::Log;
 use crate::ndm::{self, Bridge};
+use crate::notices::{Notice, Notices, Outcome, Say};
 use crate::questions::Questions;
 use crate::update::{Around, Updater};
 use crate::{notify, tray_win, words};
@@ -37,6 +38,8 @@ const QUIT_REPLY_GRACE: Duration = Duration::from_millis(150);
 
 /// How often a question that is held back looks whether the desktop is free.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// The same for a notification, which is in no hurry.
+const ANNOUNCE_AGAIN: Duration = Duration::from_secs(3);
 
 /// The running tray icon, so notifications can reach it from anywhere.
 static TRAY: OnceLock<tray_win::TrayHandle> = OnceLock::new();
@@ -61,22 +64,29 @@ fn is_pipe_owned(err: &Error) -> bool {
     err.kind == ErrorKind::Io && err.message.contains("already owns this pipe")
 }
 
-/// Where quit requests come from: the `Quit` command, the tray menu or Windows
-/// ending the session.
+/// Why the service ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// The `Quit` command, the tray menu or an update.
+    Asked,
+    SessionEnds,
+}
+
+/// Where quit requests come from.
 #[derive(Clone)]
 struct QuitSignal {
-    tx: mpsc::UnboundedSender<()>,
+    tx: mpsc::UnboundedSender<Why>,
 }
 
 impl QuitSignal {
-    fn request(&self) {
-        let _ = self.tx.send(());
+    fn request(&self, why: Why) {
+        let _ = self.tx.send(why);
     }
     fn request_after_reply(&self) {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(QUIT_REPLY_GRACE).await;
-            let _ = tx.send(());
+            let _ = tx.send(Why::Asked);
         });
     }
 }
@@ -105,6 +115,9 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         }
     };
 
+    if let Err(e) = home::set_stopped(&home, false) {
+        log.warn(&format!("cannot note that Sluice runs: {e}"));
+    }
     let exe_dir = crate::paths::exe_dir();
     let program_dir = crate::update::installed(exe_dir.as_deref());
     let settled = crate::update::settle(program_dir.as_deref(), &home, &log);
@@ -160,17 +173,24 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
 
     // Capture mode is shared between the manager settings and the tray menu.
     let capture = Arc::new(Mutex::new(settings.capture));
-    let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<()>();
+    let limit = Arc::new(Mutex::new(tray_win::Limit::of(&settings)));
+    let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<Why>();
     let quit = QuitSignal { tx: quit_tx };
     let stop = CancellationToken::new();
     let progress = Progress {
         on: Arc::new(AtomicBool::new(settings.progress_window)),
         windows: windows.clone(),
     };
+    let notices = notices(windows.clone());
     let bridge = Bridge::start(
         ndm::port(),
         ndm::Options::from(&settings),
-        capture_sink(manager.clone(), progress.clone(), Arc::clone(&log)),
+        capture_sink(
+            manager.clone(),
+            progress.clone(),
+            notices.clone(),
+            Arc::clone(&log),
+        ),
         stop.clone(),
         Arc::clone(&log),
     );
@@ -182,7 +202,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
             windows: windows.clone(),
             quit: {
                 let quit = quit.clone();
-                Box::new(move || quit.request())
+                Box::new(move || quit.request(Why::Asked))
             },
             log: Arc::clone(&log),
         },
@@ -193,6 +213,8 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         notify_done: Arc::new(AtomicBool::new(settings.notify_done)),
         done_window: Arc::new(AtomicBool::new(settings.done_window)),
         capture: Arc::clone(&capture),
+        limit: Arc::clone(&limit),
+        notices,
         progress: progress.clone(),
         bridge: bridge.clone(),
     };
@@ -203,7 +225,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         let sender = move |event: tray_win::TrayEvent| {
             let _ = tray_tx.send(event);
         };
-        match tray_win::TrayHandle::spawn(Arc::new(sender), Arc::clone(&capture)) {
+        match tray_win::TrayHandle::spawn(Arc::new(sender), Arc::clone(&capture), limit) {
             Ok(handle) => {
                 let _ = TRAY.set(handle);
                 tokio::spawn(tray_loop(
@@ -232,6 +254,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         progress,
         bridge,
         updater: updater.clone(),
+        computer: Arc::new(Computer::new(&home, exe_dir)),
     });
 
     spawn_event_watcher(manager.clone(), windows.clone(), Arc::clone(&log), live);
@@ -245,11 +268,11 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
 
     enum End {
         Serve(Result<()>),
-        Quit,
+        Quit(Why),
     }
     let end = tokio::select! {
         result = &mut serve => End::Serve(result),
-        _ = quit_rx.recv() => End::Quit,
+        why = quit_rx.recv() => End::Quit(why.unwrap_or(Why::Asked)),
     };
 
     match end {
@@ -262,7 +285,14 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
             log.error(&format!("cannot serve the pipe: {}", err.message));
             return 1;
         }
-        End::Quit => {}
+        End::Quit(why) => {
+            // Before anything that takes time: the browser may ask at once.
+            if why == Why::Asked
+                && let Err(e) = home::set_stopped(&home, true)
+            {
+                log.warn(&format!("cannot note that Sluice was ended: {e}"));
+            }
+        }
     }
 
     log.info("shutting down");
@@ -398,13 +428,14 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
             match event {
                 Ok(Event::Task { task }) => {
                     state.awake.see(&task);
-                    handle_task_event(*task, &windows, &log, &mut state, &live);
+                    handle_task_event(*task, &log, &mut state, &live);
                 }
                 Ok(Event::Removed { id }) => {
                     state.no_question(id);
                     state.finished_seen.remove(&id);
                     state.under_way.remove(&id);
                     state.awake.forget(id);
+                    live.notices.forget(id);
                     log.info(&state.journal.removed(id));
                 }
                 Ok(Event::Settings { settings }) => {
@@ -416,7 +447,7 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
                     if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
                         state.awake.see_all(&tasks);
                         for task in tasks {
-                            handle_task_event(task, &windows, &log, &mut state, &live);
+                            handle_task_event(task, &log, &mut state, &live);
                         }
                     }
                     if let Reply::Settings { settings } = manager.handle(Command::GetSettings).await
@@ -449,6 +480,8 @@ struct Live {
     notify_done: Arc<AtomicBool>,
     done_window: Arc<AtomicBool>,
     capture: Arc<Mutex<CaptureMode>>,
+    limit: Arc<Mutex<tray_win::Limit>>,
+    notices: Notices,
     progress: Progress,
     bridge: Bridge,
     updater: Updater,
@@ -609,6 +642,10 @@ impl Live {
         self.done_window
             .store(settings.done_window, Ordering::SeqCst);
         *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = settings.capture;
+        *self.limit.lock().unwrap_or_else(|e| e.into_inner()) = tray_win::Limit::of(settings);
+        if !settings.notify_done && !settings.done_window {
+            self.notices.forget_downloads();
+        }
         self.bridge.set(ndm::Options::from(settings));
         words::follow(&settings.language);
         self.updater.look_again();
@@ -620,12 +657,13 @@ impl Live {
 fn capture_sink(
     manager: Manager,
     progress: Progress,
+    notices: Notices,
     log: Arc<Log>,
 ) -> Arc<dyn Fn(Capture) + Send + Sync> {
     Arc::new(move |capture| {
         let manager = manager.clone();
         let progress = progress.clone();
-        let log = Arc::clone(&log);
+        let (notices, log) = (notices.clone(), Arc::clone(&log));
         tokio::spawn(async move {
             let reply = manager.handle(Command::Capture { capture }).await;
             progress.follow(&reply);
@@ -637,7 +675,15 @@ fn capture_sink(
                 // Asked for just now, so whatever the setting for finished downloads says;
                 // but not over a game.
                 let title = words::t("无法开始下载", "Couldn't start the download");
-                notify_result(title, words::reason(&error), &log, true);
+                let notice = Notice {
+                    id: None,
+                    outcome: Outcome::Refused,
+                    title,
+                    body: words::reason(&error),
+                    name: String::new(),
+                    window: false,
+                };
+                announce(&notices, notice, &log);
             }
         });
     })
@@ -665,17 +711,12 @@ impl WatchState {
     }
 }
 
-fn handle_task_event(
-    task: TaskView,
-    windows: &WindowLauncher,
-    log: &Arc<Log>,
-    state: &mut WatchState,
-    live: &Live,
-) {
+fn handle_task_event(task: TaskView, log: &Arc<Log>, state: &mut WatchState, live: &Live) {
     if let Some(line) = state.journal.line(&task) {
         log.info(&line);
     }
     if task.state.is_active() {
+        live.notices.forget(task.id);
         state.under_way.insert(task.id);
     }
     match &task.state {
@@ -695,21 +736,35 @@ fn handle_task_event(
             if live.progress.shows(task.id) {
                 return;
             }
-            if live.done_window.load(Ordering::SeqCst) {
-                open_done(windows.clone(), task.id, log);
-            } else {
-                let notify = live.notify_done.load(Ordering::SeqCst);
-                notify_finished(&task, log, notify);
+            let window = live.done_window.load(Ordering::SeqCst);
+            if window || live.notify_done.load(Ordering::SeqCst) {
+                let notice = Notice {
+                    id: Some(task.id),
+                    outcome: Outcome::Finished,
+                    title: words::t("下载完成", "Download complete"),
+                    body: words::saved(&task.file_name, &task.dir),
+                    name: words::short_name(&task.file_name),
+                    window,
+                };
+                announce(&live.notices, notice, log);
             }
         }
         TaskState::Failed { error } => {
             state.no_question(task.id);
-            if state.under_way.remove(&task.id) && !live.progress.shows(task.id) {
-                let notify = live.notify_done.load(Ordering::SeqCst);
+            if state.under_way.remove(&task.id)
+                && !live.progress.shows(task.id)
+                && live.notify_done.load(Ordering::SeqCst)
+            {
                 let name = words::short_name(&task.file_name);
-                let body = format!("{name}\n{}", words::reason(error));
-                let title = words::t("下载失败", "Download failed");
-                notify_result(title, body, log, notify);
+                let notice = Notice {
+                    id: Some(task.id),
+                    outcome: Outcome::Failed,
+                    title: words::t("下载失败", "Download failed"),
+                    body: format!("{name}\n{}", words::reason(error)),
+                    name,
+                    window: false,
+                };
+                announce(&live.notices, notice, log);
             }
         }
         _ => {
@@ -732,46 +787,77 @@ fn mark_finished(path: &std::path::Path, log: &Arc<Log>) {
     });
 }
 
-/// Shows a balloon when a tray exists, notifications are on, and no full-screen
-/// program or quiet-hours state owns the desktop.
-fn notify_finished(task: &TaskView, log: &Arc<Log>, notify_done: bool) {
-    let title = words::t("下载完成", "Download complete");
-    let body = words::saved(&task.file_name, &task.dir);
-    notify_result(title, body, log, notify_done);
+/// Notifications and finished windows, which stay away from games and films.
+fn notices(windows: WindowLauncher) -> Notices {
+    let free = || notify::may_announce(notify::desktop_state());
+    Notices::new(ANNOUNCE_AGAIN, free, move |say| match say {
+        Say::Window(id) => windows.done(id),
+        Say::Text { title, body } => notify_tray(&title, &body),
+    })
 }
 
-fn notify_result(title: &'static str, body: String, log: &Arc<Log>, notify: bool) {
-    if !notify || TRAY.get().is_none() {
-        return;
+fn announce(notices: &Notices, notice: Notice, log: &Arc<Log>) {
+    let (notices, log) = (notices.clone(), Arc::clone(log));
+    tokio::spawn(async move {
+        let what = if notice.window {
+            "finished window"
+        } else {
+            "notification"
+        };
+        if !notices.add(notice).await {
+            log.info(&format!(
+                "{what} held back: full-screen program or quiet time"
+            ));
+        }
+    });
+}
+
+/// What the service finds around it, and the one thing it changes there.
+struct Computer {
+    exe: PathBuf,
+    exe_dir: Option<PathBuf>,
+    /// There once the browser extension has called.
+    mark: PathBuf,
+    extension: AtomicBool,
+}
+
+impl Computer {
+    fn new(home: &std::path::Path, exe_dir: Option<PathBuf>) -> Self {
+        let mark = home.join("extension-seen");
+        Self {
+            exe: std::env::current_exe().unwrap_or_default(),
+            exe_dir,
+            extension: AtomicBool::new(mark.exists()),
+            mark,
+        }
     }
-    let log = Arc::clone(log);
-    tokio::spawn(async move {
-        let state = tokio::task::spawn_blocking(notify::desktop_state)
-            .await
-            .ok()
-            .flatten();
-        if notify::should_notify(false, true, state) {
-            notify_tray(title, &body);
-        } else {
-            log.info("notification suppressed: full-screen program or quiet time");
-        }
-    });
-}
 
-/// Opens the finished window, but not over a game or a full-screen film.
-fn open_done(windows: WindowLauncher, id: TaskId, log: &Arc<Log>) {
-    let log = Arc::clone(log);
-    tokio::spawn(async move {
-        let state = tokio::task::spawn_blocking(notify::desktop_state)
-            .await
-            .ok()
-            .flatten();
-        if notify::should_notify(false, true, state) {
-            windows.done(id);
-        } else {
-            log.info("finished window suppressed: full-screen program or quiet time");
+    fn found(&self) -> Surroundings {
+        Surroundings {
+            startup: crate::startup::now(&self.exe),
+            ffmpeg: crate::tools::find_ffmpeg(self.exe_dir.as_deref()).is_some(),
+            extension: self.extension.load(Ordering::SeqCst),
         }
-    });
+    }
+
+    fn set_startup(&self, on: bool) -> Result<()> {
+        if crate::startup::now(&self.exe) == Startup::Unavailable {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "无法更改开机启动：当前运行方式不支持",
+            ));
+        }
+        crate::startup::set(&self.exe, on)
+            .map_err(|e| Error::new(ErrorKind::Io, format!("无法更改开机启动：{e}")))
+    }
+
+    fn extension_here(&self) -> Result<()> {
+        if !self.extension.swap(true, Ordering::SeqCst) {
+            // Without the mark it is found again after the next start.
+            let _ = std::fs::write(&self.mark, b"");
+        }
+        Ok(())
+    }
 }
 
 async fn tray_loop(
@@ -790,8 +876,13 @@ async fn tray_loop(
             tray_win::TrayEvent::SetCapture(mode) => {
                 set_capture(&manager, &capture, mode, &log).await
             }
-            tray_win::TrayEvent::Quit | tray_win::TrayEvent::SessionEnding => {
-                quit.request();
+            tray_win::TrayEvent::ToggleLimit => toggle_limit(&manager, &log).await,
+            tray_win::TrayEvent::Quit => {
+                quit.request(Why::Asked);
+                break;
+            }
+            tray_win::TrayEvent::SessionEnding => {
+                quit.request(Why::SessionEnds);
                 break;
             }
         }
@@ -854,6 +945,19 @@ async fn set_capture(
     }
 }
 
+async fn toggle_limit(manager: &Manager, log: &Arc<Log>) {
+    let Reply::Settings { mut settings } = manager.handle(Command::GetSettings).await else {
+        return;
+    };
+    let limit = tray_win::Limit::of(&settings);
+    settings.speed_limit = if limit.on { 0 } else { limit.value };
+    let only = Some(vec!["speed_limit".into()]);
+    let change = Command::SetSettings { settings, only };
+    if let Reply::Error { error } = manager.handle(change).await {
+        log.warn(&format!("cannot save the speed limit: {}", error.message));
+    }
+}
+
 /// The IPC handler: `Subscribe`, `ShowWindow` and `Quit` live here; everything
 /// else goes to the manager.
 struct ServiceHandler {
@@ -864,6 +968,7 @@ struct ServiceHandler {
     quit: QuitSignal,
     bridge: Bridge,
     updater: Updater,
+    computer: Arc<Computer>,
 }
 
 impl ServiceHandler {
@@ -922,6 +1027,28 @@ impl Handler for ServiceHandler {
             Command::BridgeStatus => {
                 let status = self.bridge.status();
                 Box::pin(async move { Reply::Bridge { status } })
+            }
+            command @ (Command::Surroundings
+            | Command::SetStartup { .. }
+            | Command::ExtensionHere) => {
+                let computer = Arc::clone(&self.computer);
+                Box::pin(async move {
+                    let look = move || {
+                        match command {
+                            Command::SetStartup { on } => computer.set_startup(on),
+                            Command::ExtensionHere => computer.extension_here(),
+                            _ => Ok(()),
+                        }
+                        .map(|()| computer.found())
+                    };
+                    match tokio::task::spawn_blocking(look).await {
+                        Ok(Ok(found)) => Reply::Surroundings { found },
+                        Ok(Err(error)) => Reply::Error { error },
+                        Err(e) => Reply::Error {
+                            error: Error::new(ErrorKind::Internal, e.to_string()),
+                        },
+                    }
+                })
             }
             Command::UpdateStatus => {
                 let status = self.updater.status();

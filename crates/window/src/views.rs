@@ -512,6 +512,12 @@ impl App {
                     act = Some(Act::Remove(done));
                 }
             }
+            if self.extension_missing() {
+                menu_line(ui);
+                if menu_item(ui, I_EXTENSION, lang.act_get_extension()).clicked() {
+                    self.open_browser_settings();
+                }
+            }
         });
         if let Some(act) = act {
             self.act(&ctx, act);
@@ -892,8 +898,21 @@ impl App {
                 {
                     self.open_new("");
                 }
+                if self.extension_missing() {
+                    ui.add_space(28.0);
+                    ui.label(txt(lang.hint_extension(), 12.0, text3()));
+                    ui.add_space(8.0);
+                    if button(ui, lang.act_get_extension()).clicked() {
+                        self.open_browser_settings();
+                    }
+                }
             }
         });
+    }
+
+    fn open_browser_settings(&mut self) {
+        self.open_settings();
+        self.section = crate::settings::BROWSER;
     }
 
     // ------------------------------------------------------------ details

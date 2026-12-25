@@ -120,16 +120,10 @@ fn foreground_program() -> Option<String> {
     None
 }
 
-/// Whether a "download finished" notification should be shown.
-/// `state` is `None` when Windows could not tell; then we show it.
-pub fn should_notify(no_tray: bool, notify_done: bool, state: Option<i32>) -> bool {
-    if no_tray || !notify_done {
-        return false;
-    }
-    match state {
-        Some(state) => !suppress_for_state(state),
-        None => true,
-    }
+/// Whether something may come up now. `state` is `None` when Windows could not tell; then
+/// it does.
+pub fn may_announce(state: Option<i32>) -> bool {
+    !state.is_some_and(suppress_for_state)
 }
 
 /// Current `SHQueryUserNotificationState`; `None` when the call fails.
@@ -179,11 +173,9 @@ mod tests {
     }
 
     #[test]
-    fn tray_and_setting_gates() {
-        assert!(!should_notify(true, true, Some(5)));
-        assert!(!should_notify(false, false, Some(5)));
-        assert!(!should_notify(false, true, Some(3)));
-        assert!(should_notify(false, true, Some(5)));
-        assert!(should_notify(false, true, None));
+    fn a_desktop_that_nobody_knows_counts_as_free() {
+        assert!(!may_announce(Some(3)));
+        assert!(may_announce(Some(5)));
+        assert!(may_announce(None));
     }
 }

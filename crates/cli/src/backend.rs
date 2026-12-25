@@ -52,19 +52,63 @@ pub async fn connect_direct() -> Result<Client> {
     Client::connect(&name).await.map_err(map_not_running)
 }
 
+/// Outlives a browser that ends everything it started, where that is allowed.
+#[cfg(windows)]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
 fn spawn_daemon(path: &Path) -> Option<Child> {
-    let mut command = ProcessCommand::new(path);
-    command
-        .arg("--background")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let command = |_flags: u32| {
+        let mut command = ProcessCommand::new(path);
+        command
+            .arg("--background")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, _flags);
+        command
+    };
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
+        keep_own_pipes();
+        command(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .or_else(|_| command(CREATE_NO_WINDOW).spawn())
+            .ok()
     }
-    command.spawn().ok()
+    #[cfg(not(windows))]
+    command(0).spawn().ok()
+}
+
+/// The service must not hold the pipes to whoever started this program: they would wait
+/// for their end as long as it runs.
+#[cfg(windows)]
+fn keep_own_pipes() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let ours = [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ];
+    for handle in ours {
+        // SAFETY: only changes a flag of a handle of this program; an invalid one is refused.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
+/// For a download in the browser: like `connect_with_autostart`, but what was ended on
+/// purpose stays ended.
+pub async fn connect_for_download() -> Result<Client> {
+    match connect_direct().await {
+        Err(error) if error.kind == ErrorKind::NotFound => {
+            if sluice_core::home::stopped(&sluice_core::home::home_dir_from_env()) {
+                return Err(error);
+            }
+            connect_with_autostart().await
+        }
+        other => other,
+    }
 }
 
 /// Connects; if nothing is listening, starts the sibling `sluice.exe --background`

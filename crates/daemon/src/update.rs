@@ -635,7 +635,7 @@ fn now() -> u64 {
 /// A balloon, unless a game or film is on. False when it was not shown.
 async fn tell(title: &str, body: &str) -> bool {
     let state = tokio::task::spawn_blocking(crate::notify::foreground_state);
-    let fits = crate::notify::should_notify(false, true, state.await.ok().flatten());
+    let fits = crate::notify::may_announce(state.await.ok().flatten());
     if fits {
         crate::daemon::notify_tray(title, body);
     }

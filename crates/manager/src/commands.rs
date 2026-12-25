@@ -326,6 +326,9 @@ impl Actor {
             // The daemon handles these before they reach the manager.
             Command::Subscribe
             | Command::BridgeStatus
+            | Command::Surroundings
+            | Command::SetStartup { .. }
+            | Command::ExtensionHere
             | Command::UpdateStatus
             | Command::CheckUpdate { .. }
             | Command::InstallUpdate
@@ -1573,6 +1576,10 @@ impl Actor {
         } else {
             None
         };
+        if settings.speed_limit == 0 && self.settings.speed_limit > 0 {
+            // The tray menu offers it again.
+            settings.last_limit = self.settings.speed_limit;
+        }
         self.store.save_settings(&settings)?;
         // Running tasks keep their old engine; new probes/runs use the new ones.
         let old_engines = new_engines.map(|new| std::mem::replace(&mut self.engines, new));
