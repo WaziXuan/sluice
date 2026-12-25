@@ -220,6 +220,10 @@ pub fn feel(ui: &mut Ui, kind: Feel, paint: impl FnOnce(&mut Ui) -> Response) ->
     (r, down)
 }
 
+/// How much longer than at rest a stretching bar gets at most, in points. WinUI's own bar
+/// reaches all the way from the old place to the new one, which is too long in a tall list.
+const STRETCH: f32 = 24.0;
+
 /// Two edges of something that moves to a new place.
 #[derive(Clone, Copy)]
 struct Glide {
@@ -242,26 +246,33 @@ impl Glide {
     }
 
     /// Where the edges are after `k` (0 to 1) of the way. With `stretch` the edge in front
-    /// takes a third of the time, then the one behind catches up (WinUI's own curves).
+    /// takes a third of the time, then the one behind catches up (WinUI's own curves); on a
+    /// long way both stay near their middle, so that the bar never spans the whole list.
     fn at(&self, k: f32, stretch: bool) -> [f32; 2] {
         if k >= 1.0 {
             return self.to;
         }
         let (front, back) = if stretch {
-            (
-                bezier([0.9, 0.1, 1.0, 0.2], (k * 3.0).min(1.0)),
-                bezier([0.1, 0.9, 0.2, 1.0], ((k * 3.0 - 1.0) / 2.0).max(0.0)),
-            )
+            let front = bezier([0.9, 0.1, 1.0, 0.2], (k * 3.0).min(1.0));
+            let back = bezier([0.1, 0.9, 0.2, 1.0], ((k * 3.0 - 1.0) / 2.0).max(0.0));
+            let way = [0, 1].map(|i| (self.to[i] - self.from[i]).abs());
+            let part = (STRETCH / way[0].max(way[1]).max(STRETCH)).min(1.0);
+            let (middle, half) = ((front + back) / 2.0, (front - back) / 2.0 * part);
+            (middle + half, middle - half)
         } else {
             let ease = 1.0 - (1.0 - k).powi(3);
             (ease, ease)
         };
-        let edges = if self.to[0] > self.from[0] {
-            [back, front]
-        } else {
-            [front, back]
-        };
-        [0, 1].map(|i| egui::lerp(self.from[i]..=self.to[i], edges[i]))
+        let down = self.to[0] > self.from[0];
+        let edges = if down { [back, front] } else { [front, back] };
+        let [a, b] = [0, 1].map(|i| egui::lerp(self.from[i]..=self.to[i], edges[i]));
+        // Sent elsewhere again and again while it is still long, it must not add up.
+        let most = self.to[1] - self.to[0] + STRETCH;
+        match stretch && b - a > most {
+            true if down => [b - most, b],
+            true => [a, a + most],
+            false => [a, b],
+        }
     }
 }
 
@@ -356,29 +367,33 @@ mod tests {
                 time: Some(time),
                 ..Default::default()
             };
-            let mut at = [0.0; 2];
+            let (mut at, mut other) = ([0.0; 2], [0.0; 2]);
             let _ = ctx.run_ui(input, |ui| {
                 let what = Id::new(page);
                 at = glide_to(ui.ctx(), Id::new("bar"), what, [to, to + 16.0], 0.5, true);
+                // A second bar that never turns off on its way to "b".
+                let b = page != "a";
+                let to = if b { 200.0 } else { 0.0 };
+                let id = Id::new("other");
+                other = glide_to(ui.ctx(), id, Id::new(b), [to, to + 16.0], 0.5, true);
             });
-            at
+            (at, other)
         };
         look("a", 0.0);
-        let mut before = [0.0; 2];
         for _ in 0..8 {
-            before = look("b", 200.0);
+            look("b", 200.0);
         }
-        let turned = look("c", 50.0);
-        let near = (turned[0] - before[0]).abs() < 1.0;
-        assert!(near || !on(), "{before:?} {turned:?}");
+        let (turned, straight) = look("c", 50.0);
+        let near = [0, 1].map(|i| (turned[i] - straight[i]).abs() < 0.1);
+        assert!(near == [true; 2] || !on(), "{straight:?} {turned:?}");
         // The window gets higher under way: the journey moves with its end.
         look("c", 80.0);
         for _ in 0..30 {
             look("c", 80.0);
         }
-        assert_eq!(look("c", 80.0), [80.0, 96.0]);
+        assert_eq!(look("c", 80.0).0, [80.0, 96.0]);
         assert_eq!(
-            look("c", 120.0),
+            look("c", 120.0).0,
             [120.0, 136.0],
             "the same page is just there"
         );
@@ -439,6 +454,39 @@ mod tests {
         }
         // On its way it is longer than at rest.
         let [a, b] = g.at(0.35, true);
-        assert!(b - a > 40.0);
+        assert!(b - a > 30.0);
+    }
+
+    #[test]
+    fn the_bar_stays_short_and_never_turns_back_however_far_it_goes() {
+        let most = 16.0 + STRETCH + 0.01;
+        for way in [-900.0f32, -340.0, -34.0, 34.0, 340.0, 900.0] {
+            let mut g = Glide {
+                from: [1000.0, 1016.0],
+                to: [1000.0 + way, 1016.0 + way],
+                start: 0.0,
+                secs: 0.5,
+                seen: 0,
+                what: Id::NULL,
+            };
+            let mut last = g.from;
+            for i in 0..=500 {
+                let [a, b] = g.at(i as f32 / 500.0, true);
+                assert!(b - a > 15.9 && b - a < most, "{way} {i}: {a} {b}");
+                let on = [a - last[0], b - last[1]].map(|d| d * way.signum());
+                assert!(on[0] > -0.01 && on[1] > -0.01, "{way} {i}: goes back");
+                last = [a, b];
+            }
+            // Sent on to another place while it is long, over and over.
+            for i in 0..20 {
+                g.from = g.at(0.33, true);
+                let to = if i % 2 == 0 { 0.0 } else { 1000.0 + way };
+                g.to = [to, to + 16.0];
+                for k in 0..=100 {
+                    let [a, b] = g.at(k as f32 / 100.0, true);
+                    assert!(b - a < most, "{way} {i} {k}: {a} {b}");
+                }
+            }
+        }
     }
 }
