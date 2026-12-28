@@ -2,6 +2,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod after_all;
 mod args;
 mod awake;
 mod daemon;

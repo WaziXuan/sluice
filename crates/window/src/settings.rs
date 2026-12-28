@@ -1,7 +1,7 @@
 //! The settings page. Every change is saved a moment after it was made.
 
 use eframe::egui::{self, Align, Id, Layout, ScrollArea, Ui, vec2};
-use sluice_core::protocol::{BridgeStatus, Startup};
+use sluice_core::protocol::{AfterAction, BridgeStatus, Startup};
 use sluice_core::{CaptureMode, ProxySetting};
 
 use crate::app::App;
@@ -439,9 +439,11 @@ impl App {
     fn set_finish(&mut self, ui: &mut Ui) {
         let lang = self.lang;
         let no_ffmpeg = self.around.is_some_and(|around| !around.ffmpeg);
+        let after = self.around.map(|around| around.after).unwrap_or_default();
         let d = &mut self.form.draft;
         let quiet = Tone::Gray;
         let mut copied = false;
+        let mut new_after = None;
         group(ui, |ui| {
             setting_row(ui, I_BELL, lang.set_notify(), "", quiet, |ui| {
                 toggle(ui, &mut d.notify_done);
@@ -469,6 +471,31 @@ impl App {
                 },
             );
             divider(ui);
+            let actions = [AfterAction::None, AfterAction::Sleep, AfterAction::Shutdown];
+            let at = actions.iter().position(|a| *a == after.action).unwrap_or(0);
+            let (note, tone) = match (after.action, after.countdown_secs) {
+                (action, Some(secs)) if action != AfterAction::None => {
+                    (lang.after_countdown_body(action, secs), Tone::Yellow)
+                }
+                _ => (lang.set_after_all_note().to_string(), quiet),
+            };
+            setting_row(ui, I_CLOCK, lang.set_after_all(), &note, tone, |ui| {
+                if let Some(secs) = after.countdown_secs
+                    && after.action != AfterAction::None
+                {
+                    let label = lang.after_countdown_short(after.action, secs);
+                    pill(ui, I_CLOCK, &label, Tone::Yellow);
+                    if button(ui, lang.act_cancel()).clicked() {
+                        new_after = Some(AfterAction::None);
+                    }
+                } else {
+                    let labels = [lang.after_none(), lang.after_sleep(), lang.after_shutdown()];
+                    if let Some(i) = segmented(ui, &labels, at) {
+                        new_after = Some(actions[i]);
+                    }
+                }
+            });
+            divider(ui);
             let lacking = no_ffmpeg && d.remux_mp4;
             let (note, tone) = if lacking {
                 (lang.remux_missing(), Tone::Yellow)
@@ -483,6 +510,9 @@ impl App {
                 }
             });
         });
+        if let Some(action) = new_after {
+            self.set_after_action(action);
+        }
         if copied {
             ui.ctx().copy_text(GET_FFMPEG.into());
             self.toast(lang.install_copied(), Tone::Gray);
@@ -494,6 +524,8 @@ impl App {
         let startup = self.around.map(|around| around.startup);
         let mut starts = startup == Some(Startup::On);
         let was = starts;
+        let mut export_clicked = false;
+        let mut import_clicked = false;
         let d = &mut self.form.draft;
         group(ui, |ui| {
             if startup.is_some_and(|s| s != Startup::Unavailable) {
@@ -516,6 +548,23 @@ impl App {
                 }
             });
             divider(ui);
+            setting_row(
+                ui,
+                I_FOLDER,
+                lang.set_backup(),
+                lang.set_backup_note(),
+                Tone::Gray,
+                |ui| {
+                    // Right-to-left: Import sits on the right, Export to its left.
+                    if button(ui, lang.act_import()).clicked() {
+                        import_clicked = true;
+                    }
+                    if button(ui, lang.act_export()).clicked() {
+                        export_clicked = true;
+                    }
+                },
+            );
+            divider(ui);
             let id = Id::new("font-license");
             let mut open = ui.data(|d| d.get_temp(id).unwrap_or(false));
             setting_row(ui, I_INFO, lang.font_license(), "", Tone::Gray, |ui| {
@@ -537,6 +586,14 @@ impl App {
                 });
             }
         });
+        if export_clicked {
+            self.form
+                .export_pick
+                .open_save(ui.ctx(), "sluice-settings.json", lang.set_backup());
+        }
+        if import_clicked {
+            self.form.import_pick.open_load(ui.ctx(), lang.set_backup());
+        }
         if starts != was {
             self.set_startup(starts);
         }

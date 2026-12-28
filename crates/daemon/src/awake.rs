@@ -32,6 +32,11 @@ impl Awake {
         self.apply();
     }
 
+    /// Drops the active power request immediately (before sleeping or shutting down).
+    pub fn release(&mut self) {
+        self.request = None;
+    }
+
     /// The whole list at once, after events were lost.
     pub fn see_all(&mut self, tasks: &[TaskView]) {
         let at_work = tasks.iter().filter(|task| needs_the_computer(task));

@@ -12,6 +12,7 @@ pub mod logo;
 pub mod motw;
 pub mod names;
 pub mod note;
+pub mod portable;
 pub mod protocol;
 pub mod regrow;
 pub mod types;

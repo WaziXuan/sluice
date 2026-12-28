@@ -328,6 +328,8 @@ impl Actor {
             | Command::BridgeStatus
             | Command::Surroundings
             | Command::SetStartup { .. }
+            | Command::SetAfterAction { .. }
+            | Command::RunAfterActionNow
             | Command::ExtensionHere
             | Command::UpdateStatus
             | Command::CheckUpdate { .. }

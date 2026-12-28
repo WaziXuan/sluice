@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use sluice_core::protocol::{Capture, Command, Event, Reply, Startup, Surroundings};
+use sluice_core::protocol::{AfterAction, Capture, Command, Event, Reply, Startup, Surroundings};
 use sluice_core::{
     BoxFuture, CaptureMode, Error, ErrorKind, Result, Settings, TaskId, TaskState, TaskView, home,
 };
@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
+use crate::after_all::{AfterAll, AfterEffect};
 use crate::args::Args;
 use crate::awake::Awake;
 use crate::journal::Journal;
@@ -174,6 +175,9 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
     // Capture mode is shared between the manager settings and the tray menu.
     let capture = Arc::new(Mutex::new(settings.capture));
     let limit = Arc::new(Mutex::new(tray_win::Limit::of(&settings)));
+    let after_menu = Arc::new(Mutex::new(AfterAction::None));
+    let after_all = AfterAll::new(Arc::clone(&after_menu));
+    let (power_tx, power_rx) = mpsc::unbounded_channel::<AfterAction>();
     let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<Why>();
     let quit = QuitSignal { tx: quit_tx };
     let stop = CancellationToken::new();
@@ -225,7 +229,12 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         let sender = move |event: tray_win::TrayEvent| {
             let _ = tray_tx.send(event);
         };
-        match tray_win::TrayHandle::spawn(Arc::new(sender), Arc::clone(&capture), limit) {
+        match tray_win::TrayHandle::spawn(
+            Arc::new(sender),
+            Arc::clone(&capture),
+            limit,
+            Arc::clone(&after_menu),
+        ) {
             Ok(handle) => {
                 let _ = TRAY.set(handle);
                 tokio::spawn(tray_loop(
@@ -234,6 +243,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
                     windows.clone(),
                     quit.clone(),
                     capture.clone(),
+                    after_all.clone(),
                     Arc::clone(&log),
                 ));
             }
@@ -255,9 +265,19 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         bridge,
         updater: updater.clone(),
         computer: Arc::new(Computer::new(&home, exe_dir)),
+        after_all: after_all.clone(),
+        power_tx,
     });
 
-    spawn_event_watcher(manager.clone(), windows.clone(), Arc::clone(&log), live);
+    spawn_event_watcher(
+        manager.clone(),
+        windows.clone(),
+        Arc::clone(&log),
+        live,
+        after_all,
+        power_rx,
+        quit.clone(),
+    );
 
     // Started by hand: show something.
     if !args.background {
@@ -391,7 +411,15 @@ fn acquire_instance_lock(_pipe: &str) -> std::io::Result<Option<InstanceLock>> {
     Ok(Some(InstanceLock {}))
 }
 
-fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>, live: Live) {
+fn spawn_event_watcher(
+    manager: Manager,
+    windows: WindowLauncher,
+    log: Arc<Log>,
+    live: Live,
+    after_all: AfterAll,
+    mut power_rx: mpsc::UnboundedReceiver<AfterAction>,
+    quit: QuitSignal,
+) {
     // Subscribe BEFORE listing initial tasks so no event is missed in between.
     let mut events = manager.events();
     let mut state = WatchState::default();
@@ -400,6 +428,7 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
         // and seed `finished_seen` with already-Done tasks so we do not re-notify them.
         if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
             state.awake.see_all(&tasks);
+            after_all.sync_all(&tasks, screen_busy());
             log.info(&format!("{} tasks from before", tasks.len()));
             for task in tasks {
                 state.journal.known(&task);
@@ -418,17 +447,27 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
         let mut look_again = tokio::time::interval(LOOK_AGAIN);
         look_again.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            let need_tick = !state.questions.is_empty() || after_all.needs_tick();
             let event = tokio::select! {
                 event = events.recv() => event,
-                _ = look_again.tick(), if !state.questions.is_empty() => {
-                    ask(&mut state.questions, &windows).await;
+                Some(action) = power_rx.recv() => {
+                    execute_after_action(action, &mut state, &quit, &log);
+                    continue;
+                }
+                _ = look_again.tick(), if need_tick => {
+                    if !state.questions.is_empty() {
+                        ask(&mut state.questions, &windows).await;
+                    }
+                    let effect = after_all.tick(screen_busy());
+                    apply_after_effect(effect, &after_all, &mut state, &windows, &quit, &log);
                     continue;
                 }
             };
             match event {
                 Ok(Event::Task { task }) => {
                     state.awake.see(&task);
-                    handle_task_event(*task, &log, &mut state, &live);
+                    let effect = handle_task_event(*task, &log, &mut state, &live, &after_all);
+                    apply_after_effect(effect, &after_all, &mut state, &windows, &quit, &log);
                 }
                 Ok(Event::Removed { id }) => {
                     state.no_question(id);
@@ -437,6 +476,8 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
                     state.awake.forget(id);
                     live.notices.forget(id);
                     log.info(&state.journal.removed(id));
+                    let effect = after_all.on_removed(id, screen_busy());
+                    apply_after_effect(effect, &after_all, &mut state, &windows, &quit, &log);
                 }
                 Ok(Event::Settings { settings }) => {
                     live.apply(&settings);
@@ -446,8 +487,14 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
                     // confirm windows stay in sync.
                     if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
                         state.awake.see_all(&tasks);
+                        let effect = after_all.sync_all(&tasks, screen_busy());
+                        apply_after_effect(effect, &after_all, &mut state, &windows, &quit, &log);
                         for task in tasks {
-                            handle_task_event(task, &log, &mut state, &live);
+                            let effect =
+                                handle_task_event(task, &log, &mut state, &live, &after_all);
+                            apply_after_effect(
+                                effect, &after_all, &mut state, &windows, &quit, &log,
+                            );
                         }
                     }
                     if let Reply::Settings { settings } = manager.handle(Command::GetSettings).await
@@ -459,6 +506,82 @@ fn spawn_event_watcher(manager: Manager, windows: WindowLauncher, log: Arc<Log>,
             }
             if std::mem::take(&mut state.new_question) {
                 ask(&mut state.questions, &windows).await;
+            }
+        }
+    });
+}
+
+fn screen_busy() -> bool {
+    notify::full_screen_busy(notify::desktop_state())
+}
+
+fn apply_after_effect(
+    effect: AfterEffect,
+    after_all: &AfterAll,
+    state: &mut WatchState,
+    windows: &WindowLauncher,
+    quit: &QuitSignal,
+    log: &Arc<Log>,
+) {
+    match effect {
+        AfterEffect::None => {}
+        AfterEffect::StartCountdown => {
+            let action = after_all.status().action;
+            let (title, body) = match action {
+                AfterAction::Sleep => (
+                    words::t("下载已完成", "Downloads complete"),
+                    words::t(
+                        "所有下载已完成，将在 60 秒后睡眠。",
+                        "All downloads finished. Sleeping in 60 seconds.",
+                    ),
+                ),
+                AfterAction::Shutdown => (
+                    words::t("下载已完成", "Downloads complete"),
+                    words::t(
+                        "所有下载已完成，将在 60 秒后关机。",
+                        "All downloads finished. Shutting down in 60 seconds.",
+                    ),
+                ),
+                AfterAction::None => return,
+            };
+            notify_tray(title, body);
+            windows.after_all();
+        }
+        AfterEffect::Execute(action) => {
+            execute_after_action(action, state, quit, log);
+        }
+    }
+}
+
+fn execute_after_action(
+    action: AfterAction,
+    state: &mut WatchState,
+    quit: &QuitSignal,
+    log: &Arc<Log>,
+) {
+    if action == AfterAction::None {
+        return;
+    }
+    // Release the Awake power request before asking Windows to sleep or shut down.
+    state.awake.release();
+    let quit = quit.clone();
+    let log = Arc::clone(log);
+    tokio::spawn(async move {
+        let outcome =
+            tokio::task::spawn_blocking(move || crate::after_all::execute_system(action)).await;
+        match outcome {
+            Ok(Ok(())) => {
+                log.info(&format!("after-all: executed {action:?}"));
+                if action == AfterAction::Shutdown {
+                    // Use SessionEnds so we flush manager state without leaving a `stopped` marker.
+                    quit.request(Why::SessionEnds);
+                }
+            }
+            Ok(Err(err)) => {
+                log.error(&format!("after-all: cannot execute {action:?}: {err}"));
+            }
+            Err(err) => {
+                log.error(&format!("after-all: power task failed: {err}"));
             }
         }
     });
@@ -711,7 +834,13 @@ impl WatchState {
     }
 }
 
-fn handle_task_event(task: TaskView, log: &Arc<Log>, state: &mut WatchState, live: &Live) {
+fn handle_task_event(
+    task: TaskView,
+    log: &Arc<Log>,
+    state: &mut WatchState,
+    live: &Live,
+    after_all: &AfterAll,
+) -> AfterEffect {
     if let Some(line) = state.journal.line(&task) {
         log.info(&line);
     }
@@ -719,6 +848,7 @@ fn handle_task_event(task: TaskView, log: &Arc<Log>, state: &mut WatchState, liv
         live.notices.forget(task.id);
         state.under_way.insert(task.id);
     }
+    let mut newly_done = false;
     match &task.state {
         TaskState::AwaitingConfirm => {
             if state.confirm_opened.insert(task.id) {
@@ -729,24 +859,24 @@ fn handle_task_event(task: TaskView, log: &Arc<Log>, state: &mut WatchState, liv
         TaskState::Done => {
             state.no_question(task.id);
             if !state.finished_seen.insert(task.id) {
-                return;
+                return after_all.on_task(&task, false, screen_busy());
             }
+            newly_done = true;
             let path = task.dir.join(&task.file_name);
             mark_finished(&path, log);
-            if live.progress.shows(task.id) {
-                return;
-            }
-            let window = live.done_window.load(Ordering::SeqCst);
-            if window || live.notify_done.load(Ordering::SeqCst) {
-                let notice = Notice {
-                    id: Some(task.id),
-                    outcome: Outcome::Finished,
-                    title: words::t("下载完成", "Download complete"),
-                    body: words::saved(&task.file_name, &task.dir),
-                    name: words::short_name(&task.file_name),
-                    window,
-                };
-                announce(&live.notices, notice, log);
+            if !live.progress.shows(task.id) {
+                let window = live.done_window.load(Ordering::SeqCst);
+                if window || live.notify_done.load(Ordering::SeqCst) {
+                    let notice = Notice {
+                        id: Some(task.id),
+                        outcome: Outcome::Finished,
+                        title: words::t("下载完成", "Download complete"),
+                        body: words::saved(&task.file_name, &task.dir),
+                        name: words::short_name(&task.file_name),
+                        window,
+                    };
+                    announce(&live.notices, notice, log);
+                }
             }
         }
         TaskState::Failed { error } => {
@@ -771,6 +901,7 @@ fn handle_task_event(task: TaskView, log: &Arc<Log>, state: &mut WatchState, liv
             state.no_question(task.id);
         }
     }
+    after_all.on_task(&task, newly_done, screen_busy())
 }
 
 /// Writes the zone marker on a blocking thread; a failure is only logged.
@@ -832,11 +963,12 @@ impl Computer {
         }
     }
 
-    fn found(&self) -> Surroundings {
+    fn found(&self, after_all: &AfterAll) -> Surroundings {
         Surroundings {
             startup: crate::startup::now(&self.exe),
             ffmpeg: crate::tools::find_ffmpeg(self.exe_dir.as_deref()).is_some(),
             extension: self.extension.load(Ordering::SeqCst),
+            after: after_all.status(),
         }
     }
 
@@ -866,6 +998,7 @@ async fn tray_loop(
     windows: WindowLauncher,
     quit: QuitSignal,
     capture: Arc<Mutex<CaptureMode>>,
+    after_all: AfterAll,
     log: Arc<Log>,
 ) {
     while let Some(event) = rx.recv().await {
@@ -876,6 +1009,7 @@ async fn tray_loop(
             tray_win::TrayEvent::SetCapture(mode) => {
                 set_capture(&manager, &capture, mode, &log).await
             }
+            tray_win::TrayEvent::SetAfterAction(action) => after_all.set(action),
             tray_win::TrayEvent::ToggleLimit => toggle_limit(&manager, &log).await,
             tray_win::TrayEvent::Quit => {
                 quit.request(Why::Asked);
@@ -969,6 +1103,8 @@ struct ServiceHandler {
     bridge: Bridge,
     updater: Updater,
     computer: Arc<Computer>,
+    after_all: AfterAll,
+    power_tx: mpsc::UnboundedSender<AfterAction>,
 }
 
 impl ServiceHandler {
@@ -1030,16 +1166,30 @@ impl Handler for ServiceHandler {
             }
             command @ (Command::Surroundings
             | Command::SetStartup { .. }
+            | Command::SetAfterAction { .. }
+            | Command::RunAfterActionNow
             | Command::ExtensionHere) => {
                 let computer = Arc::clone(&self.computer);
+                let after_all = self.after_all.clone();
+                let power_tx = self.power_tx.clone();
                 Box::pin(async move {
                     let look = move || {
                         match command {
                             Command::SetStartup { on } => computer.set_startup(on),
+                            Command::SetAfterAction { action } => {
+                                after_all.set(action);
+                                Ok(())
+                            }
+                            Command::RunAfterActionNow => {
+                                if let Some(action) = after_all.run_now() {
+                                    let _ = power_tx.send(action);
+                                }
+                                Ok(())
+                            }
                             Command::ExtensionHere => computer.extension_here(),
                             _ => Ok(()),
                         }
-                        .map(|()| computer.found())
+                        .map(|()| computer.found(&after_all))
                     };
                     match tokio::task::spawn_blocking(look).await {
                         Ok(Ok(found)) => Reply::Surroundings { found },

@@ -2677,3 +2677,112 @@ async fn real_daemon_priority_finishes_byte_exact_and_keeps_manual_pause_across_
     assert_eq!(task.state, TaskState::Paused);
     daemon.kill();
 }
+
+#[tokio::test]
+async fn after_all_waits_while_full_screen_then_counts_down_and_cancels() {
+    use sluice_core::protocol::AfterAction;
+
+    let server = TestServer::start().await;
+    let bytes = pattern(4096, 9);
+    server.set(
+        "/after.bin",
+        Route {
+            body: bytes.clone(),
+            ..Route::default()
+        },
+    );
+    let home = Home::new();
+    let desktop = home.path().join("desktop");
+    // Simulate a full-screen game (QUNS_RUNNING_D3D_FULL_SCREEN = 3).
+    fs::write(&desktop, "3").expect("desktop");
+
+    let pipe = random_pipe("after-fullscreen");
+    let mut command = Command::new(EXE);
+    command
+        .args(["--no-tray", "--no-window", "--background"])
+        .env("SLUICE_HOME", home.path())
+        .env("SLUICE_PIPE", &pipe)
+        .env("SLUICE_DESKTOP_STATE", format!("@{}", desktop.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = command.spawn().expect("spawn sluice");
+    let mut daemon = Daemon {
+        child,
+        pipe: pipe.clone(),
+        home: home.path().to_path_buf(),
+    };
+    let client = daemon.connect(Duration::from_secs(10)).await;
+    set_download_dir(&client, &home).await;
+
+    let Reply::Surroundings { found } = client
+        .request(IpcCommand::SetAfterAction {
+            action: AfterAction::Sleep,
+        })
+        .await
+        .expect("arm sleep")
+    else {
+        panic!("expected surroundings");
+    };
+    assert_eq!(found.after.action, AfterAction::Sleep);
+    assert_eq!(found.after.countdown_secs, None);
+
+    let id = task_id(
+        client
+            .request(add_task_command(&server.url("/after.bin"), None))
+            .await
+            .expect("add task"),
+    );
+    let done = wait_for_state(&client, id, |s| *s == TaskState::Done).await;
+    assert_eq!(fs::read(done.dir.join(&done.file_name)).unwrap(), bytes);
+
+    // Wait past one 1-second tick while still full-screen: must NOT start countdown.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let Reply::Surroundings { found } = client
+        .request(IpcCommand::Surroundings)
+        .await
+        .expect("surroundings full-screen")
+    else {
+        panic!("expected surroundings");
+    };
+    assert_eq!(found.after.action, AfterAction::Sleep);
+    assert_eq!(
+        found.after.countdown_secs, None,
+        "must not start countdown while full-screen"
+    );
+
+    // Exit full-screen (QUNS_ACCEPTS_NOTIFICATIONS = 5): countdown must start promptly.
+    fs::write(&desktop, "5").expect("desktop free");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut started = None;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let Reply::Surroundings { found } = client
+            .request(IpcCommand::Surroundings)
+            .await
+            .expect("surroundings free")
+        else {
+            panic!("expected surroundings");
+        };
+        if let Some(secs) = found.after.countdown_secs {
+            started = Some(secs);
+            break;
+        }
+    }
+    // Cancel immediately so the test never sleeps the real system!
+    let Reply::Surroundings { found } = client
+        .request(IpcCommand::SetAfterAction {
+            action: AfterAction::None,
+        })
+        .await
+        .expect("cancel after action")
+    else {
+        panic!("expected surroundings");
+    };
+    assert_eq!(found.after.action, AfterAction::None);
+    assert_eq!(found.after.countdown_secs, None);
+
+    let secs = started.expect("countdown should start after leaving full-screen");
+    assert!((1..=60).contains(&secs), "unexpected countdown: {secs}");
+    daemon.kill();
+}

@@ -7,6 +7,7 @@ mod backend;
 pub mod batch;
 mod demo;
 mod dialogs;
+mod drag_out;
 mod fmt;
 mod glyphs;
 mod gpu;
@@ -36,7 +37,7 @@ use std::path::PathBuf;
 
 use app::{App, Mode, Options};
 use eframe::egui;
-use small::{CONFIRM_SIZE, DONE_SIZE, MIN_SIZE, PROGRESS_SIZE};
+use small::{AFTER_ALL_SIZE, CONFIRM_SIZE, DONE_SIZE, MIN_SIZE, PROGRESS_SIZE};
 
 fn parse_args(args: &[String]) -> Options {
     let mut opt = Options::default();
@@ -54,6 +55,7 @@ fn parse_args(args: &[String]) -> Options {
                     i += 1;
                 }
             }
+            "--after-all" => opt.mode = Mode::AfterAll,
             "--play" => {
                 opt.play = args.get(i + 1).cloned();
                 i += 1;
@@ -142,6 +144,7 @@ fn title(mode: Mode, lang: i18n::Lang) -> String {
         Mode::Confirm(_) => lang.ask_title(),
         Mode::Progress(_) => lang.progress_title(),
         Mode::Done(_) => lang.done_title(),
+        Mode::AfterAll => lang.set_after_all(),
         Mode::Main => return "Sluice".into(),
     };
     format!("Sluice - {what}")
@@ -159,6 +162,7 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
             Mode::Confirm(_) => CONFIRM_SIZE,
             Mode::Progress(_) => PROGRESS_SIZE,
             Mode::Done(_) => DONE_SIZE,
+            Mode::AfterAll => AFTER_ALL_SIZE,
             Mode::Main => [1120.0, 740.0],
         },
     );

@@ -206,6 +206,7 @@ texts! {
     adding: "正在添加…", "Adding…";
     err_refused: "无法获取文件信息：网站拒绝访问，可能需要登录", "Couldn't get the file details: the site refused. It may need a sign-in";
     err_startup: "无法更改开机启动", "Couldn't change the start with Windows";
+    err_after: "无法更改下载完成后的动作", "Couldn't change what happens after downloads finish";
     err_tune: "无法更改任务", "Couldn't change the download";
     // Settings
     sec_downloads: "下载", "Downloads";
@@ -270,6 +271,17 @@ texts! {
     set_progress_note: "从浏览器下载时弹出，下载完后可以直接打开文件", "Opens for downloads from the browser and offers the file at the end";
     set_window: "显示完成窗口", "Show a window";
     set_window_note: "可以直接打开文件或文件夹", "Lets you open the file or its folder";
+    set_after_all: "全部下载完成后", "After all downloads";
+    set_after_all_note: "仅本次生效；触发前有 60 秒可取消", "Applies once; gives 60 seconds to cancel";
+    after_none: "无", "None";
+    after_sleep: "睡眠", "Sleep";
+    after_shutdown: "关机", "Shut down";
+    after_sleep_short: "下完后睡眠", "Sleep when done";
+    after_shutdown_short: "下完后关机", "Shut down when done";
+    after_sleep_title: "即将睡眠", "Going to sleep";
+    after_shutdown_title: "即将关机", "Shutting down";
+    act_sleep_now: "立即睡眠", "Sleep now";
+    act_shutdown_now: "立即关机", "Shut down now";
     set_remux: "把 m3u8 视频转成 MP4", "Turn m3u8 video into MP4";
     set_remux_note: "播放器里可以正常拖动进度", "So players can jump to any point";
     remux_missing: "无法转换：未找到 ffmpeg，将保留 .ts 文件", "Couldn't convert: ffmpeg wasn't found, so .ts files are kept";
@@ -296,6 +308,18 @@ texts! {
     lang_system: "跟随系统", "Follow Windows";
     lang_zh: "中文", "中文";
     lang_en: "English", "English";
+    set_backup: "备份与迁移", "Backup & transfer";
+    set_backup_note: "导出设置与网站规则，方便换电脑时恢复", "Export settings and site rules to move to another PC";
+    act_export: "导出…", "Export…";
+    act_import: "导入…", "Import…";
+    settings_exported: "已导出设置", "Settings exported";
+    settings_exported_no_auth: "已导出设置，代理账号和密码未包含在内", "Settings exported without proxy sign-in details";
+    settings_imported: "已导入设置", "Settings imported";
+    settings_imported_reset: "已导入设置，原下载文件夹在本机不可用，已重置为默认目录", "Settings imported. The download folder wasn't found here and was reset";
+    settings_imported_clamped: "已导入设置，部分数值已按范围调整", "Settings imported. Some values were adjusted to fit";
+    settings_imported_reset_clamped: "已导入设置，下载文件夹已重置且部分数值已调整", "Settings imported. Folder reset and some values adjusted";
+    err_export_settings: "无法导出设置", "Couldn't export the settings";
+    err_import_settings: "无法导入设置", "Couldn't import the settings";
 }
 
 impl Lang {
@@ -407,6 +431,40 @@ impl Lang {
         match self {
             Lang::Zh => format!("{secs} 秒后关闭"),
             Lang::En => format!("Closes in {secs} s"),
+        }
+    }
+
+    pub fn after_countdown_short(
+        self,
+        action: sluice_core::protocol::AfterAction,
+        secs: u8,
+    ) -> String {
+        use sluice_core::protocol::AfterAction;
+        match (self, action) {
+            (Lang::Zh, AfterAction::Sleep) => format!("{secs} 秒后睡眠"),
+            (Lang::Zh, AfterAction::Shutdown) => format!("{secs} 秒后关机"),
+            (Lang::En, AfterAction::Sleep) => format!("Sleep in {secs} s"),
+            (Lang::En, AfterAction::Shutdown) => format!("Shut down in {secs} s"),
+            _ => String::new(),
+        }
+    }
+
+    pub fn after_countdown_body(
+        self,
+        action: sluice_core::protocol::AfterAction,
+        secs: u8,
+    ) -> String {
+        use sluice_core::protocol::AfterAction;
+        match (self, action) {
+            (Lang::Zh, AfterAction::Sleep) => format!("所有下载已完成，将在 {secs} 秒后睡眠。"),
+            (Lang::Zh, AfterAction::Shutdown) => format!("所有下载已完成，将在 {secs} 秒后关机。"),
+            (Lang::En, AfterAction::Sleep) => {
+                format!("All downloads finished. Sleeping in {secs} seconds.")
+            }
+            (Lang::En, AfterAction::Shutdown) => {
+                format!("All downloads finished. Shutting down in {secs} seconds.")
+            }
+            _ => String::new(),
         }
     }
 

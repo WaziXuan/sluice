@@ -61,6 +61,7 @@ impl Tour {
                 Mode::Confirm(_) => &["confirm"],
                 Mode::Progress(_) => &["progress"],
                 Mode::Done(_) => &["done"],
+                Mode::AfterAll => &["after-all"],
             },
             step: 0,
             frames: 0,

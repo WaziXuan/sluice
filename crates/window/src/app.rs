@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use eframe::egui::{self, Key, Modifiers, TextureHandle};
 use sluice_core::protocol::{
-    BridgeStatus, Command, PluginChange, Reply, Startup, Surroundings, UpdateStatus,
+    AfterAction, AfterStatus, BridgeStatus, Command, PluginChange, Reply, Startup, Surroundings,
+    UpdateStatus,
 };
 use sluice_core::{
     ErrorKind, NewTask, ProbeInfo, ProxySetting, RequestSpec, Settings, TaskId, TaskState, TaskView,
@@ -33,6 +34,8 @@ pub enum Mode {
     Progress(TaskId),
     /// Says that a download is complete.
     Done(TaskId),
+    /// Countdown before sleeping or shutting down after all downloads finish.
+    AfterAll,
 }
 
 #[derive(Clone, Default)]
@@ -72,6 +75,8 @@ pub enum Intent {
     Surroundings,
     /// The switch for starting with Windows.
     Startup,
+    /// Post-download sleep/shutdown command.
+    After,
     Update,
     Tune,
     /// The small window's question about its task.
@@ -140,6 +145,65 @@ impl FolderPick {
             Ok(folder) => {
                 self.0 = None;
                 Some(folder)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.0 = None;
+                None
+            }
+        }
+    }
+}
+
+/// A save or open file dialog runs on a thread of its own; its answer arrives here.
+#[derive(Default)]
+pub struct FilePick(Option<Receiver<PathBuf>>);
+
+impl FilePick {
+    pub fn open_save(&mut self, ctx: &egui::Context, file_name: &'static str, title: &'static str) {
+        if self.0.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("JSON", &["json"])
+                .set_file_name(file_name);
+            if let Some(path) = dialog.save_file() {
+                let _ = tx.send(path);
+            }
+            drop(tx);
+            ctx.request_repaint();
+        });
+        self.0 = Some(rx);
+    }
+
+    pub fn open_load(&mut self, ctx: &egui::Context, title: &'static str) {
+        if self.0.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("JSON", &["json"]);
+            if let Some(path) = dialog.pick_file() {
+                let _ = tx.send(path);
+            }
+            drop(tx);
+            ctx.request_repaint();
+        });
+        self.0 = Some(rx);
+    }
+
+    pub fn poll(&mut self) -> Option<PathBuf> {
+        match self.0.as_ref()?.try_recv() {
+            Ok(path) => {
+                self.0 = None;
+                Some(path)
             }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
@@ -358,6 +422,8 @@ pub struct SettingsForm {
     pub skip: String,
     pub due: Option<f64>,
     pub folder: FolderPick,
+    pub export_pick: FilePick,
+    pub import_pick: FilePick,
     /// What the service has, as far as it is known. Where the page differs, the user did it.
     base: Settings,
     /// Saves that have no answer yet, the oldest first; also those cut off with the connection.
@@ -394,14 +460,28 @@ impl SettingsForm {
             skip: settings.capture_skip_ext.join(", "),
             due: None,
             folder: FolderPick::default(),
+            export_pick: FilePick::default(),
+            import_pick: FilePick::default(),
         }
     }
 
-    /// The page as the service has it. A folder that is being picked still counts.
+    /// The page as the service has it. File and folder pickers that are open still count.
     fn renew(&mut self, settings: &Settings) {
         let new = SettingsForm::new(settings);
         let old = std::mem::replace(self, new);
-        (self.folder, self.known, self.saved_at) = (old.folder, old.known, old.saved_at);
+        (
+            self.folder,
+            self.export_pick,
+            self.import_pick,
+            self.known,
+            self.saved_at,
+        ) = (
+            old.folder,
+            old.export_pick,
+            old.import_pick,
+            old.known,
+            old.saved_at,
+        );
     }
 
     /// The service has other settings now. What the user changed here stays, field by field:
@@ -496,6 +576,8 @@ pub struct App {
     /// What the service found on this computer. `None`: not known yet.
     pub around: Option<Surroundings>,
     around_at: f64,
+    /// True once `Mode::AfterAll` has received at least one `Surroundings` reply.
+    after_seen: bool,
     pub update: Option<UpdateStatus>,
     pub update_at: f64,
     /// Since when the service is away to be replaced.
@@ -525,6 +607,10 @@ pub struct App {
     pub selection: Selection,
     /// The box being pulled over the list.
     pub pull: Option<Pull>,
+    /// Files queued by a drag-out hotspot to start after the UI frame finishes.
+    pub(crate) pending_drag: Vec<PathBuf>,
+    #[cfg(test)]
+    pub(crate) dragged_files: Vec<Vec<PathBuf>>,
     pub details_open: bool,
     pub details_height: f32,
     pub scroll_to: Option<TaskId>,
@@ -624,8 +710,17 @@ impl App {
                 startup: Startup::On,
                 ffmpeg: true,
                 extension: true,
+                after: if opt.mode == Mode::AfterAll {
+                    AfterStatus {
+                        action: AfterAction::Sleep,
+                        countdown_secs: Some(45),
+                    }
+                } else {
+                    AfterStatus::default()
+                },
             }),
             around_at: 0.0,
+            after_seen: false,
             update: None,
             update_at: 0.0,
             updating: None,
@@ -648,6 +743,9 @@ impl App {
             page: 1,
             selection: Selection::default(),
             pull: None,
+            pending_drag: Vec::new(),
+            #[cfg(test)]
+            dragged_files: Vec::new(),
             details_open: !saved.details_closed,
             details_height: 0.0,
             scroll_to: None,
@@ -669,6 +767,7 @@ impl App {
             small: match opt.mode {
                 Mode::Main => None,
                 Mode::Confirm(id) | Mode::Progress(id) | Mode::Done(id) => Some(Small::new(id)),
+                Mode::AfterAll => Some(Small::new(TaskId(0))),
             },
             play: opt.play.as_deref().map(Play::load),
             shots: acted.then(|| Shots::new(true)),
@@ -708,12 +807,15 @@ impl App {
                 let task = crate::demo::demo_done_task(id, dir);
                 self.small.as_mut().unwrap().apply(&task);
             }
+            Mode::AfterAll => {}
         }
         self.tour = shots.map(|dir| crate::tour::Tour::new(dir, self.mode));
     }
 
     fn load_small(&mut self) {
-        if let Some(id) = self.small.as_ref().map(|s| s.id) {
+        if self.mode == Mode::AfterAll {
+            self.request(Command::Surroundings, Intent::Surroundings);
+        } else if let Some(id) = self.small.as_ref().map(|s| s.id) {
             self.request(Command::Get { id }, Intent::Load);
         }
     }
@@ -1163,10 +1265,26 @@ impl App {
             }
             (Intent::Bridge, Reply::Bridge { status }) => self.bridge = Some(status),
             (intent, Reply::Surroundings { found }) => {
-                // Asked before the switch was used, it would turn it back for a moment.
-                let newer = self.pending.values().any(|i| *i == Intent::Startup);
-                if intent == Intent::Startup || !newer {
-                    self.around = Some(found);
+                // Keep in-flight optimistic updates from being reverted by an older poll.
+                let newer_startup = self.pending.values().any(|i| *i == Intent::Startup);
+                let newer_after = self.pending.values().any(|i| *i == Intent::After);
+                let mut next = found;
+                if let Some(prev) = self.around {
+                    if intent != Intent::Startup && newer_startup {
+                        next.startup = prev.startup;
+                    }
+                    if intent != Intent::After && newer_after {
+                        next.after = prev.after;
+                    }
+                }
+                self.around = Some(next);
+                if self.mode == Mode::AfterAll && !self.demo {
+                    self.after_seen = true;
+                    if next.after.action == AfterAction::None
+                        && let Some(s) = &mut self.small
+                    {
+                        s.closing = true;
+                    }
                 }
             }
             (Intent::Plugin, reply) => {
@@ -1252,6 +1370,17 @@ impl App {
             Intent::Startup => {
                 self.around_at = 0.0;
                 self.lang.err_startup()
+            }
+            Intent::After => {
+                self.around_at = 0.0;
+                if let Some(s) = &mut self.small {
+                    s.error = Some(reason);
+                    return;
+                }
+                if self.connected && !self.demo {
+                    self.request(Command::Surroundings, Intent::Surroundings);
+                }
+                self.lang.err_after()
             }
             Intent::Bridge
             | Intent::Surroundings
@@ -1394,6 +1523,56 @@ impl App {
     }
 
     /// Opens a finished file; a stopped task goes on, one with a dead link gets a new one.
+    pub fn queue_drag(&mut self, ids: impl IntoIterator<Item = TaskId>) {
+        let paths: Vec<PathBuf> = ids
+            .into_iter()
+            .filter_map(|id| self.task(id))
+            .filter(|t| t.state == TaskState::Done)
+            .map(|t| t.dir.join(&t.file_name))
+            .collect();
+        if !paths.is_empty() {
+            self.pending_drag = paths;
+        }
+    }
+
+    fn flush_pending_drag(&mut self, ctx: &egui::Context) {
+        if let Some(err) = crate::drag_out::take_last_error() {
+            let msg = match err {
+                crate::drag_out::DragError::WrongApartment => self.lang.t(
+                    "无法拖出文件：COM 线程模式不兼容",
+                    "Could not drag file: incompatible COM apartment",
+                ),
+                _ => self.lang.t("无法拖出文件", "Could not drag file"),
+            };
+            self.toast(msg, Tone::Red);
+        }
+        let paths = std::mem::take(&mut self.pending_drag);
+        if paths.is_empty() {
+            return;
+        }
+        self.pull = None;
+        ctx.stop_dragging();
+        if !crate::win::has_hwnd() {
+            #[cfg(test)]
+            self.dragged_files.push(paths);
+            return;
+        }
+        let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+        if existing.is_empty() {
+            self.toast(
+                self.lang.t(
+                    "找不到文件，可能已被移动或删除",
+                    "File not found; it may have been moved or deleted",
+                ),
+                Tone::Red,
+            );
+            crate::win::post_lbutton_up();
+            ctx.request_repaint();
+            return;
+        }
+        crate::drag_out::schedule_drag(existing, ctx.clone());
+    }
+
     pub fn open(&mut self, id: TaskId) {
         let Some(t) = self.task(id) else {
             return;
@@ -1915,6 +2094,29 @@ impl App {
         self.request(Command::SetStartup { on }, Intent::Startup);
     }
 
+    pub fn set_after_action(&mut self, action: AfterAction) {
+        if let Some(around) = &mut self.around {
+            around.after = AfterStatus {
+                action,
+                countdown_secs: None,
+            };
+        }
+        if self.demo {
+            return;
+        }
+        self.request(Command::SetAfterAction { action }, Intent::After);
+    }
+
+    pub fn run_after_action_now(&mut self) {
+        if self.demo {
+            if let Some(s) = &mut self.small {
+                s.closing = true;
+            }
+            return;
+        }
+        self.request(Command::RunAfterActionNow, Intent::After);
+    }
+
     /// Our extension has never called. `false` also while that is not known.
     pub fn extension_missing(&self) -> bool {
         self.around.is_some_and(|around| !around.extension)
@@ -1951,11 +2153,106 @@ impl App {
         self.bridge_at = self.now + 0.5;
     }
 
+    pub(crate) fn export_settings_to(&mut self, path: &std::path::Path) {
+        let source = self.form.result(&self.settings);
+        let (json, note) = match sluice_core::portable::export_json(&source) {
+            Ok(exported) => exported,
+            Err(err) => {
+                let text = self
+                    .lang
+                    .because(self.lang.err_export_settings(), &err.message);
+                self.toast(text, Tone::Red);
+                return;
+            }
+        };
+        if let Err(err) = std::fs::write(path, json.as_bytes()) {
+            let text = self
+                .lang
+                .because(self.lang.err_export_settings(), &err.to_string());
+            self.toast(text, Tone::Red);
+            return;
+        }
+        let msg = if note.stripped_proxy_auth {
+            self.lang.settings_exported_no_auth()
+        } else {
+            self.lang.settings_exported()
+        };
+        self.toast(msg, Tone::Gray);
+    }
+
+    pub(crate) fn import_settings_from(&mut self, path: &std::path::Path) {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                let text = self
+                    .lang
+                    .because(self.lang.err_import_settings(), &err.to_string());
+                self.toast(text, Tone::Red);
+                return;
+            }
+        };
+        let (settings, note) = match sluice_core::portable::import_json(&raw) {
+            Ok(imported) => imported,
+            Err(err) => {
+                let text = self
+                    .lang
+                    .because(self.lang.err_import_settings(), &err.message);
+                self.toast(text, Tone::Red);
+                return;
+            }
+        };
+        let prev_base = if self.form.sent.is_empty() {
+            self.settings.clone()
+        } else {
+            self.form.base.clone()
+        };
+        let mut prev_sent = std::mem::take(&mut self.form.sent);
+        let mut prev_touched = if self.pending.values().any(|i| *i == Intent::Settings) {
+            std::mem::take(&mut self.form.touched)
+        } else {
+            Vec::new()
+        };
+        self.form.renew(&settings);
+        self.form.base = prev_base;
+        self.form.due = None;
+        self.form.unsaved = false;
+        let changed = settings.differing(&self.settings);
+        prev_touched.extend(changed);
+        prev_touched.sort();
+        prev_touched.dedup();
+        self.form.touched = prev_touched;
+        prev_sent.push(settings.clone());
+        self.form.sent = prev_sent;
+        self.settings = settings.clone();
+        self.lang = Lang::pick(&settings.language, crate::win::system_lang_zh());
+        self.request(
+            Command::SetSettings {
+                settings,
+                only: None,
+            },
+            Intent::Settings,
+        );
+        self.bridge_at = self.now + 0.5;
+        let (msg, tone) = match (note.reset_missing_dir, note.clamped_values) {
+            (true, true) => (self.lang.settings_imported_reset_clamped(), Tone::Yellow),
+            (true, false) => (self.lang.settings_imported_reset(), Tone::Yellow),
+            (false, true) => (self.lang.settings_imported_clamped(), Tone::Yellow),
+            (false, false) => (self.lang.settings_imported(), Tone::Gray),
+        };
+        self.toast(msg, tone);
+    }
+
     fn tick_settings(&mut self, ctx: &egui::Context) {
         // The folder may be picked while another page is open.
         if let Some(folder) = self.form.folder.poll() {
             self.form.draft.download_dir = folder;
             self.form.due = Some(self.now);
+        }
+        if let Some(path) = self.form.export_pick.poll() {
+            self.export_settings_to(&path);
+        }
+        if let Some(path) = self.form.import_pick.poll() {
+            self.import_settings_from(&path);
         }
         // Without the service it waits, and goes out as soon as there is one again.
         if let Some(due) = self.form.due.filter(|_| self.form.known) {
@@ -1967,13 +2264,20 @@ impl App {
         }
         let hinted = self.view == View::List && self.tasks.is_empty() && self.extension_missing();
         let unknown = self.around.is_none() && self.small.is_none();
-        if (self.view == View::Settings || hinted || unknown)
+        let after_active = self
+            .around
+            .is_some_and(|a| a.after.action != AfterAction::None);
+        let after_counting = self
+            .around
+            .is_some_and(|a| a.after.countdown_secs.is_some());
+        if (self.view == View::Settings || hinted || unknown || after_active)
             && self.connected
             && !self.demo
-            && ctx.input(|i| i.focused)
+            && (ctx.input(|i| i.focused) || after_counting)
         {
             if self.around_at <= self.now {
-                self.around_at = self.now + 5.0;
+                let wait = if after_counting { 1.0 } else { 5.0 };
+                self.around_at = self.now + wait;
                 self.request(Command::Surroundings, Intent::Surroundings);
             }
             wake(ctx, self.around_at - self.now);
@@ -2286,6 +2590,13 @@ impl eframe::App for App {
         if self.tour.is_some() {
             self.tour_step(ctx);
         }
+        if self.mode == Mode::AfterAll && self.connected && !self.demo {
+            if self.around_at <= self.now {
+                self.around_at = self.now + 1.0;
+                self.request(Command::Surroundings, Intent::Surroundings);
+            }
+            wake(ctx, self.around_at - self.now);
+        }
         self.settle_small(ctx);
         if self.small.as_ref().is_some_and(|s| s.closing) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2306,7 +2617,9 @@ impl eframe::App for App {
             Mode::Confirm(_) => self.confirm_ui(ui),
             Mode::Progress(_) => self.progress_ui(ui),
             Mode::Done(_) => self.done_ui(ui),
+            Mode::AfterAll => self.after_all_ui(ui),
         }
+        self.flush_pending_drag(ui.ctx());
     }
 
     /// What was only waiting for an undo or for typing to pause is done now.
@@ -2332,7 +2645,7 @@ impl eframe::App for App {
         while !self.toasts.is_empty() {
             self.drop_toast(0);
         }
-        let last = |i: &Intent| matches!(i, Intent::Remove(_) | Intent::Settings);
+        let last = |i: &Intent| matches!(i, Intent::Remove(_) | Intent::Settings | Intent::After);
         let until = std::time::Instant::now() + Duration::from_secs(2);
         while self.pending.values().any(last) {
             let left = until.saturating_duration_since(std::time::Instant::now());

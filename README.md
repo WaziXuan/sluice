@@ -12,8 +12,11 @@ A download manager for Windows, written in Rust. It downloads over several conne
 - **Browser downloads.** Ask first, start right away, or leave them to the browser. Works with the Neat Download Manager extension for Chrome, and comes with an extension of its own.
 - **Expired links.** Replace the link, or click the download in the browser again; what is already there is kept.
 - **Many at once.** Pull a box over the list to select, or use Ctrl, Shift and Shift with the arrow keys, then pause, resume or remove them together.
+- **Drag files out.** Finished downloads can be dragged from the file icon, details bar or done window straight into chat apps, Explorer and other programs (copy only, never moved).
+- **When done.** Choose to sleep or shut down once all downloads finish for the current session. Full-screen games and films hold it back, and there are 60 seconds to cancel.
 - **Proxy.** Off, the one set in Windows, or a manual one. When a proxy on this PC isn't running, Sluice can go direct or refuse to.
 - **Speed limit.** Set it in Settings, or switch it on and off from the tray menu.
+- **Settings transfer.** Export and import settings and site rules under Settings → General (without proxy passwords), or with `sluicectl settings export/import`.
 - **Out of the way.** Nothing pops up over a full-screen game or film; what finished in the meantime is told afterwards, in one notification.
 - **Light.** The service and the window are separate programs, so a closed window uses no graphics memory.
 - **Updates.** Sluice looks for a new version at every start. It can install updates by itself or leave that to you. Updates must carry the author's signature. If a new version doesn't start, the one before it comes back.

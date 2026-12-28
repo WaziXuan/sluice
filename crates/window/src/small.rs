@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Id, Key, Layout, Margin, Modifiers, Panel,
     Response, Sense, Ui, vec2,
 };
-use sluice_core::protocol::Command;
+use sluice_core::protocol::{AfterAction, Command};
 use sluice_core::{CaptureMode, TaskKind, TaskState, TaskView};
 
 use crate::app::{App, Intent, Mode, Small};
@@ -35,6 +35,7 @@ const FOOT: Margin = Margin {
 pub const CONFIRM_SIZE: [f32; 2] = [520.0, 224.0];
 pub const PROGRESS_SIZE: [f32; 2] = [460.0, 184.0];
 pub const DONE_SIZE: [f32; 2] = [460.0, 128.0];
+pub const AFTER_ALL_SIZE: [f32; 2] = [460.0, 136.0];
 /// All buttons fit into this width in both languages.
 pub const MIN_SIZE: [f32; 2] = [440.0, 120.0];
 
@@ -90,28 +91,62 @@ fn share_known(task: &TaskView) -> bool {
     task.total.is_some_and(|t| t > 0) || task.pieces_done.is_some_and(|(_, all)| all > 0)
 }
 
-/// The symbol of the file, its name, and a line about it.
-fn file_head(ui: &mut Ui, task: &TaskView, line: impl FnOnce(&mut Ui)) {
+/// The symbol of the file, its name, and a line about it. When `draggable` is set, returns
+/// whether a primary drag started on the file icon or file name.
+fn file_head(
+    ui: &mut Ui,
+    task: &TaskView,
+    lang: Lang,
+    draggable: bool,
+    line: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut dragged = false;
+    let drag_sense = Sense::CLICK | Sense::DRAG;
+    let drag_tip = lang.t("拖出文件", "Drag file");
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         let name = name_of(task);
-        kind(ui, name, task.kind);
+        let icon_rect = kind(ui, name, task.kind);
+        if draggable {
+            let resp = ui
+                .interact(
+                    icon_rect,
+                    Id::new(("small-drag-icon", task.id.0)),
+                    drag_sense,
+                )
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text(drag_tip);
+            dragged |= resp.drag_started_by(egui::PointerButton::Primary);
+        }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             // Lines of text, not of buttons.
             ui.spacing_mut().interact_size.y = 0.0;
             let font = FontId::new(15.0, semibold());
-            cut_middle(ui, name, name_tail(name), font, text());
+            let name_resp = cut_middle(ui, name, name_tail(name), font, text());
+            if draggable {
+                let resp = ui
+                    .interact(
+                        name_resp.rect.expand2(vec2(2.0, 2.0)),
+                        Id::new(("small-drag-name", task.id.0)),
+                        drag_sense,
+                    )
+                    .on_hover_cursor(egui::CursorIcon::Grab)
+                    .on_hover_text(drag_tip);
+                dragged |= resp.drag_started_by(egui::PointerButton::Primary);
+            }
             line(ui);
         });
     });
+    dragged
 }
 
-fn kind(ui: &mut Ui, name: &str, kind: TaskKind) {
+fn kind(ui: &mut Ui, name: &str, kind: TaskKind) -> egui::Rect {
     let (r, _) = ui.allocate_exact_size(vec2(32.0, 40.0), Sense::hover());
     // The symbol itself, not the empty room round it, begins at the edge.
     let r = egui::Rect::from_min_size(r.min - vec2(8.0, 0.0), vec2(40.0, 40.0));
     file_tile(ui.painter(), r, sluice_core::Category::of(name, kind));
+    r
 }
 
 /// Something is wrong: the symbol has the colour, the sentence is for reading.
@@ -430,8 +465,10 @@ impl App {
         }
         if s.title.is_empty() && ctx.cumulative_frame_nr() > 2 {
             s.title = " ".into();
-            let normal = egui::WindowLevel::Normal;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(normal));
+            if self.mode != Mode::AfterAll {
+                let normal = egui::WindowLevel::Normal;
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(normal));
+            }
         }
         if !matches!(self.mode, Mode::Progress(_)) || s.title.is_empty() {
             return;
@@ -557,7 +594,7 @@ impl App {
             },
             |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                file_head(ui, &task, |ui| {
+                file_head(ui, &task, lang, false, |ui| {
                     about_progress(ui, lang, &task);
                 });
                 ui.add_space(16.0);
@@ -609,7 +646,7 @@ impl App {
         };
         let task = s.task.clone().expect("checked by small_notice");
         let ripe = buttons_ripe(&mut s, now, u8::MAX);
-        let (mut open, mut folder, mut close) = (enter(ui), false, esc(ui));
+        let (mut open, mut folder, mut close, mut drag) = (enter(ui), false, esc(ui), false);
         let height = small_frame(
             ui,
             |ui| {
@@ -633,7 +670,7 @@ impl App {
             },
             |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                file_head(ui, &task, |ui| {
+                drag = file_head(ui, &task, lang, true, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(ico(I_CHECK, 16.0, success()));
@@ -653,7 +690,9 @@ impl App {
         );
         (open, folder) = (open && ripe, folder && ripe);
         let file = task.dir.join(&task.file_name);
-        if open && !(file.exists() && crate::win::shell_open(&file)) {
+        if drag {
+            self.pending_drag = vec![file.clone()];
+        } else if open && !(file.exists() && crate::win::shell_open(&file)) {
             s.error = Some(lang.err_open().to_string());
         } else if folder {
             if file.exists() {
@@ -666,6 +705,77 @@ impl App {
         self.small = Some(s);
         self.fit(ui.ctx(), height);
         if leave {
+            self.close_small();
+        }
+    }
+
+    pub fn after_all_ui(&mut self, ui: &mut Ui) {
+        let lang = self.lang;
+        let after = self.around.map(|a| a.after).unwrap_or_default();
+        let error = self.small.as_ref().and_then(|s| s.error.clone());
+        let (mut run_now, mut cancel) = (false, false);
+        let height = small_frame(
+            ui,
+            |ui| {
+                buttons(ui, |ui| {
+                    let act_label = match after.action {
+                        AfterAction::Shutdown => lang.act_shutdown_now(),
+                        _ => lang.act_sleep_now(),
+                    };
+                    if after.action != AfterAction::None {
+                        run_now = match after.action {
+                            AfterAction::Shutdown => danger_button(ui, act_label).clicked(),
+                            _ => primary_button(ui, act_label).clicked(),
+                        };
+                    }
+                    cancel = button(ui, lang.act_cancel()).clicked();
+                });
+            },
+            |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let (icon, tone) = match after.action {
+                        AfterAction::Shutdown => (I_WARN, Tone::Red),
+                        _ => (I_CLOCK, Tone::Accent),
+                    };
+                    ui.label(ico(icon, 24.0, tone.solid()));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let title = match after.action {
+                            AfterAction::Shutdown => lang.after_shutdown_title(),
+                            AfterAction::Sleep => lang.after_sleep_title(),
+                            AfterAction::None => lang.set_after_all(),
+                        };
+                        ui.label(sbt(title, 15.0, text()));
+                        if let Some(secs) = after.countdown_secs {
+                            wrap_label(
+                                ui,
+                                &lang.after_countdown_body(after.action, secs),
+                                13.0,
+                                text2(),
+                            );
+                        } else if after.action != AfterAction::None {
+                            wrap_label(ui, lang.set_after_all_note(), 13.0, text2());
+                        } else {
+                            wrap_label(ui, lang.connecting(), 13.0, text2());
+                        }
+                    });
+                });
+                if let Some(e) = &error {
+                    ui.add_space(8.0);
+                    trouble(ui, I_FAILED, Tone::Red, e);
+                }
+            },
+        );
+        self.fit(ui.ctx(), height);
+        if esc(ui) {
+            cancel = true;
+        }
+        if cancel {
+            self.set_after_action(AfterAction::None);
+            self.close_small();
+        } else if run_now {
+            self.run_after_action_now();
             self.close_small();
         }
     }

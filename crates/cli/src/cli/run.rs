@@ -149,6 +149,8 @@ async fn run_client(command: ClientCommand, json: bool) -> i32 {
             };
             run_status_command(&client, command, json, pick("已调整任务", "Changed task")).await
         }
+        ClientCommand::SettingsExport(path) => run_settings_export(&client, &path, json).await,
+        ClientCommand::SettingsImport(path) => run_settings_import(&client, &path, json).await,
         ClientCommand::Quit => run_quit(&client, json).await,
     }
 }
@@ -404,6 +406,117 @@ async fn run_limit(client: &Client, bytes: u64, json: bool) -> i32 {
     }
 }
 
+async fn run_settings_export(client: &Client, path: &std::path::Path, json: bool) -> i32 {
+    let settings = match client.request(Command::GetSettings).await {
+        Ok(Reply::Settings { settings }) => settings,
+        Ok(other) => return report_error(json, &output::unexpected_reply(&other), EXIT_FAILURE),
+        Err(error) => return report_error(json, &error, EXIT_FAILURE),
+    };
+    let (payload, note) = match sluice_core::portable::export_json(&settings) {
+        Ok(exported) => exported,
+        Err(error) => return report_error(json, &error, EXIT_FAILURE),
+    };
+    if let Err(err) = std::fs::write(path, payload.as_bytes()) {
+        let error = Error::new(
+            ErrorKind::Io,
+            say!(
+                "无法写入设置文件：{err}",
+                "Cannot write the settings file: {err}"
+            ),
+        );
+        return report_error(json, &error, EXIT_FAILURE);
+    }
+    let shown = path.display().to_string();
+    if json {
+        finish_json(&json!({
+            "path": shown,
+            "stripped_proxy_auth": note.stripped_proxy_auth,
+        }))
+    } else if note.stripped_proxy_auth {
+        println!(
+            "{}",
+            say!(
+                "已导出设置到 {shown}（已移除代理账号密码）",
+                "Exported settings to {shown} (proxy sign-in removed)"
+            )
+        );
+        EXIT_OK
+    } else {
+        println!(
+            "{}",
+            say!("已导出设置到 {shown}", "Exported settings to {shown}")
+        );
+        EXIT_OK
+    }
+}
+
+async fn run_settings_import(client: &Client, path: &std::path::Path, json: bool) -> i32 {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            let error = Error::new(
+                ErrorKind::Io,
+                say!(
+                    "无法读取设置文件：{err}",
+                    "Cannot read the settings file: {err}"
+                ),
+            );
+            return report_error(json, &error, EXIT_FAILURE);
+        }
+    };
+    let (settings, note) = match sluice_core::portable::import_json(&raw) {
+        Ok(imported) => imported,
+        Err(error) => return report_error(json, &error, EXIT_FAILURE),
+    };
+    match client
+        .request(Command::SetSettings {
+            settings,
+            only: None,
+        })
+        .await
+    {
+        Ok(Reply::Ok | Reply::Settings { .. }) => {
+            let shown = path.display().to_string();
+            if json {
+                finish_json(&json!({
+                    "path": shown,
+                    "reset_missing_dir": note.reset_missing_dir,
+                    "clamped_values": note.clamped_values,
+                }))
+            } else {
+                let mut extras = Vec::new();
+                if note.reset_missing_dir {
+                    extras.push(pick(
+                        "原下载盘符不存在，已重置为本机默认目录",
+                        "download folder reset to this PC's default",
+                    ));
+                }
+                if note.clamped_values {
+                    extras.push(pick("部分数值已按范围调整", "some values were adjusted"));
+                }
+                if extras.is_empty() {
+                    println!(
+                        "{}",
+                        say!("已从 {shown} 导入设置", "Imported settings from {shown}")
+                    );
+                } else {
+                    let detail = extras.join(pick("；", "; "));
+                    println!(
+                        "{}",
+                        say!(
+                            "已从 {shown} 导入设置（{detail}）",
+                            "Imported settings from {shown} ({detail})"
+                        )
+                    );
+                }
+                EXIT_OK
+            }
+        }
+        Ok(other) => report_error(json, &output::unexpected_reply(&other), EXIT_FAILURE),
+        Err(error) => report_error(json, &error, EXIT_FAILURE),
+    }
+}
+
 async fn run_quit(client: &Client, json: bool) -> i32 {
     match client.request(Command::Quit).await {
         Ok(Reply::Ok) => {
@@ -472,6 +585,8 @@ const USAGE_ZH: &str = "sluicectl — Sluice 下载管理器的命令行
   sluicectl rm <编号> [--delete-file] [--json]
   sluicectl limit <速度|off> [--json]
   sluicectl tune <编号> [-l 限速] [-c 连接数] [--json]
+  sluicectl settings export <文件> [--json]
+  sluicectl settings import <文件> [--json]
   sluicectl quit [--json]
   sluicectl mcp
 
@@ -509,6 +624,8 @@ Usage:
   sluicectl rm <number> [--delete-file] [--json]
   sluicectl limit <speed|off> [--json]
   sluicectl tune <number> [-l limit] [-c connections] [--json]
+  sluicectl settings export <file> [--json]
+  sluicectl settings import <file> [--json]
   sluicectl quit [--json]
   sluicectl mcp
 

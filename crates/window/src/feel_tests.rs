@@ -581,3 +581,67 @@ fn any_order_of_steps_keeps_the_selection_whole_and_loses_no_task() {
         }
     }
 }
+
+#[test]
+fn dragging_done_row_icon_queues_file_and_skips_marquee() {
+    let mut desk = Desk::new(6);
+    let id = desk.app.visible[0];
+    let task = desk.app.task(id).unwrap().clone();
+    assert_eq!(task.state, TaskState::Done);
+    let expected = task.dir.join(&task.file_name);
+    let r = desk.row(0).unwrap();
+    let icon = pos2(r.left() + 24.0, r.center().y);
+    desk.down(icon);
+    desk.go(icon + vec2(40.0, 8.0));
+    assert!(desk.app.pull.is_none(), "icon drag must not start marquee");
+    assert_eq!(desk.app.dragged_files, vec![vec![expected]]);
+    assert_eq!(desk.chosen(), [0]);
+    desk.up(icon + vec2(40.0, 8.0));
+}
+
+#[test]
+fn dragging_selected_done_row_name_queues_selected_done_files() {
+    let mut desk = Desk::new(6);
+    let ids = [desk.app.visible[0], desk.app.visible[2]];
+    let mut expected: Vec<PathBuf> = ids
+        .iter()
+        .map(|id| {
+            let t = desk.app.task(*id).unwrap();
+            assert_eq!(t.state, TaskState::Done);
+            t.dir.join(&t.file_name)
+        })
+        .collect();
+    expected.sort();
+    let first_name = desk.app.task(ids[0]).unwrap().file_name.clone();
+    desk.click(desk.row(0).unwrap().center());
+    desk.mods = CTRL;
+    desk.click(desk.row(2).unwrap().center());
+    desk.mods = Modifiers::NONE;
+    desk.rest(2);
+    assert_eq!(desk.chosen(), [0, 2]);
+    let name_pos = desk.at(&first_name);
+    desk.down(name_pos);
+    desk.go(name_pos + vec2(40.0, 10.0));
+    assert!(desk.app.pull.is_none(), "name drag must not start marquee");
+    assert_eq!(desk.app.dragged_files, vec![expected]);
+    desk.up(name_pos + vec2(40.0, 10.0));
+}
+
+#[test]
+fn dragging_middle_of_unselected_done_row_starts_marquee() {
+    let mut desk = Desk::new(6);
+    let id = desk.app.visible[1];
+    assert_eq!(desk.app.task(id).unwrap().state, TaskState::Done);
+    let a = desk.row(1).unwrap().center();
+    let b = desk.row(2).unwrap().center();
+    desk.down(a);
+    desk.go(b);
+    desk.go(b);
+    assert!(
+        desk.app.pull.is_some(),
+        "dragging middle of unselected Done row must start marquee"
+    );
+    assert!(desk.app.dragged_files.is_empty());
+    assert_eq!(desk.chosen(), [1, 2]);
+    desk.up(b);
+}

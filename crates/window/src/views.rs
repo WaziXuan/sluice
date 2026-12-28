@@ -309,6 +309,28 @@ impl App {
                 }
             }
         };
+        let second = match self.around.map(|a| a.after) {
+            Some(after) if after.action != sluice_core::protocol::AfterAction::None => {
+                let note = match (after.action, after.countdown_secs) {
+                    (action, Some(secs)) => lang.after_countdown_short(action, secs),
+                    (sluice_core::protocol::AfterAction::Sleep, None) => {
+                        lang.after_sleep_short().to_string()
+                    }
+                    (sluice_core::protocol::AfterAction::Shutdown, None) => {
+                        lang.after_shutdown_short().to_string()
+                    }
+                    _ => String::new(),
+                };
+                if note.is_empty() {
+                    second
+                } else if second.is_empty() {
+                    note
+                } else {
+                    format!("{second} · {note}")
+                }
+            }
+            _ => second,
+        };
         let paint = |ui: &mut Ui| {
             let w = ui.available_width();
             let (r, resp) = ui.allocate_exact_size(vec2(w, 46.0), Sense::click());
@@ -600,7 +622,7 @@ impl App {
         let sole = self.selection.ids().nth(1).is_none();
         let at = self.selection.focus().or(self.selection.primary());
         let focus = self.selection.focus().filter(|_| !sole);
-        let (mut focused, mut clicked_at, mut menu_open) = (None, None, false);
+        let (mut focused, mut clicked_at, mut menu_open, mut drag_row) = (None, None, false, None);
         let out = area.show_rows(&mut wide, ROW_H, visible.len(), |ui, range| {
             ui.set_max_width(list.width());
             // Tab stops at the list once, at the row the keys go on from.
@@ -619,26 +641,35 @@ impl App {
                     stop: stop == Some(id),
                     priority: self.priority_tier(id),
                 };
-                let resp = row(ui, task, look, lang, &mut acts);
+                let row_out = row(ui, task, look, lang, &mut acts);
+                let resp = row_out.resp;
                 if resp.has_focus() {
                     focused = Some(resp.id);
                 }
-                if resp.clicked() {
+                if row_out.drag_started {
+                    drag_row = Some(id);
+                }
+                if row_out.clicked {
                     let mods = ui.input(|i| Mods {
                         ctrl: i.modifiers.command,
                         shift: i.modifiers.shift,
                     });
                     picked = Some((id, mods));
-                    clicked_at = Some((resp.rect, resp.double_clicked()));
-                } else if resp.secondary_clicked() && !selected {
+                    clicked_at = Some((resp.rect, row_out.double_clicked));
+                } else if row_out.secondary_clicked && !selected {
                     // The menu is for this row, whatever keys are held.
                     picked = Some((id, Mods::default()));
                 }
-                if resp.double_clicked() {
+                if row_out.double_clicked {
                     acts.push(Act::Open(id));
                 }
                 let mut menu = egui::Popup::context_menu(&resp);
                 let mut fresh = false;
+                if let Some(pos) = row_out.menu_pos {
+                    let popup = egui::Popup::default_response_id(&resp);
+                    egui::Popup::open_id(ui.ctx(), popup);
+                    menu = menu.at_position(pos);
+                }
                 if let Some((_, frames)) = menu_at.filter(|(at, _)| *at == id) {
                     let popup = egui::Popup::default_response_id(&resp);
                     if frames == 0 {
@@ -680,7 +711,16 @@ impl App {
                 let top = i as f32 * ROW_H - out.state.offset.y;
                 top > -1.0 && top + ROW_H < list.height() + 1.0
             });
-        if let Some((id, mods)) = picked {
+        if let Some(id) = drag_row {
+            self.pull = None;
+            let drag_ids: Vec<TaskId> = if self.selection.contains(id) {
+                self.selection.ids().collect()
+            } else {
+                self.selection.select_only(id);
+                vec![id]
+            };
+            self.queue_drag(drag_ids);
+        } else if let Some((id, mods)) = picked {
             self.selection.click(id, &visible, mods);
             if let Some((row, double)) = clicked_at {
                 self.make_way(ui, row, double, list);
@@ -1097,18 +1137,42 @@ impl App {
                     let font = FontId::new(14.0, semibold());
                     let g = cut(ui.painter(), &name, font, text(), room);
                     let elided = g.elided;
-                    let (r, resp) = ui.allocate_exact_size(g.size(), Sense::click());
+                    let mods_held = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+                    let has_done = ids
+                        .iter()
+                        .any(|id| self.task(*id).is_some_and(|t| t.state == TaskState::Done));
+                    let draggable = has_done && !mods_held;
+                    let sense = if draggable {
+                        Sense::click() | Sense::DRAG
+                    } else {
+                        Sense::click()
+                    };
+                    let (r, resp) = ui.allocate_exact_size(g.size(), sense);
                     ui.painter().galley(r.min, g, text());
                     if resp.has_focus() {
                         focus_ring(ui.painter(), r.expand2(vec2(4.0, 2.0)), 4);
                     }
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    let find = lang.t("在列表中定位", "Show in the list");
-                    let resp = if elided {
-                        resp.on_hover_text(format!("{name}\n{find}"))
+                    let cursor = if draggable {
+                        CursorIcon::Grab
                     } else {
-                        resp.on_hover_text(find)
+                        CursorIcon::PointingHand
                     };
+                    let resp = resp.on_hover_cursor(cursor);
+                    let find = lang.t("在列表中定位", "Show in the list");
+                    let tip = match (elided, draggable) {
+                        (true, true) => {
+                            format!("{name}\n{find} · {}", lang.t("拖出文件", "Drag file"))
+                        }
+                        (true, false) => format!("{name}\n{find}"),
+                        (false, true) => {
+                            format!("{find} · {}", lang.t("拖出文件", "Drag file"))
+                        }
+                        (false, false) => find.to_string(),
+                    };
+                    let resp = resp.on_hover_text(tip);
+                    if draggable && resp.drag_started_by(egui::PointerButton::Primary) {
+                        self.queue_drag(ids.iter().copied());
+                    }
                     if resp.clicked() {
                         // Its row may have been scrolled away.
                         self.scroll_to = self.selection.focus().or(self.selection.primary());
@@ -1532,8 +1596,17 @@ pub fn row_id(id: TaskId) -> Id {
     Id::new(("task", id.0))
 }
 
+struct RowOut {
+    resp: Response,
+    clicked: bool,
+    double_clicked: bool,
+    secondary_clicked: bool,
+    drag_started: bool,
+    menu_pos: Option<egui::Pos2>,
+}
+
 /// One task: file and state, progress over speed and time left, size and two buttons.
-fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -> Response {
+fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -> RowOut {
     let Look { selected, sole, .. } = look;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let sense = if look.stop {
@@ -1640,7 +1713,9 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
     };
     let color = if done { text2() } else { text() };
     let g = cut(p, title, FontId::new(13.0, family), color, room);
-    p.galley(egui::pos2(left, upper - g.size().y / 2.0), g, color);
+    let name_size = g.size();
+    let name_min = egui::pos2(left, upper - name_size.y / 2.0);
+    p.galley(name_min, g, color);
 
     let state = waiting_retry(ui.ctx(), lang, t)
         .or_else(|| {
@@ -1770,7 +1845,49 @@ fn row(ui: &mut Ui, t: &TaskView, look: Look, lang: Lang, acts: &mut Vec<Act>) -
             }
         });
     }
-    resp
+    let mut clicked = resp.clicked();
+    let mut double_clicked = resp.double_clicked();
+    let mut secondary_clicked = resp.secondary_clicked();
+    let mut drag_started = false;
+    let mut hotspot_secondary = false;
+    let mods_held = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+    if done && !mods_held {
+        let drag_sense = Sense::CLICK | Sense::DRAG;
+        let tip = lang.t("拖出文件", "Drag file");
+        let icon_rect = Rect::from_center_size(symbol, vec2(32.0, 36.0));
+        let icon_resp = ui
+            .interact(icon_rect, resp.id.with("drag-icon"), drag_sense)
+            .on_hover_cursor(CursorIcon::Grab)
+            .on_hover_text(tip);
+        clicked |= icon_resp.clicked();
+        double_clicked |= icon_resp.double_clicked();
+        hotspot_secondary |= icon_resp.secondary_clicked();
+        drag_started |= icon_resp.drag_started_by(egui::PointerButton::Primary);
+        if selected {
+            let name_rect = Rect::from_min_size(name_min, name_size).expand2(vec2(2.0, 3.0));
+            let name_resp = ui
+                .interact(name_rect, resp.id.with("drag-name"), drag_sense)
+                .on_hover_cursor(CursorIcon::Grab)
+                .on_hover_text(tip);
+            clicked |= name_resp.clicked();
+            double_clicked |= name_resp.double_clicked();
+            hotspot_secondary |= name_resp.secondary_clicked();
+            drag_started |= name_resp.drag_started_by(egui::PointerButton::Primary);
+        }
+    }
+    secondary_clicked |= hotspot_secondary;
+    let menu_pos = hotspot_secondary.then(|| {
+        ui.input(|i| i.pointer.interact_pos())
+            .unwrap_or(rect.left_center())
+    });
+    RowOut {
+        resp,
+        clicked,
+        double_clicked,
+        secondary_clicked,
+        drag_started,
+        menu_pos,
+    }
 }
 
 /// The button that helps a failed task on; none when nothing would.

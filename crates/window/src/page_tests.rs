@@ -640,3 +640,120 @@ fn the_switch_for_starting_with_windows_shows_what_was_asked_last() {
     assert_eq!(app.around.unwrap().startup, Startup::On);
     assert!(app.extension_missing());
 }
+
+struct TempJson(PathBuf);
+
+impl TempJson {
+    fn new(label: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Self(std::env::temp_dir().join(format!(
+            "sluice-portable-{label}-{}-{nanos}.json",
+            std::process::id()
+        )))
+    }
+}
+
+impl Drop for TempJson {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn export_strips_proxy_auth_and_shows_note() {
+    let (ctx, mut app, _from) = settings_page();
+    app.form.draft.proxy = ProxySetting::Manual { url: String::new() };
+    app.form.proxy = ProxyForm {
+        address: "127.0.0.1:7890".into(),
+        user: "alice".into(),
+        password: "s3cr3t".into(),
+    };
+    app.form.draft.capture_site_rules =
+        Some([("cdn.test".to_string(), sluice_core::SiteCaptureRule::Direct)].into());
+    let file = TempJson::new("export");
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.form.export_pick = FilePick(Some(rx));
+    tx.send(file.0.clone()).unwrap();
+    app.tick_settings(&ctx);
+
+    let json = std::fs::read_to_string(&file.0).expect("exported file");
+    assert!(!json.contains("alice"));
+    assert!(!json.contains("s3cr3t"));
+    assert!(json.contains("cdn.test"));
+    let toast = app.toasts.last().expect("export toast");
+    assert_eq!(toast.text, app.lang.settings_exported_no_auth());
+    assert_eq!(toast.tone, Tone::Gray);
+}
+
+#[test]
+fn import_updates_form_settings_and_sends_full_set_settings() {
+    let (ctx, mut app, from) = settings_page();
+    app.form.due = Some(app.now + 5.0);
+    let file = TempJson::new("import");
+    let rules = [(
+        "video.example.test".to_string(),
+        sluice_core::SiteCaptureRule::Direct,
+    )]
+    .into();
+    let incoming = Settings {
+        connections: 10,
+        max_active: 6,
+        capture_skip_ext: vec!["iso".into(), "zip".into()],
+        capture_site_rules: Some(rules),
+        proxy: ProxySetting::Manual {
+            url: "http://127.0.0.1:8080".into(),
+        },
+        language: "en".into(),
+        ..Settings::default()
+    };
+    let (json, _) = sluice_core::portable::export_json(&incoming).unwrap();
+    std::fs::write(&file.0, json).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.form.import_pick = FilePick(Some(rx));
+    tx.send(file.0.clone()).unwrap();
+    app.show(Filter::All);
+    app.tick_settings(&ctx);
+
+    assert!(app.form.due.is_none());
+    assert_eq!(app.settings.connections, 10);
+    assert_eq!(app.form.draft.connections, 10);
+    assert_eq!(app.form.skip, "iso, zip");
+    assert_eq!(app.form.proxy.address, "127.0.0.1:8080");
+    assert_eq!(app.lang, Lang::En);
+    assert_eq!(app.settings.capture_site_rules, incoming.capture_site_rules);
+    let sent = asked(&from);
+    let set = sent.iter().find_map(|(_, c)| match c {
+        Command::SetSettings { settings, only } => Some((settings, only)),
+        _ => None,
+    });
+    let (sent_settings, only) = set.expect("SetSettings sent");
+    assert!(only.is_none());
+    assert_eq!(sent_settings.connections, 10);
+    assert_eq!(
+        app.toasts.last().unwrap().text,
+        app.lang.settings_imported()
+    );
+}
+
+#[test]
+fn invalid_import_leaves_settings_untouched_and_shows_error_toast() {
+    let (ctx, mut app, from) = settings_page();
+    let before_settings = app.settings.clone();
+    let before_draft = app.form.draft.clone();
+    let file = TempJson::new("invalid");
+    std::fs::write(&file.0, r#"{"app":"other","format":1,"settings":{}}"#).unwrap();
+
+    app.import_settings_from(&file.0);
+
+    assert_eq!(app.settings, before_settings);
+    assert_eq!(app.form.draft, before_draft);
+    assert!(saved(&from).is_empty());
+    let toast = app.toasts.last().expect("error toast");
+    assert_eq!(toast.tone, Tone::Red);
+    assert!(toast.text.starts_with(app.lang.err_import_settings()));
+    let _ = ctx;
+}

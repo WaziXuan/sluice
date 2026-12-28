@@ -45,6 +45,8 @@ pub enum ClientCommand {
         speed_limit: Option<u64>,
         connections: Option<u8>,
     },
+    SettingsExport(PathBuf),
+    SettingsImport(PathBuf),
     Quit,
 }
 
@@ -241,6 +243,7 @@ where
         "rm" => parse_remove(&mut parser, &mut json)?,
         "limit" => parse_limit_command(&mut parser, &mut json)?,
         "tune" => parse_tune(&mut parser, &mut json)?,
+        "settings" => parse_settings(&mut parser, &mut json)?,
         "quit" => parse_plain(&mut parser, &mut json, || Cli::Client(ClientCommand::Quit))?,
         "mcp" => parse_plain(&mut parser, &mut json, || Cli::Mcp)?,
         other => return Err(say!("未知的子命令：{other}", "Unknown command: {other}")),
@@ -537,4 +540,52 @@ fn parse_tune(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, Strin
         speed_limit,
         connections,
     }))
+}
+
+fn parse_settings(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String> {
+    let mut action: Option<String> = None;
+    let mut path: Option<PathBuf> = None;
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Long("json") => *json = true,
+            Long("help") | Short('h') => return Ok(Cli::Help),
+            Value(value) => {
+                if action.is_none() {
+                    action = Some(text_of(value, pick("子命令", "The action"))?);
+                } else if path.is_none() {
+                    if value.is_empty() {
+                        return Err(say!("文件路径不能为空", "The file path must not be empty"));
+                    }
+                    path = Some(PathBuf::from(value));
+                } else {
+                    return Err(say!("多余的参数", "Too many arguments"));
+                }
+            }
+            Long(flag) => return Err(say!("未知的选项：--{flag}", "Unknown option: --{flag}")),
+            Short(flag) => return Err(say!("未知的选项：-{flag}", "Unknown option: -{flag}")),
+        }
+    }
+    let Some(action) = action else {
+        return Err(say!(
+            "settings 需要 export 或 import 和文件路径",
+            "settings needs export or import and a file path"
+        ));
+    };
+    let make = match action.as_str() {
+        "export" => ClientCommand::SettingsExport,
+        "import" => ClientCommand::SettingsImport,
+        other => {
+            return Err(say!(
+                "未知的 settings 操作：{other}（支持 export 或 import）",
+                "Unknown settings action: {other} (use export or import)"
+            ));
+        }
+    };
+    let path = path.ok_or_else(|| {
+        say!(
+            "settings {action} 需要一个文件路径",
+            "settings {action} needs a file path"
+        )
+    })?;
+    Ok(Cli::Client(make(path)))
 }

@@ -114,6 +114,27 @@ pub enum Startup {
     Unavailable,
 }
 
+/// What to do with the computer once all downloads have finished.
+/// Session-only and one-shot: never persisted to settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterAction {
+    #[default]
+    None,
+    Sleep,
+    Shutdown,
+}
+
+/// Live state of the one-shot post-download power action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AfterStatus {
+    pub action: AfterAction,
+    /// Remaining seconds once all downloads finished and the 60s countdown started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countdown_secs: Option<u8>,
+}
+
 /// What the service finds around it on this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -123,6 +144,9 @@ pub struct Surroundings {
     pub ffmpeg: bool,
     /// Sluice's own browser extension has called at least once.
     pub extension: bool,
+    /// One-shot post-download sleep/shutdown state.
+    #[serde(default)]
+    pub after: AfterStatus,
 }
 
 /// What the updater is doing right now.
@@ -299,12 +323,19 @@ pub enum Command {
     Subscribe,
     /// State of the Neat Download Manager extension port.
     BridgeStatus,
-    /// Answered with `Reply::Surroundings`, and so is `SetStartup`.
+    /// Answered with `Reply::Surroundings`, and so are `SetStartup`, `SetAfterAction`
+    /// and `RunAfterActionNow`.
     Surroundings,
     /// Whether to start with Windows.
     SetStartup {
         on: bool,
     },
+    /// Arm or cancel the one-shot sleep/shutdown action after all downloads finish.
+    SetAfterAction {
+        action: AfterAction,
+    },
+    /// Execute the currently armed post-download power action immediately.
+    RunAfterActionNow,
     /// The host passes on that the browser extension is there.
     ExtensionHere,
     UpdateStatus,
@@ -672,6 +703,56 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn surroundings_without_after_parses_with_defaults_and_new_commands_round_trip() {
+        let legacy = serde_json::json!({
+            "startup": "on",
+            "ffmpeg": true,
+            "extension": false
+        });
+        let parsed: Surroundings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.startup, Startup::On);
+        assert!(parsed.ffmpeg);
+        assert!(!parsed.extension);
+        assert_eq!(parsed.after, AfterStatus::default());
+        assert_eq!(parsed.after.action, AfterAction::None);
+        assert_eq!(parsed.after.countdown_secs, None);
+
+        let armed = Surroundings {
+            after: AfterStatus {
+                action: AfterAction::Sleep,
+                countdown_secs: None,
+            },
+            ..parsed
+        };
+        let armed_json = serde_json::to_value(armed).unwrap();
+        assert_eq!(armed_json["after"], serde_json::json!({"action": "sleep"}));
+
+        let counting = AfterStatus {
+            action: AfterAction::Shutdown,
+            countdown_secs: Some(42),
+        };
+        let counting_json = serde_json::to_value(counting).unwrap();
+        assert_eq!(
+            counting_json,
+            serde_json::json!({"action": "shutdown", "countdown_secs": 42})
+        );
+        assert_eq!(
+            serde_json::from_value::<AfterStatus>(counting_json).unwrap(),
+            counting
+        );
+
+        for input in [
+            serde_json::json!({"seq": 10, "cmd": "set_after_action", "action": "sleep"}),
+            serde_json::json!({"seq": 11, "cmd": "set_after_action", "action": "shutdown"}),
+            serde_json::json!({"seq": 12, "cmd": "set_after_action", "action": "none"}),
+            serde_json::json!({"seq": 13, "cmd": "run_after_action_now"}),
+        ] {
+            let cmd: Envelope<Command> = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(serde_json::to_value(cmd).unwrap(), input);
+        }
     }
 
     #[test]

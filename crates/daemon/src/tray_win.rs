@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use sluice_core::protocol::AfterAction;
 use sluice_core::{CaptureMode, Settings};
 
 use crate::words::t;
@@ -36,6 +37,7 @@ pub enum TrayEvent {
     PauseAll,
     ResumeAll,
     SetCapture(CaptureMode),
+    SetAfterAction(AfterAction),
     /// Turns the speed limit on or off.
     ToggleLimit,
     Quit,
@@ -62,6 +64,9 @@ const MENU_CAPTURE_DIRECT: u32 = 105;
 const MENU_CAPTURE_OFF: u32 = 106;
 const MENU_QUIT: u32 = 107;
 const MENU_LIMIT: u32 = 108;
+const MENU_AFTER_NONE: u32 = 109;
+const MENU_AFTER_SLEEP: u32 = 110;
+const MENU_AFTER_SHUTDOWN: u32 = 111;
 
 /// The speed limit in the menu, in bytes per second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,30 +138,61 @@ struct TrayShared {
     saved: Arc<Saved>,
     capture: Arc<Mutex<CaptureMode>>,
     limit: Arc<Mutex<Limit>>,
+    after: Arc<Mutex<AfterAction>>,
     taskbar_created: AtomicU32,
     menu_open: AtomicBool,
 }
 
-fn action_for(id: u32) -> Option<(TrayEvent, Option<CaptureMode>)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuChoice {
+    Capture(CaptureMode),
+    After(AfterAction),
+}
+
+fn action_for(id: u32) -> Option<(TrayEvent, Option<MenuChoice>)> {
     match id {
         MENU_OPEN => Some((TrayEvent::Open, None)),
         MENU_PAUSE_ALL => Some((TrayEvent::PauseAll, None)),
         MENU_RESUME_ALL => Some((TrayEvent::ResumeAll, None)),
         MENU_CAPTURE_ASK => Some((
             TrayEvent::SetCapture(CaptureMode::Ask),
-            Some(CaptureMode::Ask),
+            Some(MenuChoice::Capture(CaptureMode::Ask)),
         )),
         MENU_CAPTURE_DIRECT => Some((
             TrayEvent::SetCapture(CaptureMode::Direct),
-            Some(CaptureMode::Direct),
+            Some(MenuChoice::Capture(CaptureMode::Direct)),
         )),
         MENU_CAPTURE_OFF => Some((
             TrayEvent::SetCapture(CaptureMode::Off),
-            Some(CaptureMode::Off),
+            Some(MenuChoice::Capture(CaptureMode::Off)),
+        )),
+        MENU_AFTER_NONE => Some((
+            TrayEvent::SetAfterAction(AfterAction::None),
+            Some(MenuChoice::After(AfterAction::None)),
+        )),
+        MENU_AFTER_SLEEP => Some((
+            TrayEvent::SetAfterAction(AfterAction::Sleep),
+            Some(MenuChoice::After(AfterAction::Sleep)),
+        )),
+        MENU_AFTER_SHUTDOWN => Some((
+            TrayEvent::SetAfterAction(AfterAction::Shutdown),
+            Some(MenuChoice::After(AfterAction::Shutdown)),
         )),
         MENU_LIMIT => Some((TrayEvent::ToggleLimit, None)),
         MENU_QUIT => Some((TrayEvent::Quit, None)),
         _ => None,
+    }
+}
+
+fn apply_choice(shared: &TrayShared, choice: Option<MenuChoice>) {
+    match choice {
+        Some(MenuChoice::Capture(mode)) => {
+            *shared.capture.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+        }
+        Some(MenuChoice::After(action)) => {
+            *shared.after.lock().unwrap_or_else(|e| e.into_inner()) = action;
+        }
+        None => {}
     }
 }
 
@@ -170,11 +206,12 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
-    /// Adds the icon on its own thread. `capture` and `limit` are the shared menu state.
+    /// Adds the icon on its own thread. `capture`, `limit` and `after` are the shared menu state.
     pub fn spawn(
         cb: Callback,
         capture: Arc<Mutex<CaptureMode>>,
         limit: Arc<Mutex<Limit>>,
+        after: Arc<Mutex<AfterAction>>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let hwnd_bits = Arc::new(AtomicUsize::new(0));
@@ -186,6 +223,7 @@ impl TrayHandle {
             saved: Arc::clone(&saved),
             capture,
             limit,
+            after,
             taskbar_created: AtomicU32::new(0),
             menu_open: AtomicBool::new(false),
         };
@@ -319,7 +357,7 @@ enum Item {
 }
 
 /// The same words as in the window. The letter after `&` picks the line on the keyboard.
-fn menu(capture: CaptureMode, limit: Limit) -> [Item; 9] {
+fn menu(capture: CaptureMode, limit: Limit, after: AfterAction) -> [Item; 10] {
     let now = match capture {
         CaptureMode::Ask => MENU_CAPTURE_ASK,
         CaptureMode::Direct => MENU_CAPTURE_DIRECT,
@@ -330,6 +368,16 @@ fn menu(capture: CaptureMode, limit: Limit) -> [Item; 9] {
         (MENU_CAPTURE_DIRECT, t("直接下载(&D)", "Start &right away")),
         (MENU_CAPTURE_OFF, t("不接管(&L)", "&Leave to the browser")),
     ];
+    let after_now = match after {
+        AfterAction::None => MENU_AFTER_NONE,
+        AfterAction::Sleep => MENU_AFTER_SLEEP,
+        AfterAction::Shutdown => MENU_AFTER_SHUTDOWN,
+    };
+    let after_ways = [
+        (MENU_AFTER_NONE, t("无(&N)", "&None")),
+        (MENU_AFTER_SLEEP, t("睡眠(&S)", "&Sleep")),
+        (MENU_AFTER_SHUTDOWN, t("关机(&D)", "Shut &down")),
+    ];
     [
         Item::Main(MENU_OPEN, t("打开主窗口(&O)", "&Open Sluice")),
         Item::Line,
@@ -338,6 +386,11 @@ fn menu(capture: CaptureMode, limit: Limit) -> [Item; 9] {
         Item::Line,
         Item::Check(MENU_LIMIT, limit.text(), limit.on),
         Item::Choice(t("接管浏览器下载(&B)", "&Browser downloads"), ways, now),
+        Item::Choice(
+            t("下载完成后(&A)", "&After downloads finish"),
+            after_ways,
+            after_now,
+        ),
         Item::Line,
         Item::Do(MENU_QUIT, t("退出(&X)", "E&xit")),
     ]
@@ -378,7 +431,9 @@ fn build_menu(items: &[Item]) -> Option<HMENU> {
                     }
                     let (first, last) = (ways[0].0, ways[2].0);
                     CheckMenuRadioItem(sub, first, last, *now, MF_BYCOMMAND);
-                    add(menu, MF_POPUP, sub as usize, text);
+                    if AppendMenuW(menu, MF_POPUP, sub as usize, wide(text).as_ptr()) == 0 {
+                        DestroyMenu(sub);
+                    }
                 }
             }
         }
@@ -416,8 +471,9 @@ fn show_menu(shared: &TrayShared, hwnd: HWND, by_keyboard: bool) {
     }
     let capture = *shared.capture.lock().unwrap_or_else(|e| e.into_inner());
     let limit = *shared.limit.lock().unwrap_or_else(|e| e.into_inner());
+    let after = *shared.after.lock().unwrap_or_else(|e| e.into_inner());
     let mut chosen = 0;
-    if let Some(menu) = build_menu(&menu(capture, limit)) {
+    if let Some(menu) = build_menu(&menu(capture, limit, after)) {
         let point = menu_place(hwnd, by_keyboard);
         // SAFETY: the menu was made on this thread and is destroyed once.
         unsafe {
@@ -437,10 +493,8 @@ fn show_menu(shared: &TrayShared, hwnd: HWND, by_keyboard: bool) {
         }
     }
     shared.menu_open.store(false, Ordering::SeqCst);
-    if let Some((event, mode)) = action_for(chosen as u32) {
-        if let Some(mode) = mode {
-            *shared.capture.lock().unwrap_or_else(|e| e.into_inner()) = mode;
-        }
+    if let Some((event, choice)) = action_for(chosen as u32) {
+        apply_choice(shared, choice);
         (shared.cb)(event);
     }
 }
@@ -596,10 +650,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as u32;
-            if let Some((event, mode)) = action_for(id) {
-                if let Some(mode) = mode {
-                    *shared.capture.lock().unwrap_or_else(|e| e.into_inner()) = mode;
-                }
+            if let Some((event, choice)) = action_for(id) {
+                apply_choice(shared, choice);
                 (shared.cb)(event);
             }
             0
@@ -648,7 +700,14 @@ mod tests {
             action_for(MENU_CAPTURE_OFF),
             Some((
                 TrayEvent::SetCapture(CaptureMode::Off),
-                Some(CaptureMode::Off)
+                Some(MenuChoice::Capture(CaptureMode::Off))
+            ))
+        );
+        assert_eq!(
+            action_for(MENU_AFTER_SLEEP),
+            Some((
+                TrayEvent::SetAfterAction(AfterAction::Sleep),
+                Some(MenuChoice::After(AfterAction::Sleep))
             ))
         );
         assert_eq!(action_for(MENU_QUIT), Some((TrayEvent::Quit, None)));
@@ -664,16 +723,22 @@ mod tests {
             on: false,
             value: 1536 * 1024,
         };
-        for (mode, now) in [
+        for ((mode, now), (after, after_now)) in [
             (CaptureMode::Ask, MENU_CAPTURE_ASK),
             (CaptureMode::Direct, MENU_CAPTURE_DIRECT),
             (CaptureMode::Off, MENU_CAPTURE_OFF),
-        ] {
+        ]
+        .into_iter()
+        .zip([
+            (AfterAction::None, MENU_AFTER_NONE),
+            (AfterAction::Sleep, MENU_AFTER_SLEEP),
+            (AfterAction::Shutdown, MENU_AFTER_SHUTDOWN),
+        ]) {
             // Never shown.
-            let built = build_menu(&menu(mode, limit)).expect("menu");
+            let built = build_menu(&menu(mode, limit, after)).expect("menu");
             // SAFETY: a menu of this thread, destroyed once.
             unsafe {
-                assert_eq!(GetMenuItemCount(built), 9);
+                assert_eq!(GetMenuItemCount(built), 10);
                 assert_eq!(GetMenuDefaultItem(built, 0, 0), MENU_OPEN);
                 let ticked = GetMenuState(built, MENU_LIMIT, MF_BYCOMMAND) & MF_CHECKED != 0;
                 assert_eq!(ticked, limit.on);
@@ -681,6 +746,11 @@ mod tests {
                 for id in MENU_CAPTURE_ASK..=MENU_CAPTURE_OFF {
                     let on = GetMenuState(ways, id, MF_BYCOMMAND) & MF_CHECKED != 0;
                     assert_eq!(on, id == now, "{mode:?} {id}");
+                }
+                let after_ways = GetSubMenu(built, 7);
+                for id in MENU_AFTER_NONE..=MENU_AFTER_SHUTDOWN {
+                    let on = GetMenuState(after_ways, id, MF_BYCOMMAND) & MF_CHECKED != 0;
+                    assert_eq!(on, id == after_now, "{after:?} {id}");
                 }
                 DestroyMenu(built);
             }
@@ -691,7 +761,7 @@ mod tests {
     #[test]
     fn a_letter_picks_one_line_and_every_line_does_something() {
         let limit = Limit::of(&Settings::default());
-        let items = menu(CaptureMode::Ask, limit);
+        let items = menu(CaptureMode::Ask, limit, AfterAction::None);
         let letter = |text: &str| {
             let (_, after) = text.split_once('&').expect(text);
             after.chars().next().unwrap().to_ascii_lowercase()
@@ -781,6 +851,7 @@ mod tests {
             saved,
             capture: Arc::new(Mutex::new(CaptureMode::Ask)),
             limit: Arc::new(Mutex::new(Limit::of(&Settings::default()))),
+            after: Arc::new(Mutex::new(AfterAction::None)),
             taskbar_created: AtomicU32::new(0),
             menu_open: AtomicBool::new(false),
         };

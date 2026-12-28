@@ -199,6 +199,13 @@ fn rejects_bad_arguments() {
         &["relink", "3"],
         &["relink", "https://example.test/a", "3"],
         &["relink", "3", "file:///c:/a"],
+        &["settings"],
+        &["settings", "export"],
+        &["settings", "import"],
+        &["settings", "reset", "a.json"],
+        &["settings", "export", "a.json", "extra.json"],
+        &["settings", "export", ""],
+        &["settings", "import", "--bogus", "a.json"],
     ];
     for case in cases {
         assert!(parse(case).is_err(), "should reject {case:?}");
@@ -266,4 +273,23 @@ fn tune_and_add_take_a_limit_of_their_own() {
             "https://example.test/a"
         ))))
     );
+}
+
+#[test]
+fn parses_settings_export_and_import() {
+    let exported = parse(&["settings", "export", "backup.json"]).unwrap();
+    assert!(!exported.json);
+    assert_eq!(
+        exported.cli,
+        Cli::Client(ClientCommand::SettingsExport(PathBuf::from("backup.json")))
+    );
+
+    let imported = parse(&["settings", "import", "backup.json", "--json"]).unwrap();
+    assert!(imported.json);
+    assert_eq!(
+        imported.cli,
+        Cli::Client(ClientCommand::SettingsImport(PathBuf::from("backup.json")))
+    );
+
+    assert_eq!(parse(&["settings", "--help"]).unwrap().cli, Cli::Help);
 }

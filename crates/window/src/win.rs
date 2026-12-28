@@ -112,6 +112,10 @@ pub fn set_hwnd(raw: isize) {
     HWND.store(raw, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn has_hwnd() -> bool {
+    HWND.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// Windows 11 22H2 and newer, with transparency effects turned on.
 #[cfg(windows)]
 pub fn mica_available() -> bool {
@@ -266,10 +270,35 @@ pub fn set_dark_titlebar(_dark: bool) {}
 const SMALL: &str = "Sluice.Small";
 
 #[cfg(windows)]
-fn own_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+pub(crate) fn own_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     let raw = HWND.load(std::sync::atomic::Ordering::Relaxed);
     (raw != 0).then_some(raw as _)
 }
+
+/// Posts `WM_LBUTTONUP` at the current cursor position so `winit`/`egui` clears
+/// primary-button state after an OLE modal drag loop consumes the real release.
+#[cfg(windows)]
+pub fn post_lbutton_up() {
+    use windows_sys::Win32::Foundation::{LPARAM, POINT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_LBUTTONUP};
+    let Some(hwnd) = own_window() else { return };
+    let mut pt = POINT::default();
+    // SAFETY: `hwnd` is this process's window and `pt` is valid for the calls.
+    unsafe {
+        let lparam: LPARAM = if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+            let lo = (pt.x as i16 as u16) as isize;
+            let hi = (pt.y as i16 as u16) as isize;
+            lo | (hi << 16)
+        } else {
+            0
+        };
+        PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn post_lbutton_up() {}
 
 #[cfg(windows)]
 fn area_of(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<Area> {

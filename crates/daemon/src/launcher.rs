@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sluice_core::TaskId;
@@ -21,6 +22,8 @@ pub struct WindowLauncher {
     log: Arc<Log>,
     /// Tasks that have a confirm or progress window right now.
     open: Arc<Mutex<HashSet<TaskId>>>,
+    /// Single-instance guard for the post-download countdown window.
+    after_open: Arc<AtomicBool>,
 }
 
 impl WindowLauncher {
@@ -30,6 +33,7 @@ impl WindowLauncher {
             disabled,
             log,
             open: Arc::default(),
+            after_open: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -58,11 +62,23 @@ impl WindowLauncher {
         self.open().contains(&id)
     }
 
+    /// Opens the post-download countdown window: `sluice-window.exe --after-all`.
+    /// At most one instance is spawned at a time.
+    pub fn after_all(&self) {
+        if self
+            .after_open
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.launch_inner(&["--after-all".to_string()], None, true);
+        }
+    }
+
     /// Whether a window is open that an update would get in the way of. The window of a
     /// task in `finished` only says so and may stay up for days.
     pub fn in_use(&self, finished: impl Fn(TaskId) -> bool) -> bool {
         let small = self.open().iter().any(|id| !finished(*id));
-        small || (!self.disabled && main_window_open())
+        small || self.after_open.load(Ordering::SeqCst) || (!self.disabled && main_window_open())
     }
 
     fn open(&self) -> std::sync::MutexGuard<'_, HashSet<TaskId>> {
@@ -87,13 +103,24 @@ impl WindowLauncher {
 
     /// `claimed` is given back when the window closes or could not be opened.
     fn launch(&self, args: &[String], claimed: Option<TaskId>) {
+        self.launch_inner(args, claimed, false);
+    }
+
+    fn release_claim(&self, claimed: Option<TaskId>, after_claim: bool) {
+        self.release(claimed);
+        if after_claim {
+            self.after_open.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn launch_inner(&self, args: &[String], claimed: Option<TaskId>, after_claim: bool) {
         if self.disabled {
-            return self.release(claimed);
+            return self.release_claim(claimed, after_claim);
         }
         let Some(exe) = &self.exe else {
             self.log
                 .warn("cannot open a window: sluice-window.exe is not next to sluice.exe");
-            return self.release(claimed);
+            return self.release_claim(claimed, after_claim);
         };
         let mut command = Command::new(exe);
         command
@@ -115,14 +142,14 @@ impl WindowLauncher {
                     .name("sluice-window-wait".to_string())
                     .spawn(move || {
                         let _ = child.wait();
-                        this.release(claimed);
+                        this.release_claim(claimed, after_claim);
                     });
                 if spawned.is_err() {
-                    self.release(claimed);
+                    self.release_claim(claimed, after_claim);
                 }
             }
             Err(err) => {
-                self.release(claimed);
+                self.release_claim(claimed, after_claim);
                 self.log.error(&format!(
                     "cannot start {}: {err}",
                     exe.file_name()

@@ -126,6 +126,15 @@ pub fn may_announce(state: Option<i32>) -> bool {
     !state.is_some_and(suppress_for_state)
 }
 
+/// True when a full-screen game, film or presentation owns the desktop: post-download
+/// sleep/shutdown waits until it ends. Lock screen and quiet hours do not block it.
+pub fn full_screen_busy(state: Option<i32>) -> bool {
+    matches!(
+        state,
+        Some(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+    )
+}
+
 /// Current `SHQueryUserNotificationState`; `None` when the call fails.
 #[cfg(windows)]
 pub fn foreground_state() -> Option<i32> {
@@ -177,5 +186,16 @@ mod tests {
         assert!(!may_announce(Some(3)));
         assert!(may_announce(Some(5)));
         assert!(may_announce(None));
+    }
+
+    #[test]
+    fn full_screen_busy_blocks_only_games_films_and_presentations() {
+        for state in [2, 3, 4] {
+            assert!(full_screen_busy(Some(state)), "state {state}");
+        }
+        for state in [1, 5, 6, 7, 0] {
+            assert!(!full_screen_busy(Some(state)), "state {state}");
+        }
+        assert!(!full_screen_busy(None));
     }
 }

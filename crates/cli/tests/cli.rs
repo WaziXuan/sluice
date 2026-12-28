@@ -655,3 +655,129 @@ async fn the_version_needs_no_service() {
     let out = run_cli("sluice-test-none", home.path(), &["--json", "--version"]).await;
     assert_eq!(parser(&out)["version"], version);
 }
+
+#[tokio::test]
+async fn settings_export_and_import_round_trip_and_strip_proxy_auth() {
+    let home = temp_home();
+    let file = home.path().join("settings.json");
+    let file_str = file.to_str().unwrap();
+    let pipe = unique_pipe_name("cli-settings");
+    let mut rules = std::collections::BTreeMap::new();
+    rules.insert(
+        "cdn.example.test".to_string(),
+        sluice_core::SiteCaptureRule::Direct,
+    );
+    let initial = Settings {
+        connections: 12,
+        max_active: 5,
+        proxy: sluice_core::ProxySetting::Manual {
+            url: "http://secretuser:secretpass@127.0.0.1:7890".into(),
+        },
+        capture_skip_ext: vec!["iso".into(), "zip".into()],
+        capture_site_rules: Some(rules.clone()),
+        language: "en".into(),
+        ..Settings::default()
+    };
+    let running = start_daemon(&pipe, initial).await;
+
+    // Export strips credentials and reports stripped_proxy_auth in JSON.
+    let exp = run_cli(
+        &pipe,
+        home.path(),
+        &["settings", "export", file_str, "--json"],
+    )
+    .await;
+    assert_eq!(exp.code, 0, "{}", exp.stderr);
+    let exp_val = parser(&exp);
+    assert_eq!(exp_val["stripped_proxy_auth"], true);
+    let exported_text = std::fs::read_to_string(&file).unwrap();
+    assert!(!exported_text.contains("secretuser"));
+    assert!(!exported_text.contains("secretpass"));
+    assert!(exported_text.contains("cdn.example.test"));
+
+    // Human export output mentions removed credentials.
+    let exp_human = run_cli(&pipe, home.path(), &["settings", "export", file_str]).await;
+    assert_eq!(exp_human.code, 0, "{}", exp_human.stderr);
+    assert!(
+        exp_human.stdout.contains("已移除代理账号密码"),
+        "{}",
+        exp_human.stdout
+    );
+
+    // Import updates daemon settings via SetSettings { only: None }.
+    {
+        let mut state = lock(&running.daemon.state);
+        state.settings = Settings::default();
+        state.commands.clear();
+    }
+    let imp = run_cli(
+        &pipe,
+        home.path(),
+        &["settings", "import", file_str, "--json"],
+    )
+    .await;
+    assert_eq!(imp.code, 0, "{}", imp.stderr);
+    let imp_val = parser(&imp);
+    assert_eq!(imp_val["reset_missing_dir"], false);
+    assert_eq!(imp_val["clamped_values"], false);
+    {
+        let state = lock(&running.daemon.state);
+        assert_eq!(state.settings.connections, 12);
+        assert_eq!(state.settings.max_active, 5);
+        assert_eq!(state.settings.capture_site_rules, Some(rules));
+        assert!(
+            state
+                .commands
+                .iter()
+                .any(|c| matches!(c, Command::SetSettings { only: None, .. }))
+        );
+    }
+
+    // Invalid file fails without overwriting daemon settings.
+    let bad = home.path().join("bad.json");
+    std::fs::write(&bad, r#"{"app":"other","format":1,"settings":{}}"#).unwrap();
+    let bad_out = run_cli(
+        &pipe,
+        home.path(),
+        &["settings", "import", bad.to_str().unwrap(), "--json"],
+    )
+    .await;
+    assert_eq!(bad_out.code, 1);
+    let err: Value = serde_json::from_str(bad_out.stderr.trim()).expect("json error");
+    assert_eq!(err["error"]["kind"], "invalid_input");
+    assert_eq!(lock(&running.daemon.state).settings.connections, 12);
+
+    // Clamping note is reported on import.
+    let clamped = home.path().join("clamped.json");
+    std::fs::write(
+        &clamped,
+        r#"{"connections":99,"capture_skip_ext":[" .ISO ","iso"]}"#,
+    )
+    .unwrap();
+    let clamped_out = run_cli(
+        &pipe,
+        home.path(),
+        &["settings", "import", clamped.to_str().unwrap(), "--json"],
+    )
+    .await;
+    assert_eq!(clamped_out.code, 0, "{}", clamped_out.stderr);
+    assert_eq!(parser(&clamped_out)["clamped_values"], true);
+    assert_eq!(lock(&running.daemon.state).settings.connections, 32);
+    assert_eq!(
+        lock(&running.daemon.state).settings.capture_skip_ext,
+        vec!["iso"]
+    );
+
+    // English output check.
+    let en = sluicectl(&pipe, home.path(), &["settings", "export", file_str])
+        .env("SLUICE_LANG", "en")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(en.status.code(), Some(0));
+    let en_text = String::from_utf8(en.stdout).unwrap();
+    assert!(en_text.contains("Exported settings"), "{en_text}");
+    assert!(en_text.is_ascii(), "{en_text}");
+
+    running.shutdown().await;
+}
