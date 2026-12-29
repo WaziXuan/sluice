@@ -1,13 +1,15 @@
 //! The `sluice` background service: store, engines, manager, pipe, tray,
 //! notifications, Mark of the Web and orderly shutdown.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use sluice_core::protocol::{AfterAction, Capture, Command, Event, Reply, Startup, Surroundings};
+use sluice_core::protocol::{
+    AfterAction, AfterStatus, Capture, Command, Event, Reply, Startup, Surroundings,
+};
 use sluice_core::{
     BoxFuture, CaptureMode, Error, ErrorKind, Result, Settings, TaskId, TaskState, TaskView, home,
 };
@@ -16,7 +18,7 @@ use sluice_manager::Manager;
 use sluice_manager::identity::{CaptureIntent, CaptureRequest, DuplicateOutcome};
 use sluice_plugin::{Registry, Tried};
 use sluice_store::Store;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -41,14 +43,23 @@ const QUIT_REPLY_GRACE: Duration = Duration::from_millis(150);
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// The same for a notification, which is in no hurry.
 const ANNOUNCE_AGAIN: Duration = Duration::from_secs(3);
+/// Minimum interval between steady-state tray tooltip speed updates.
+const TIP_THROTTLE: Duration = Duration::from_secs(2);
 
 /// The running tray icon, so notifications can reach it from anywhere.
 static TRAY: OnceLock<tray_win::TrayHandle> = OnceLock::new();
 
 /// Pops a balloon on the tray icon when one is running.
-pub(crate) fn notify_tray(title: &str, body: &str) {
+pub(crate) fn notify_tray(title: &str, body: &str, focus: Option<TaskId>) {
     if let Some(tray) = TRAY.get() {
-        tray.notify(title, body);
+        tray.notify(title, body, focus);
+    }
+}
+
+/// Updates the tray icon hover tooltip when one is running.
+fn set_tray_tooltip(tip: &str) {
+    if let Some(tray) = TRAY.get() {
+        tray.set_tooltip(tip);
     }
 }
 
@@ -176,7 +187,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
     let capture = Arc::new(Mutex::new(settings.capture));
     let limit = Arc::new(Mutex::new(tray_win::Limit::of(&settings)));
     let after_menu = Arc::new(Mutex::new(AfterAction::None));
-    let after_all = AfterAll::new(Arc::clone(&after_menu));
+    let after = AfterControl::new(AfterAll::new(Arc::clone(&after_menu)));
     let (power_tx, power_rx) = mpsc::unbounded_channel::<AfterAction>();
     let (quit_tx, mut quit_rx) = mpsc::unbounded_channel::<Why>();
     let quit = QuitSignal { tx: quit_tx };
@@ -243,7 +254,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
                     windows.clone(),
                     quit.clone(),
                     capture.clone(),
-                    after_all.clone(),
+                    after.clone(),
                     Arc::clone(&log),
                 ));
             }
@@ -265,7 +276,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         bridge,
         updater: updater.clone(),
         computer: Arc::new(Computer::new(&home, exe_dir)),
-        after_all: after_all.clone(),
+        after: after.clone(),
         power_tx,
     });
 
@@ -274,7 +285,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         windows.clone(),
         Arc::clone(&log),
         live,
-        after_all,
+        after,
         power_rx,
         quit.clone(),
     );
@@ -411,15 +422,49 @@ fn acquire_instance_lock(_pipe: &str) -> std::io::Result<Option<InstanceLock>> {
     Ok(Some(InstanceLock {}))
 }
 
+/// Couples `AfterAll` with a wakeup notify so tray tooltip refreshes immediately
+/// whenever the armed post-download action changes.
+#[derive(Clone)]
+struct AfterControl {
+    all: AfterAll,
+    tip_notify: Arc<Notify>,
+}
+
+impl AfterControl {
+    fn new(all: AfterAll) -> Self {
+        Self {
+            all,
+            tip_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn set(&self, action: AfterAction) {
+        self.all.set(action);
+        self.tip_notify.notify_one();
+    }
+
+    fn run_now(&self) -> Option<AfterAction> {
+        let action = self.all.run_now();
+        if action.is_some() {
+            self.tip_notify.notify_one();
+        }
+        action
+    }
+}
+
 fn spawn_event_watcher(
     manager: Manager,
     windows: WindowLauncher,
     log: Arc<Log>,
     live: Live,
-    after_all: AfterAll,
+    after: AfterControl,
     mut power_rx: mpsc::UnboundedReceiver<AfterAction>,
     quit: QuitSignal,
 ) {
+    let AfterControl {
+        all: after_all,
+        tip_notify,
+    } = after;
     // Subscribe BEFORE listing initial tasks so no event is missed in between.
     let mut events = manager.events();
     let mut state = WatchState::default();
@@ -428,6 +473,7 @@ fn spawn_event_watcher(
         // and seed `finished_seen` with already-Done tasks so we do not re-notify them.
         if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
             state.awake.see_all(&tasks);
+            state.sync_active_all(&tasks);
             after_all.sync_all(&tasks, screen_busy());
             log.info(&format!("{} tasks from before", tasks.len()));
             for task in tasks {
@@ -443,6 +489,7 @@ fn spawn_event_watcher(
                     _ => {}
                 }
             }
+            state.maybe_update_tooltip(&after_all, true, Instant::now());
         }
         let mut look_again = tokio::time::interval(LOOK_AGAIN);
         look_again.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -452,6 +499,11 @@ fn spawn_event_watcher(
                 event = events.recv() => event,
                 Some(action) = power_rx.recv() => {
                     execute_after_action(action, &mut state, &quit, &log);
+                    state.maybe_update_tooltip(&after_all, true, Instant::now());
+                    continue;
+                }
+                _ = tip_notify.notified() => {
+                    state.maybe_update_tooltip(&after_all, true, Instant::now());
                     continue;
                 }
                 _ = look_again.tick(), if need_tick => {
@@ -460,33 +512,40 @@ fn spawn_event_watcher(
                     }
                     let effect = after_all.tick(screen_busy());
                     apply_after_effect(effect, &after_all, &mut state, &windows, &quit, &log);
+                    state.maybe_update_tooltip(&after_all, false, Instant::now());
                     continue;
                 }
             };
             match event {
                 Ok(Event::Task { task }) => {
                     state.awake.see(&task);
+                    let count_changed = state.sync_active_task(&task);
                     let effect = handle_task_event(*task, &log, &mut state, &live, &after_all);
                     apply_after_effect(effect, &after_all, &mut state, &windows, &quit, &log);
+                    state.maybe_update_tooltip(&after_all, count_changed, Instant::now());
                 }
                 Ok(Event::Removed { id }) => {
                     state.no_question(id);
                     state.finished_seen.remove(&id);
                     state.under_way.remove(&id);
+                    let count_changed = state.remove_active(id);
                     state.awake.forget(id);
                     live.notices.forget(id);
                     log.info(&state.journal.removed(id));
                     let effect = after_all.on_removed(id, screen_busy());
                     apply_after_effect(effect, &after_all, &mut state, &windows, &quit, &log);
+                    state.maybe_update_tooltip(&after_all, count_changed, Instant::now());
                 }
                 Ok(Event::Settings { settings }) => {
                     live.apply(&settings);
+                    state.maybe_update_tooltip(&after_all, true, Instant::now());
                 }
                 Ok(Event::Lagged) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Events were lost: re-list tasks and settings so tray and
                     // confirm windows stay in sync.
                     if let Reply::Tasks { tasks } = manager.handle(Command::List).await {
                         state.awake.see_all(&tasks);
+                        state.sync_active_all(&tasks);
                         let effect = after_all.sync_all(&tasks, screen_busy());
                         apply_after_effect(effect, &after_all, &mut state, &windows, &quit, &log);
                         for task in tasks {
@@ -496,10 +555,12 @@ fn spawn_event_watcher(
                                 effect, &after_all, &mut state, &windows, &quit, &log,
                             );
                         }
+                        state.maybe_update_tooltip(&after_all, true, Instant::now());
                     }
                     if let Reply::Settings { settings } = manager.handle(Command::GetSettings).await
                     {
                         live.apply(&settings);
+                        state.maybe_update_tooltip(&after_all, true, Instant::now());
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -544,7 +605,7 @@ fn apply_after_effect(
                 ),
                 AfterAction::None => return,
             };
-            notify_tray(title, body);
+            notify_tray(title, body, None);
             windows.after_all();
         }
         AfterEffect::Execute(action) => {
@@ -822,8 +883,34 @@ struct WatchState {
     finished_seen: HashSet<TaskId>,
     /// Tasks that were on their way this session, so that their failure is news.
     under_way: HashSet<TaskId>,
+    /// Active tasks (`Running | Probing | Merging`) mapped to their latest speed in B/s.
+    active_bps: HashMap<TaskId, u64>,
+    /// When the tray tooltip was last refreshed.
+    last_tip_at: Option<Instant>,
+    /// Last `AfterStatus` pushed to the tray tooltip.
+    last_after_status: Option<AfterStatus>,
     awake: Awake,
     journal: Journal,
+}
+
+fn is_tooltip_active(state: &TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Running | TaskState::Probing | TaskState::Merging
+    )
+}
+
+fn should_update_tooltip(
+    last_tip_at: Option<Instant>,
+    last_after: Option<AfterStatus>,
+    current_after: AfterStatus,
+    force: bool,
+    now: Instant,
+) -> bool {
+    if force || last_after != Some(current_after) {
+        return true;
+    }
+    last_tip_at.is_none_or(|at| now.saturating_duration_since(at) >= TIP_THROTTLE)
 }
 
 impl WatchState {
@@ -831,6 +918,55 @@ impl WatchState {
         if self.confirm_opened.remove(&id) {
             self.questions.answered(id);
         }
+    }
+
+    fn sync_active_all(&mut self, tasks: &[TaskView]) -> bool {
+        let prev_count = self.active_bps.len();
+        self.active_bps.clear();
+        for task in tasks {
+            if is_tooltip_active(&task.state) {
+                self.active_bps.insert(task.id, task.bytes_per_sec);
+            }
+        }
+        self.active_bps.len() != prev_count
+    }
+
+    fn sync_active_task(&mut self, task: &TaskView) -> bool {
+        let prev_count = self.active_bps.len();
+        let prev_total = self.total_bps();
+        if is_tooltip_active(&task.state) {
+            self.active_bps.insert(task.id, task.bytes_per_sec);
+        } else {
+            self.active_bps.remove(&task.id);
+        }
+        self.active_bps.len() != prev_count || (prev_total == 0) != (self.total_bps() == 0)
+    }
+
+    fn remove_active(&mut self, id: TaskId) -> bool {
+        self.active_bps.remove(&id).is_some()
+    }
+
+    fn total_bps(&self) -> u64 {
+        self.active_bps
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add)
+    }
+
+    fn maybe_update_tooltip(&mut self, after_all: &AfterAll, force: bool, now: Instant) {
+        let status = after_all.status();
+        if !should_update_tooltip(self.last_tip_at, self.last_after_status, status, force, now) {
+            return;
+        }
+        self.last_after_status = Some(status);
+        self.last_tip_at = Some(now);
+        let tip = tray_win::format_tooltip(
+            self.active_bps.len(),
+            self.total_bps(),
+            status.action,
+            status.countdown_secs,
+        );
+        set_tray_tooltip(&tip);
     }
 }
 
@@ -923,7 +1059,7 @@ fn notices(windows: WindowLauncher) -> Notices {
     let free = || notify::may_announce(notify::desktop_state());
     Notices::new(ANNOUNCE_AGAIN, free, move |say| match say {
         Say::Window(id) => windows.done(id),
-        Say::Text { title, body } => notify_tray(&title, &body),
+        Say::Text { title, body, focus } => notify_tray(&title, &body, focus),
     })
 }
 
@@ -998,18 +1134,19 @@ async fn tray_loop(
     windows: WindowLauncher,
     quit: QuitSignal,
     capture: Arc<Mutex<CaptureMode>>,
-    after_all: AfterAll,
+    after: AfterControl,
     log: Arc<Log>,
 ) {
     while let Some(event) = rx.recv().await {
         match event {
             tray_win::TrayEvent::Open => windows.show(),
+            tray_win::TrayEvent::OpenTask(id) => windows.show_task(id),
             tray_win::TrayEvent::PauseAll => pause_all(&manager, &log).await,
             tray_win::TrayEvent::ResumeAll => resume_all(&manager, &log).await,
             tray_win::TrayEvent::SetCapture(mode) => {
                 set_capture(&manager, &capture, mode, &log).await
             }
-            tray_win::TrayEvent::SetAfterAction(action) => after_all.set(action),
+            tray_win::TrayEvent::SetAfterAction(action) => after.set(action),
             tray_win::TrayEvent::ToggleLimit => toggle_limit(&manager, &log).await,
             tray_win::TrayEvent::Quit => {
                 quit.request(Why::Asked);
@@ -1103,7 +1240,7 @@ struct ServiceHandler {
     bridge: Bridge,
     updater: Updater,
     computer: Arc<Computer>,
-    after_all: AfterAll,
+    after: AfterControl,
     power_tx: mpsc::UnboundedSender<AfterAction>,
 }
 
@@ -1170,18 +1307,18 @@ impl Handler for ServiceHandler {
             | Command::RunAfterActionNow
             | Command::ExtensionHere) => {
                 let computer = Arc::clone(&self.computer);
-                let after_all = self.after_all.clone();
+                let after = self.after.clone();
                 let power_tx = self.power_tx.clone();
                 Box::pin(async move {
                     let look = move || {
                         match command {
                             Command::SetStartup { on } => computer.set_startup(on),
                             Command::SetAfterAction { action } => {
-                                after_all.set(action);
+                                after.set(action);
                                 Ok(())
                             }
                             Command::RunAfterActionNow => {
-                                if let Some(action) = after_all.run_now() {
+                                if let Some(action) = after.run_now() {
                                     let _ = power_tx.send(action);
                                 }
                                 Ok(())
@@ -1189,7 +1326,7 @@ impl Handler for ServiceHandler {
                             Command::ExtensionHere => computer.extension_here(),
                             _ => Ok(()),
                         }
-                        .map(|()| computer.found(&after_all))
+                        .map(|()| computer.found(&after.all))
                     };
                     match tokio::task::spawn_blocking(look).await {
                         Ok(Ok(found)) => Reply::Surroundings { found },
@@ -1291,5 +1428,79 @@ mod tests {
             ErrorKind::Internal,
             "another Sluice service already owns this pipe"
         )));
+    }
+
+    #[test]
+    fn watch_state_tracks_active_speeds_and_throttles_tooltip_updates() {
+        use crate::journal::tests::task;
+
+        let mut state = WatchState::default();
+        let mut t1 = task(1, TaskState::Running);
+        t1.bytes_per_sec = 1000;
+        let mut t2 = task(2, TaskState::Probing);
+        t2.bytes_per_sec = 250;
+        let mut t3 = task(3, TaskState::Merging);
+        t3.bytes_per_sec = 500;
+        let mut queued = task(4, TaskState::Queued);
+        queued.bytes_per_sec = 9999;
+
+        assert!(state.sync_active_all(&[t1.clone(), t2.clone(), t3, queued]));
+        assert_eq!(state.active_bps.len(), 3);
+        assert_eq!(state.total_bps(), 1750);
+
+        // Speed change without count change returns false.
+        t1.bytes_per_sec = 2000;
+        assert!(!state.sync_active_task(&t1));
+        assert_eq!(state.total_bps(), 2750);
+
+        // Transitioning to Paused changes count and drops speed.
+        t2.state = TaskState::Paused;
+        assert!(state.sync_active_task(&t2));
+        assert_eq!(state.active_bps.len(), 2);
+        assert_eq!(state.total_bps(), 2500);
+
+        assert!(state.remove_active(TaskId(1)));
+        assert!(!state.remove_active(TaskId(1)));
+        assert_eq!(state.active_bps.len(), 1);
+        assert_eq!(state.total_bps(), 500);
+
+        let idle = AfterStatus {
+            action: AfterAction::None,
+            countdown_secs: None,
+        };
+        let sleep = AfterStatus {
+            action: AfterAction::Sleep,
+            countdown_secs: None,
+        };
+        let t0 = Instant::now();
+        assert!(should_update_tooltip(None, None, idle, false, t0));
+        assert!(!should_update_tooltip(
+            Some(t0),
+            Some(idle),
+            idle,
+            false,
+            t0 + Duration::from_millis(1999)
+        ));
+        assert!(should_update_tooltip(
+            Some(t0),
+            Some(idle),
+            idle,
+            false,
+            t0 + TIP_THROTTLE
+        ));
+        assert!(should_update_tooltip(
+            Some(t0),
+            Some(idle),
+            idle,
+            true,
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(should_update_tooltip(
+            Some(t0),
+            Some(idle),
+            sleep,
+            false,
+            t0 + Duration::from_millis(100)
+        ));
     }
 }

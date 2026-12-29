@@ -505,7 +505,13 @@ impl App {
             setting_row(ui, I_KIND_VIDEO, lang.set_remux(), note, tone, |ui| {
                 toggle(ui, &mut d.remux_mp4);
                 if lacking {
-                    let get = button(ui, lang.act_copy_install()).on_hover_text(GET_FFMPEG);
+                    let get = copy_button(
+                        ui,
+                        "ffmpeg-install",
+                        lang.act_copy_install(),
+                        lang.t("已复制", "Copied"),
+                    )
+                    .on_hover_text(GET_FFMPEG);
                     copied = get.clicked();
                 }
             });

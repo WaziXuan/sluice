@@ -572,6 +572,14 @@ impl Lang {
         }
     }
 
+    /// Advisory when the target volume has less free space than the download needs.
+    pub fn low_disk(self, free: &str, need: &str) -> String {
+        match self {
+            Lang::Zh => format!("磁盘可用空间不足（剩余 {free}，需要 {need}）"),
+            Lang::En => format!("Not enough disk space ({free} available, {need} needed)"),
+        }
+    }
+
     pub fn and_more(self, n: usize) -> String {
         match self {
             Lang::Zh => format!("以及另外 {n} 个文件"),

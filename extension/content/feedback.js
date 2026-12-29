@@ -1,6 +1,6 @@
 // Isolated, focus-free download feedback card (MV3 content script).
-// Renders in a closed shadow root near the top right, read-only and
-// click-through. Never calls focus/select/scroll, never touches capture,
+// Renders in a closed shadow root near the top right; pauses while hovered and
+// dismisses on click without taking keyboard focus. Never touches capture,
 // downloads, cookies, webRequest or scripting.
 (() => {
   'use strict';
@@ -8,6 +8,8 @@
   const DEFAULT_TTL_MS = 3000;
   const MIN_TTL_MS = 1000;
   const MAX_TTL_MS = 10000;
+  const HOVER_RESUME_MS = 1200;
+  const EXIT_MS = 140;
   const MAX_NAME_LEN = 40;
   const MAX_TEXT_LEN = 120;
   const MAX_TRACKED = 300;
@@ -41,17 +43,10 @@
 }
 :host {
   opacity: 1;
-  transition: opacity 140ms ease, display 140ms allow-discrete;
 }
-/* Fades out by itself: the script only hides it, and a new card may come at any moment. */
 :host([hidden]) {
   display: none;
   opacity: 0;
-}
-@starting-style {
-  :host(:not([hidden])) {
-    opacity: 0;
-  }
 }
 @media (prefers-color-scheme: dark) {
   :host {
@@ -66,41 +61,67 @@
   }
 }
 .sf-card {
-  pointer-events: none;
+  pointer-events: auto;
   user-select: none;
+  cursor: pointer;
   position: relative;
   background: var(--sf-card);
   color: var(--sf-text);
   border: 1px solid var(--sf-line);
-  border-radius: 8px;
-  padding: 8px 16px 8px 32px;
+  border-radius: 14px;
+  padding: 9px 14px 9px 30px;
   box-sizing: border-box;
-  box-shadow: 0 4px 16px rgb(0 0 0 / 20%);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 18%), 0 1px 3px rgb(0 0 0 / 10%);
+  font-variant-numeric: tabular-nums;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transform-origin: top right;
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 120ms ease,
+    box-shadow 120ms ease;
 }
-/* The state is a dot in front of ordinary text, as in the popup. */
+@starting-style {
+  :host(:not([hidden])) .sf-card {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+}
+.sf-card[data-leaving="1"] {
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-4px) scale(0.97);
+  transition: opacity 140ms cubic-bezier(0.4, 0, 1, 1),
+    transform 140ms cubic-bezier(0.4, 0, 1, 1);
+}
+/* Crisp outcome indicator dot with a calm tonal halo. */
 .sf-card::before {
   content: "";
   position: absolute;
   top: 14px;
-  left: 14px;
+  left: 13px;
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--sf-ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sf-ok) 16%, transparent);
 }
 .sf-card[data-outcome="awaiting"]::before,
 .sf-card[data-outcome="unknown"]::before {
   background: var(--sf-warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sf-warn) 18%, transparent);
 }
 .sf-card[data-outcome="reused"]::before,
 .sf-card[data-outcome="refused"]::before {
   background: var(--sf-muted);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sf-muted) 16%, transparent);
 }
 .sf-title {
   font-weight: 600;
   font-size: 13px;
   line-height: 1.35;
   color: var(--sf-text);
+  font-variant-numeric: tabular-nums;
   overflow: hidden;
   overflow-wrap: anywhere;
   display: -webkit-box;
@@ -133,6 +154,7 @@
   line-height: 1.3;
   color: var(--sf-muted);
   margin-top: 4px;
+  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
 .sf-sr {
@@ -144,7 +166,9 @@
   white-space: nowrap;
 }
 @media (prefers-reduced-motion: reduce) {
-  :host {
+  :host,
+  .sf-card,
+  .sf-card[data-leaving="1"] {
     transition: none;
   }
 }
@@ -158,6 +182,10 @@
   let noteEl = null;
   let liveEl = null;
   let hideTimer = null;
+  let exitTimer = null;
+  let hovered = false;
+  let hideDeadline = 0;
+  let pausedRemainingMs = 0;
   let lastLiveKey = '';
   let fsBound = false;
   let revoked = false;
@@ -261,6 +289,13 @@
     const card = document.createElement('div');
     card.className = 'sf-card';
     card.setAttribute('data-outcome', 'unknown');
+    if (typeof card.addEventListener === 'function') {
+      card.addEventListener('pointerenter', onHoverEnter);
+      card.addEventListener('pointerleave', onHoverLeave);
+      card.addEventListener('mouseenter', onHoverEnter);
+      card.addEventListener('mouseleave', onHoverLeave);
+      card.addEventListener('click', onCardClick);
+    }
 
     const title = document.createElement('div');
     title.className = 'sf-title';
@@ -305,15 +340,100 @@
     return true;
   }
 
+  function nowMs() {
+    return typeof Date !== 'undefined' && typeof Date.now === 'function' ? Date.now() : 0;
+  }
+
+  function clearLeaving() {
+    if (!cardEl) return;
+    if (typeof cardEl.removeAttribute === 'function') cardEl.removeAttribute('data-leaving');
+    else if (cardEl.attributes && typeof cardEl.attributes.delete === 'function') cardEl.attributes.delete('data-leaving');
+  }
+
   function clearHideTimer() {
     if (hideTimer !== null) {
       clearTimeout(hideTimer);
       hideTimer = null;
     }
+    hideDeadline = 0;
+  }
+
+  function clearExitTimer() {
+    if (exitTimer !== null) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+  }
+
+  function beginExit() {
+    clearHideTimer();
+    if (!host || host.hidden || !cardEl) return;
+    if (exitTimer !== null) return;
+    cardEl.setAttribute('data-leaving', '1');
+    exitTimer = setTimeout(() => {
+      exitTimer = null;
+      lastLiveKey = '';
+      clearLeaving();
+      if (host) host.hidden = true;
+      if (liveEl) liveEl.textContent = '';
+    }, EXIT_MS);
+  }
+
+  function scheduleHide(ms) {
+    clearHideTimer();
+    clearExitTimer();
+    clearLeaving();
+    hideDeadline = nowMs() + ms;
+    hideTimer = setTimeout(() => {
+      hideTimer = null;
+      hideDeadline = 0;
+      if (hovered) {
+        pausedRemainingMs = HOVER_RESUME_MS;
+        return;
+      }
+      beginExit();
+    }, ms);
+  }
+
+  function onHoverEnter() {
+    if (hovered || !host || host.hidden) return;
+    hovered = true;
+    if (exitTimer !== null) {
+      clearExitTimer();
+      clearLeaving();
+      pausedRemainingMs = HOVER_RESUME_MS;
+    } else if (hideTimer !== null) {
+      pausedRemainingMs = Math.max(0, hideDeadline - nowMs());
+      clearHideTimer();
+    } else {
+      pausedRemainingMs = HOVER_RESUME_MS;
+    }
+  }
+
+  function onHoverLeave() {
+    if (!hovered) return;
+    hovered = false;
+    if (!host || host.hidden || exitTimer !== null) {
+      pausedRemainingMs = 0;
+      return;
+    }
+    const delay = Math.max(HOVER_RESUME_MS, pausedRemainingMs);
+    pausedRemainingMs = 0;
+    scheduleHide(delay);
+  }
+
+  function onCardClick(event) {
+    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+    hovered = false;
+    pausedRemainingMs = 0;
+    beginExit();
   }
 
   function clearCard(disable = false) {
     clearHideTimer();
+    clearExitTimer();
+    hovered = false;
+    pausedRemainingMs = 0;
     lastLiveKey = '';
     if (fsBound && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('fullscreenchange', syncParent);
@@ -373,10 +493,10 @@
 
     const nameText = isUnknown ? '' : cleanName(message.name);
     const detailText = isUnknown
-      ? cleanText(getMsg('feedbackUnknownHint', 'It may or may not have started. Check Sluice in the toolbar'))
+      ? cleanText(getMsg('feedbackUnknownHint', 'May or may not have started. Check Sluice in the toolbar'))
       : cleanText(message.detail);
     const desktopNote = message.desktopMayShow === true
-      ? cleanText(getMsg('feedbackDesktopMayShow', 'The desktop window may still appear on this app version'))
+      ? cleanText(getMsg('feedbackDesktopMayShow', 'Desktop window may still appear on this app version'))
       : '';
 
     cardEl.setAttribute('data-outcome', outcome);
@@ -402,14 +522,16 @@
       liveEl.textContent = parts.join(' ');
     }
 
-    host.hidden = false;
     clearHideTimer();
-    hideTimer = setTimeout(() => {
-      hideTimer = null;
-      lastLiveKey = '';
-      if (host) host.hidden = true;
-      if (liveEl) liveEl.textContent = '';
-    }, clampTtl(message.ttlMs));
+    clearExitTimer();
+    clearLeaving();
+    host.hidden = false;
+    const ttl = clampTtl(message.ttlMs);
+    if (hovered) {
+      pausedRemainingMs = Math.max(pausedRemainingMs, ttl);
+    } else {
+      scheduleHide(ttl);
+    }
   }
 
   function isTrustedSender(sender) {

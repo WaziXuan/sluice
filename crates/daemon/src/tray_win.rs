@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use sluice_core::protocol::AfterAction;
-use sluice_core::{CaptureMode, Settings};
+use sluice_core::{CaptureMode, Settings, TaskId};
 
 use crate::words::t;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -34,6 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
+    OpenTask(TaskId),
     PauseAll,
     ResumeAll,
     SetCapture(CaptureMode),
@@ -139,8 +140,69 @@ struct TrayShared {
     capture: Arc<Mutex<CaptureMode>>,
     limit: Arc<Mutex<Limit>>,
     after: Arc<Mutex<AfterAction>>,
+    tip: Arc<Mutex<String>>,
+    balloon_task: Arc<Mutex<Option<TaskId>>>,
     taskbar_created: AtomicU32,
     menu_open: AtomicBool,
+}
+
+fn format_speed(bps: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let v = bps as f64;
+    if v >= GB || (v / MB * 10.0).round() >= 10240.0 {
+        format!("{:.1} GB/s", (v / GB).max(1.0))
+    } else if v >= MB || (v / KB).round() >= 1024.0 {
+        format!("{:.1} MB/s", (v / MB).max(1.0))
+    } else {
+        format!("{:.0} KB/s", (v / KB).max(1.0))
+    }
+}
+
+fn update_stored_tip(stored: &Mutex<String>, tip: &str) -> bool {
+    let mut current = stored.lock().unwrap_or_else(|e| e.into_inner());
+    if *current == tip {
+        return false;
+    }
+    current.clear();
+    current.push_str(tip);
+    true
+}
+
+/// Formats the tray hover tooltip for the current activity and post-download state.
+pub fn format_tooltip(
+    active_count: usize,
+    total_bps: u64,
+    after: AfterAction,
+    countdown_secs: Option<u8>,
+) -> String {
+    let mut tip = match (active_count, total_bps) {
+        (0, _) => "Sluice".to_string(),
+        (n, 0) => t("Sluice · {n} 个进行中", "Sluice · {n} active").replace("{n}", &n.to_string()),
+        (n, bps) => t(
+            "Sluice · {speed} · {n} 个进行中",
+            "Sluice · {speed} · {n} active",
+        )
+        .replace("{speed}", &format_speed(bps))
+        .replace("{n}", &n.to_string()),
+    };
+    let after_text = match (after, countdown_secs) {
+        (AfterAction::None, _) => None,
+        (AfterAction::Sleep, Some(secs)) => {
+            Some(t("{s} 秒后睡眠", "Sleep in {s} s").replace("{s}", &secs.to_string()))
+        }
+        (AfterAction::Shutdown, Some(secs)) => {
+            Some(t("{s} 秒后关机", "Shut down in {s} s").replace("{s}", &secs.to_string()))
+        }
+        (AfterAction::Sleep, None) => Some(t("完成后睡眠", "Sleep when done").to_string()),
+        (AfterAction::Shutdown, None) => Some(t("完成后关机", "Shut down when done").to_string()),
+    };
+    if let Some(after_text) = after_text {
+        tip.push_str(" · ");
+        tip.push_str(&after_text);
+    }
+    tip
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +264,8 @@ pub struct TrayHandle {
     stop: Arc<AtomicBool>,
     hwnd_bits: Arc<AtomicUsize>,
     saved: Arc<Saved>,
+    tip: Arc<Mutex<String>>,
+    balloon_task: Arc<Mutex<Option<TaskId>>>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -218,12 +282,16 @@ impl TrayHandle {
         let stop_thread = Arc::clone(&stop);
         let hwnd_thread = Arc::clone(&hwnd_bits);
         let saved = Arc::<Saved>::default();
+        let tip = Arc::new(Mutex::new("Sluice".to_string()));
+        let balloon_task = Arc::new(Mutex::new(None));
         let shared = TrayShared {
             cb,
             saved: Arc::clone(&saved),
             capture,
             limit,
             after,
+            tip: Arc::clone(&tip),
+            balloon_task: Arc::clone(&balloon_task),
             taskbar_created: AtomicU32::new(0),
             menu_open: AtomicBool::new(false),
         };
@@ -234,6 +302,8 @@ impl TrayHandle {
             stop,
             hwnd_bits,
             saved,
+            tip,
+            balloon_task,
             join: Mutex::new(Some(join)),
         })
     }
@@ -264,18 +334,43 @@ impl TrayHandle {
         }
     }
 
-    /// Shows a balloon from the tray icon. Safe to call from any thread.
-    pub fn notify(&self, title: &str, body: &str) {
+    /// Updates the tray icon hover tooltip when the text changed.
+    pub fn set_tooltip(&self, tip: &str) {
+        if !update_stored_tip(&self.tip, tip) {
+            return;
+        }
         let hwnd = self.hwnd_bits.load(Ordering::SeqCst) as HWND;
         if hwnd.is_null() {
             return;
         }
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: ICON_ID,
+            uFlags: NIF_TIP,
+            ..Default::default()
+        };
+        copy_wide(&mut data.szTip, tip);
+        // SAFETY: `data` is fully initialized and names our own icon.
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    /// Shows a balloon from the tray icon. Safe to call from any thread.
+    pub fn notify(&self, title: &str, body: &str, focus: Option<TaskId>) {
+        *self.balloon_task.lock().unwrap_or_else(|e| e.into_inner()) = focus;
+        let hwnd = self.hwnd_bits.load(Ordering::SeqCst) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        let tip = self.tip.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut data = icon_data(hwnd);
         data.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
         copy_wide(&mut data.szInfoTitle, title);
         copy_wide(&mut data.szInfo, body);
         data.dwInfoFlags = NIIF_INFO;
-        copy_wide(&mut data.szTip, "Sluice");
+        copy_wide(&mut data.szTip, &tip);
         // SAFETY: `data` is fully initialized and names our own icon.
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &data);
@@ -313,10 +408,11 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 fn add_icon(shared: &TrayShared, hwnd: HWND) {
+    let tip = shared.tip.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut data = icon_data(hwnd);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = WM_TRAY;
-    copy_wide(&mut data.szTip, "Sluice");
+    copy_wide(&mut data.szTip, &tip);
     // SAFETY: `data` is a valid NOTIFYICONDATAW for our hidden window.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
     if added != 0 {
@@ -326,8 +422,6 @@ fn add_icon(shared: &TrayShared, hwnd: HWND) {
         unsafe {
             Shell_NotifyIconW(NIM_SETVERSION, &data);
         }
-    } else {
-        let _ = shared;
     }
 }
 
@@ -503,16 +597,29 @@ fn show_menu(shared: &TrayShared, hwnd: HWND, by_keyboard: bool) {
 #[derive(Debug, PartialEq)]
 enum Wish {
     Open,
+    BalloonClick,
     Menu { by_keyboard: bool },
 }
 
 fn wish(event: u32) -> Option<Wish> {
     match event {
-        // Also a click on a notification: whoever does that wants to see more.
-        WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => Some(Wish::Open),
+        WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => Some(Wish::Open),
+        // A click on a notification opens the referenced task when one is attached.
+        NIN_BALLOONUSERCLICK => Some(Wish::BalloonClick),
         WM_RBUTTONUP => Some(Wish::Menu { by_keyboard: false }),
         WM_CONTEXTMENU => Some(Wish::Menu { by_keyboard: true }),
         _ => None,
+    }
+}
+
+fn balloon_event(balloon_task: &Mutex<Option<TaskId>>) -> TrayEvent {
+    match balloon_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        Some(id) => TrayEvent::OpenTask(id),
+        None => TrayEvent::Open,
     }
 }
 
@@ -643,6 +750,7 @@ unsafe extern "system" fn wnd_proc(
         WM_TRAY => {
             match wish((lparam as u32) & 0xFFFF) {
                 Some(Wish::Open) => (shared.cb)(TrayEvent::Open),
+                Some(Wish::BalloonClick) => (shared.cb)(balloon_event(&shared.balloon_task)),
                 Some(Wish::Menu { by_keyboard }) => show_menu(shared, hwnd, by_keyboard),
                 None => {}
             }
@@ -817,12 +925,95 @@ mod tests {
 
     #[test]
     fn keys_and_notifications_are_answered_too() {
-        assert_eq!(wish(NIN_BALLOONUSERCLICK), Some(Wish::Open));
+        assert_eq!(wish(WM_LBUTTONUP), Some(Wish::Open));
+        assert_eq!(wish(NIN_SELECT), Some(Wish::Open));
+        assert_eq!(wish(NIN_KEYSELECT), Some(Wish::Open));
+        assert_eq!(wish(NIN_BALLOONUSERCLICK), Some(Wish::BalloonClick));
         assert_eq!(wish(WM_CONTEXTMENU), Some(Wish::Menu { by_keyboard: true }));
         assert_eq!(wish(WM_RBUTTONUP), Some(Wish::Menu { by_keyboard: false }));
         // Moves of the mouse and a notification that only went away.
         assert_eq!(wish(0x0200), None);
         assert_eq!(wish(0x0404), None);
+
+        let task = Mutex::new(Some(TaskId(42)));
+        assert_eq!(balloon_event(&task), TrayEvent::OpenTask(TaskId(42)));
+        assert_eq!(balloon_event(&task), TrayEvent::Open);
+        let none = Mutex::new(None);
+        assert_eq!(balloon_event(&none), TrayEvent::Open);
+    }
+
+    #[test]
+    fn tooltip_formats_all_states_within_win32_limit() {
+        assert_eq!(format_tooltip(0, 0, AfterAction::None, None), "Sluice");
+        assert_eq!(
+            format_tooltip(0, 1024 * 1024, AfterAction::None, None),
+            "Sluice"
+        );
+
+        let active_no_speed = format_tooltip(2, 0, AfterAction::None, None);
+        assert!(
+            active_no_speed.starts_with("Sluice · ")
+                && active_no_speed.contains('2')
+                && !active_no_speed.contains("/s"),
+            "{active_no_speed}"
+        );
+
+        let kb = format_tooltip(1, 512 * 1024, AfterAction::None, None);
+        assert!(kb.contains("512 KB/s") && kb.contains('1'), "{kb}");
+
+        let tiny = format_tooltip(1, 100, AfterAction::None, None);
+        assert!(tiny.contains("1 KB/s"), "{tiny}");
+
+        // Boundary rounding promotes cleanly instead of showing "1024 KB/s" or "1024.0 MB/s".
+        assert_eq!(format_speed(1023 * 1024 + 900), "1.0 MB/s");
+        assert_eq!(format_speed(1_073_700_000), "1.0 GB/s");
+
+        let stored = Mutex::new("Sluice".to_string());
+        assert!(!update_stored_tip(&stored, "Sluice"));
+        assert!(update_stored_tip(&stored, "Sluice · 1 active"));
+        assert!(!update_stored_tip(&stored, "Sluice · 1 active"));
+        assert_eq!(*stored.lock().unwrap(), "Sluice · 1 active");
+
+        let mb = format_tooltip(3, 5 * 1024 * 1024 / 2, AfterAction::Sleep, None);
+        assert!(mb.contains("2.5 MB/s") && mb.contains('3'), "{mb}");
+        assert!(
+            mb.contains("睡眠") || mb.contains("Sleep when done"),
+            "{mb}"
+        );
+
+        let gb = format_tooltip(12, 2 * 1024 * 1024 * 1024, AfterAction::Shutdown, Some(45));
+        assert!(gb.contains("2.0 GB/s") && gb.contains("12"), "{gb}");
+        assert!(
+            gb.contains("45 秒后关机") || gb.contains("Shut down in 45 s"),
+            "{gb}"
+        );
+
+        let sleep_countdown = format_tooltip(0, 0, AfterAction::Sleep, Some(9));
+        assert!(
+            sleep_countdown.contains("9 秒后睡眠") || sleep_countdown.contains("Sleep in 9 s"),
+            "{sleep_countdown}"
+        );
+
+        let shutdown_armed = format_tooltip(0, 0, AfterAction::Shutdown, None);
+        assert!(
+            shutdown_armed.contains("完成后关机") || shutdown_armed.contains("Shut down when done"),
+            "{shutdown_armed}"
+        );
+
+        for tip in [
+            active_no_speed,
+            kb,
+            tiny,
+            mb,
+            gb,
+            sleep_countdown,
+            shutdown_armed,
+        ] {
+            let mut buf = [0u16; 128];
+            copy_wide(&mut buf, &tip);
+            let units = tip.encode_utf16().count();
+            assert!(units < buf.len(), "tooltip too long ({units}): {tip}");
+        }
     }
 
     fn send(hwnd: HWND, msg: u32, wparam: WPARAM) -> LRESULT {
@@ -852,6 +1043,8 @@ mod tests {
             capture: Arc::new(Mutex::new(CaptureMode::Ask)),
             limit: Arc::new(Mutex::new(Limit::of(&Settings::default()))),
             after: Arc::new(Mutex::new(AfterAction::None)),
+            tip: Arc::new(Mutex::new("Sluice".to_string())),
+            balloon_task: Arc::new(Mutex::new(None)),
             taskbar_created: AtomicU32::new(0),
             menu_open: AtomicBool::new(false),
         };
@@ -870,6 +1063,41 @@ mod tests {
         unsafe {
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn tray_window_routes_balloon_click_to_focused_task_and_icon_click_to_open() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let balloon_task = Arc::new(Mutex::new(Some(TaskId(99))));
+        let mut shared = TrayShared {
+            cb: Arc::new(move |event| seen_cb.lock().unwrap().push(event)),
+            saved: Arc::default(),
+            capture: Arc::new(Mutex::new(CaptureMode::Ask)),
+            limit: Arc::new(Mutex::new(Limit::of(&Settings::default()))),
+            after: Arc::new(Mutex::new(AfterAction::None)),
+            tip: Arc::new(Mutex::new("Sluice".to_string())),
+            balloon_task: Arc::clone(&balloon_task),
+            taskbar_created: AtomicU32::new(0),
+            menu_open: AtomicBool::new(false),
+        };
+        let hwnd = create_window(&mut shared);
+        assert!(!hwnd.is_null());
+        // SAFETY: window belongs to this thread and is alive.
+        unsafe {
+            SendMessageW(hwnd, WM_TRAY, 0, NIN_SELECT as LPARAM);
+            SendMessageW(hwnd, WM_TRAY, 0, NIN_BALLOONUSERCLICK as LPARAM);
+            SendMessageW(hwnd, WM_TRAY, 0, NIN_BALLOONUSERCLICK as LPARAM);
+            DestroyWindow(hwnd);
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                TrayEvent::Open,
+                TrayEvent::OpenTask(TaskId(99)),
+                TrayEvent::Open,
+            ]
+        );
     }
 
     #[test]

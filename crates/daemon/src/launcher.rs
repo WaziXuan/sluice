@@ -42,6 +42,11 @@ impl WindowLauncher {
         self.launch(&[], None);
     }
 
+    /// Opens the main window and focuses `id`: `sluice-window.exe --focus <id>`.
+    pub fn show_task(&self, id: TaskId) {
+        self.launch(&["--focus".to_string(), id.to_string()], None);
+    }
+
     /// Opens the confirm window for `id`: `sluice-window.exe --confirm <id>`.
     pub fn confirm(&self, id: TaskId) {
         if self.claim(id, usize::MAX) {
@@ -234,5 +239,21 @@ mod tests {
         launcher.show();
         let text = fs::read_to_string(dir.path().join("logs").join("sluice.log")).expect("read");
         assert!(text.contains("cannot start nope.exe"), "{text}");
+    }
+
+    #[test]
+    fn show_task_respects_disabled_and_reports_missing_program() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = Arc::new(Log::open(dir.path().join("logs")).expect("log"));
+        let disabled = WindowLauncher::new(Some(dir.path().join("nope.exe")), true, log.clone());
+        disabled.show_task(TaskId(7));
+        let log_path = dir.path().join("logs").join("sluice.log");
+        assert!(!log_path.exists());
+
+        let enabled = WindowLauncher::new(Some(dir.path().join("nope.exe")), false, log);
+        enabled.show_task(TaskId(7));
+        let text = fs::read_to_string(log_path).expect("read");
+        assert!(text.contains("cannot start nope.exe"), "{text}");
+        assert!(!enabled.is_open(TaskId(7)));
     }
 }

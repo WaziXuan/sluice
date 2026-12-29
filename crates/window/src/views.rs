@@ -84,7 +84,7 @@ impl App {
         } else {
             Frame::new()
         };
-        egui::CentralPanel::default()
+        let central = egui::CentralPanel::default()
             .frame(sheet.fill(bg()))
             .show(ui, |ui| {
                 if self.view == View::List {
@@ -108,6 +108,18 @@ impl App {
         self.relink_dialog(&ctx);
         self.delete_dialog(&ctx);
         self.toasts_ui(&ctx);
+        let adding_busy = self.new_panel.as_ref().is_some_and(|p| p.adding.is_some());
+        if self.confirm_delete.is_none() && self.relink.is_none() && !adding_busy {
+            let hovered = ctx.input(|i| i.raw.hovered_files.clone());
+            if !hovered.is_empty() {
+                crate::drop_in::paint_hover_overlay(
+                    &ctx,
+                    central.response.rect,
+                    self.lang,
+                    &hovered,
+                );
+            }
+        }
     }
 
     // ------------------------------------------------------------ sidebar
@@ -279,7 +291,7 @@ impl App {
     }
 
     /// Speed of everything together. Says whether it was clicked.
-    fn traffic(&self, ui: &mut Ui) -> bool {
+    fn traffic(&mut self, ui: &mut Ui) -> bool {
         let lang = self.lang;
         let running = self
             .shown()
@@ -365,11 +377,67 @@ impl App {
             );
             resp
         };
-        feel(ui, Feel::Tile, paint)
+        let resp = feel(ui, Feel::Tile, paint)
             .0
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(lang.t("查看未完成的任务", "Show unfinished downloads"))
-            .clicked()
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let ctx = ui.ctx().clone();
+        let (limit_on, limit_bytes) = self.speed_limit_toggle_state();
+        let current_after = self.around.map(|a| a.after.action).unwrap_or_default();
+        let (mut toggle_limit, mut menu_act, mut new_after) = (false, None, None);
+        egui::Popup::context_menu(&resp).show(|ui| {
+            menu_space(ui);
+            ui.set_max_width(220.0);
+            let tick = |on: bool| if on { I_CHECK } else { '\0' };
+            let limit_label = format!("{} ({})", lang.speed_limit(), fmt::fmt_speed(limit_bytes));
+            if menu_item(ui, tick(limit_on), &limit_label).clicked() {
+                toggle_limit = true;
+                ui.close();
+            }
+            menu_line(ui);
+            if menu_item(ui, I_PLAY, lang.act_resume_all()).clicked() {
+                menu_act = Some(Act::Resume(self.every(model::can_resume)));
+                ui.close();
+            }
+            if menu_item(ui, I_PAUSE, lang.act_pause_all()).clicked() {
+                menu_act = Some(Act::Pause(self.every(model::can_pause)));
+                ui.close();
+            }
+            menu_line(ui);
+            for (action, label) in [
+                (
+                    sluice_core::protocol::AfterAction::None,
+                    lang.t("完成后无动作", "Do nothing when done"),
+                ),
+                (
+                    sluice_core::protocol::AfterAction::Sleep,
+                    lang.after_sleep_short(),
+                ),
+                (
+                    sluice_core::protocol::AfterAction::Shutdown,
+                    lang.after_shutdown_short(),
+                ),
+            ] {
+                if menu_item(ui, tick(current_after == action), label).clicked() {
+                    new_after = Some(action);
+                    ui.close();
+                }
+            }
+        });
+        if toggle_limit {
+            self.toggle_speed_limit();
+        }
+        if let Some(act) = menu_act {
+            self.act(&ctx, act);
+        }
+        if let Some(action) = new_after {
+            self.set_after_action(action);
+        }
+        let resp = if egui::Popup::is_any_open(&ctx) {
+            resp
+        } else {
+            resp.on_hover_text(lang.t("查看未完成的任务", "Show unfinished downloads"))
+        };
+        resp.clicked()
     }
 
     // ------------------------------------------------------------ the list
@@ -1247,24 +1315,51 @@ impl App {
             });
         } else {
             let size = vec2(ui.available_width(), 8.0);
-            let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
+            let (bar, bar_resp) = ui.allocate_exact_size(size, Sense::hover());
             paint_pieces(ui.painter(), bar, t);
+            if !t.pieces.is_empty() {
+                let (done, all) = t
+                    .pieces_done
+                    .map(|(d, a)| (d as usize, a as usize))
+                    .unwrap_or_else(|| {
+                        let completed = t
+                            .pieces
+                            .iter()
+                            .filter(|p| {
+                                let len = p.end.saturating_sub(p.start);
+                                len > 0 && p.done >= len
+                            })
+                            .count();
+                        (completed, t.pieces.len())
+                    });
+                let active = t.pieces.iter().filter(|p| p.active).count();
+                let summary = match lang {
+                    Lang::Zh => format!("{done}/{all} 个分段已完成 · {active} 个活跃连接"),
+                    Lang::En => format!("{done}/{all} segments done · {active} active"),
+                };
+                bar_resp.on_hover_text(summary);
+            }
             ui.add_space(8.0);
             fact(ui, label_w, lang.connections(), |ui| self.tune(ui, t));
         }
         let dir = t.dir.display().to_string();
-        let copy = Act::CopyLinks(vec![t.id]);
         let lines = [
-            (lang.link(), &t.url, I_COPY, lang.act_copy_link(), copy),
+            (
+                lang.link(),
+                &t.url,
+                true,
+                lang.act_copy_link(),
+                Act::CopyLinks(vec![t.id]),
+            ),
             (
                 lang.saved_to(),
                 &dir,
-                I_FOLDER,
+                false,
                 lang.act_open_folder(),
                 Act::OpenFolder(t.id),
             ),
         ];
-        for (label, value, icon, tip, act) in lines {
+        for (label, value, is_copy, tip, act) in lines {
             fact(ui, label_w, label, |ui| {
                 // The button stands right behind the text and keeps its room when that is long.
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1276,7 +1371,13 @@ impl App {
                 if elided {
                     resp.on_hover_text(value);
                 }
-                if icon_button(ui, icon, tip).clicked() {
+                let clicked = if is_copy {
+                    copy_icon_button(ui, ("detail-link", t.id.0), tip, lang.t("已复制", "Copied"))
+                        .clicked()
+                } else {
+                    icon_button(ui, I_FOLDER, tip).clicked()
+                };
+                if clicked {
                     acts.push(act);
                 }
             });
@@ -1320,52 +1421,107 @@ impl App {
             View::List => self.details_height,
             View::Settings | View::Plugins => 0.0,
         };
-        let (mut undo, mut close, mut held) = (None, None, false);
+        let (mut undo, mut close, mut held, mut has_finite_undo) = (None, None, false, false);
         let area = egui::Area::new(Id::new("toasts"))
             .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -20.0 - above))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 for i in self.notes_shown() {
                     let toast = &self.toasts[i];
+                    let enter = toast_entrance(ctx, toast.id);
+                    let alpha = 0.25 + 0.75 * enter;
+                    let dy = 4.0 * (1.0 - enter);
+                    let layer = ui.layer_id();
+                    let from = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                     let frame = Frame::new()
                         .fill(popup())
                         .stroke(Stroke::new(1.0, border_strong()))
                         .corner_radius(8)
                         .inner_margin(Margin::symmetric(14, 10))
                         .shadow(shadow(6, 18, 36, 110));
-                    frame.show(ui, |ui| {
-                        ui.set_max_width(440.0);
-                        ui.horizontal(|ui| {
-                            let icon = match toast.tone {
-                                Tone::Red | Tone::Yellow => I_WARN,
-                                Tone::Gray => I_INFO,
-                                _ => I_CHECK,
-                            };
-                            ui.label(ico(icon, 17.0, toast.tone.solid()));
-                            ui.add(egui::Label::new(txt(&toast.text, 13.0, text())).wrap());
-                            if toast.undo.is_some() {
-                                let r = button(ui, self.lang.act_undo()).on_hover_text("Ctrl+Z");
-                                held |= r.has_focus();
-                                if r.clicked() {
-                                    undo = Some(i);
+                    ui.scope(|ui| {
+                        if alpha < 1.0 {
+                            ui.multiply_opacity(alpha);
+                        }
+                        let shown = frame.show(ui, |ui| {
+                            ui.set_max_width(440.0);
+                            ui.horizontal(|ui| {
+                                let icon = match toast.tone {
+                                    Tone::Red | Tone::Yellow => I_WARN,
+                                    Tone::Gray => I_INFO,
+                                    _ => I_CHECK,
+                                };
+                                ui.label(ico(icon, 17.0, toast.tone.solid()));
+                                ui.add(egui::Label::new(txt(&toast.text, 13.0, text())).wrap());
+                                if toast.undo.is_some() {
+                                    let r =
+                                        button(ui, self.lang.act_undo()).on_hover_text("Ctrl+Z");
+                                    held |= r.has_focus();
+                                    if r.clicked() {
+                                        undo = Some(i);
+                                    }
                                 }
-                            }
-                            let tip = self.lang.t("关闭", "Dismiss");
-                            if icon_button(ui, I_CLOSE, tip).clicked() {
-                                close = Some(i);
-                            }
+                                let tip = self.lang.t("关闭", "Dismiss");
+                                if icon_button(ui, I_CLOSE, tip).clicked() {
+                                    close = Some(i);
+                                }
+                            });
                         });
+                        if toast.undo.is_some() && toast.until.is_finite() {
+                            has_finite_undo = true;
+                            let frac = ((toast.until - self.now) / 10.0).clamp(0.0, 1.0) as f32;
+                            if frac > 0.0 {
+                                let rect = shown.response.rect;
+                                let track_x = rect.x_range().shrink(6.0);
+                                let full_w = (track_x.max - track_x.min).max(0.0);
+                                let bar = Rect::from_min_size(
+                                    egui::pos2(track_x.min, rect.bottom() - 3.0),
+                                    vec2(full_w * frac, 2.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(bar, 1, accent().gamma_multiply(0.45));
+                            }
+                        }
                     });
+                    let to = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                    if dy > 0.0 {
+                        let xform = egui::emath::TSTransform::from_translation(vec2(0.0, dy));
+                        ctx.graphics_mut(|g| {
+                            g.entry(layer).transform_range(from, to, xform);
+                        });
+                    }
                     ui.add_space(8.0);
                 }
             });
         self.toast_hover = area.response.contains_pointer() || held;
+        if has_finite_undo && !self.toast_hover {
+            crate::app::wake(ctx, 0.05);
+        }
         if let Some(i) = undo {
             self.undo(i);
         } else if let Some(i) = close {
             self.drop_toast(i);
         }
     }
+}
+
+/// Entrance progress (0..=1) for a toast card over ~110ms when animations are enabled.
+fn toast_entrance(ctx: &egui::Context, toast_id: u64) -> f32 {
+    if !motion::on() {
+        return 1.0;
+    }
+    let dur = motion::secs(0.11);
+    if dur <= 0.0 {
+        return 1.0;
+    }
+    let key = Id::new(("toast-enter", toast_id));
+    let now = ctx.input(|i| i.time);
+    let start = ctx.data_mut(|d| *d.get_temp_mut_or(key, now));
+    let t = (((now - start) as f32) / dur).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    1.0 - (1.0 - t).powi(3)
 }
 
 /// A line that is exactly this high, whatever is in it.
@@ -2003,7 +2159,7 @@ fn task_menu(
     }
     if one {
         let act = Act::OpenFolder(t.id);
-        item(ui, I_FOLDER, lang.act_open_folder(), "", act);
+        item(ui, I_FOLDER, lang.act_open_folder(), "Ctrl+Enter", act);
         let act = Act::CopyLinks(vec![t.id]);
         item(ui, I_COPY, lang.act_copy_link(), "Ctrl+C", act);
         if stopped && !dead {
@@ -2220,13 +2376,9 @@ mod tests {
             let options = crate::app::Options {
                 mode: crate::app::Mode::Main,
                 play: Some(String::new()),
-                live: false,
-                shot: None,
                 theme: Some("dark".into()),
-                size: None,
                 lang: Some("en".into()),
-                updated: None,
-                saved: None,
+                ..Default::default()
             };
             let cc = eframe::CreationContext::_new_kittest(ctx.clone());
             let mut app = App::new(&cc, options);

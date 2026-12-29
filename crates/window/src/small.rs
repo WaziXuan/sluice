@@ -9,7 +9,7 @@ use sluice_core::protocol::{AfterAction, Command};
 use sluice_core::{CaptureMode, TaskKind, TaskState, TaskView};
 
 use crate::app::{App, Intent, Mode, Small};
-use crate::dialogs::{buttons, variant_menu};
+use crate::dialogs::{buttons, cached_free_disk, low_disk_note, variant_menu};
 use crate::fmt;
 use crate::i18n::Lang;
 use crate::model::{self, RecoveryStep, Status};
@@ -35,7 +35,7 @@ const FOOT: Margin = Margin {
 pub const CONFIRM_SIZE: [f32; 2] = [520.0, 224.0];
 pub const PROGRESS_SIZE: [f32; 2] = [460.0, 184.0];
 pub const DONE_SIZE: [f32; 2] = [460.0, 128.0];
-pub const AFTER_ALL_SIZE: [f32; 2] = [460.0, 136.0];
+pub const AFTER_ALL_SIZE: [f32; 2] = [460.0, 145.0];
 /// All buttons fit into this width in both languages.
 pub const MIN_SIZE: [f32; 2] = [440.0, 120.0];
 
@@ -197,6 +197,13 @@ fn enter(ui: &mut Ui) -> bool {
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
 }
 
+/// Ctrl+Enter opens the containing folder, except where a non-default button holds focus.
+fn ctrl_enter(ui: &mut Ui) -> bool {
+    let at = ui.memory(|m| m.focused());
+    at.is_none_or(|id| id == Id::new(NAME_ID))
+        && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))
+}
+
 fn esc(ui: &mut Ui) -> bool {
     // A menu that is open closes with it, and nothing else.
     !egui::Popup::is_any_open(ui.ctx())
@@ -265,6 +272,7 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let lang = self.lang;
+        let demo = self.demo;
         let now = ui.input(|i| i.time);
         let Some(mut s) = self.small.take() else {
             return;
@@ -344,6 +352,14 @@ impl App {
                         s.always = !s.always;
                     }
                 });
+                if !demo {
+                    let target_dir = s.dir.as_deref().unwrap_or(&task.dir);
+                    if let Some(warn) = task.total.filter(|t| *t > 0).and_then(|total| {
+                        low_disk_note(lang, Some(total), cached_free_disk(&ctx, target_dir, now))
+                    }) {
+                        trouble(ui, I_WARN, Tone::Yellow, &warn);
+                    }
+                }
                 if let Some(e) = &s.error {
                     trouble(ui, I_FAILED, Tone::Red, e);
                 }
@@ -646,7 +662,8 @@ impl App {
         };
         let task = s.task.clone().expect("checked by small_notice");
         let ripe = buttons_ripe(&mut s, now, u8::MAX);
-        let (mut open, mut folder, mut close, mut drag) = (enter(ui), false, esc(ui), false);
+        let (mut open, mut folder, mut close, mut drag) =
+            (enter(ui), ctrl_enter(ui), esc(ui), false);
         let height = small_frame(
             ui,
             |ui| {
@@ -662,8 +679,12 @@ impl App {
                         paint_tabular(ui.painter(), at, left, &text, plain(12.0), text3());
                     }
                     buttons(ui, |ui| {
-                        open |= primary_ico_button(ui, I_OPEN, lang.act_open()).clicked();
-                        folder = ico_button(ui, I_FOLDER, lang.act_open_folder()).clicked();
+                        open |= primary_ico_button(ui, I_OPEN, lang.act_open())
+                            .on_hover_text("Enter")
+                            .clicked();
+                        folder |= ico_button(ui, I_FOLDER, lang.act_open_folder())
+                            .on_hover_text("Ctrl+Enter")
+                            .clicked();
                         close |= button(ui, lang.act_close()).clicked();
                     });
                 });
@@ -695,6 +716,7 @@ impl App {
         } else if open && !(file.exists() && crate::win::shell_open(&file)) {
             s.error = Some(lang.err_open().to_string());
         } else if folder {
+            #[cfg(not(test))]
             if file.exists() {
                 crate::win::show_in_folder(&file);
             } else {
@@ -711,33 +733,65 @@ impl App {
 
     pub fn after_all_ui(&mut self, ui: &mut Ui) {
         let lang = self.lang;
+        let now = ui.input(|i| i.time);
+        let Some(mut s) = self.small.take() else {
+            return;
+        };
         let after = self.around.map(|a| a.after).unwrap_or_default();
-        let error = self.small.as_ref().and_then(|s| s.error.clone());
+        let error = s.error.clone();
+        // Guard `run_now` against stray clicks/keys on popup or mode transitions.
+        let opened = *s.opened.get_or_insert(now);
+        if !ui.input(|i| i.key_down(Key::Enter)) {
+            s.keys_count = true;
+        }
+        let ripe = buttons_ripe(&mut s, now, u8::from(after.action != AfterAction::None));
+        if let Some((_, since)) = s.buttons {
+            let left = BUTTONS_RIPE - (now - since);
+            if left > 0.0 {
+                crate::app::wake(ui.ctx(), left);
+            }
+        }
+        let open_left = BUTTONS_RIPE - (now - opened);
+        if open_left > 0.0 {
+            crate::app::wake(ui.ctx(), open_left);
+        }
+        let settled = open_left <= 0.0 && s.keys_count;
+        let busy = s.waiting > 0 || s.closing;
+        let slow = slow(ui.ctx(), &s, now);
+        let run_allowed = ripe && settled && !busy;
         let (mut run_now, mut cancel) = (false, false);
+        let (icon, tone) = match after.action {
+            AfterAction::Shutdown => (I_WARN, Tone::Red),
+            _ => (I_CLOCK, Tone::Accent),
+        };
         let height = small_frame(
             ui,
             |ui| {
-                buttons(ui, |ui| {
-                    let act_label = match after.action {
-                        AfterAction::Shutdown => lang.act_shutdown_now(),
-                        _ => lang.act_sleep_now(),
-                    };
-                    if after.action != AfterAction::None {
-                        run_now = match after.action {
-                            AfterAction::Shutdown => danger_button(ui, act_label).clicked(),
-                            _ => primary_button(ui, act_label).clicked(),
-                        };
+                ui.horizontal(|ui| {
+                    if slow {
+                        busy_mark(ui);
                     }
-                    cancel = button(ui, lang.act_cancel()).clicked();
+                    buttons(ui, |ui| {
+                        let act_label = match after.action {
+                            AfterAction::Shutdown => lang.act_shutdown_now(),
+                            _ => lang.act_sleep_now(),
+                        };
+                        if after.action != AfterAction::None {
+                            ui.add_enabled_ui(!slow, |ui| {
+                                run_now = match after.action {
+                                    AfterAction::Shutdown => danger_button(ui, act_label).clicked(),
+                                    _ => primary_button(ui, act_label).clicked(),
+                                };
+                            });
+                        }
+                        cancel = button(ui, lang.act_cancel()).clicked();
+                    });
                 });
             },
             |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    let (icon, tone) = match after.action {
-                        AfterAction::Shutdown => (I_WARN, Tone::Red),
-                        _ => (I_CLOCK, Tone::Accent),
-                    };
                     ui.label(ico(icon, 24.0, tone.solid()));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
@@ -761,22 +815,43 @@ impl App {
                         }
                     });
                 });
+                if let Some(secs) = after.countdown_secs
+                    && after.action != AfterAction::None
+                {
+                    ui.add_space(12.0);
+                    let bar = vec2(ui.available_width(), 6.0);
+                    let (bar_rect, _) = ui.allocate_exact_size(bar, Sense::hover());
+                    let fraction = (f32::from(secs) / 60.0).clamp(0.0, 1.0);
+                    progress_bar(ui.painter(), bar_rect, fraction, tone.solid());
+                }
                 if let Some(e) = &error {
                     ui.add_space(8.0);
                     trouble(ui, I_FAILED, Tone::Red, e);
                 }
             },
         );
+        let closing = s.closing;
+        self.small = Some(s);
         self.fit(ui.ctx(), height);
+        // Cancelling sleep/shutdown is never gated on `ripe`/`settled` and always overrides `run_now`.
         if esc(ui) {
             cancel = true;
         }
-        if cancel {
-            self.set_after_action(AfterAction::None);
-            self.close_small();
-        } else if run_now {
-            self.run_after_action_now();
-            self.close_small();
+        if cancel && !closing {
+            if let Some(around) = &mut self.around {
+                around.after = sluice_core::protocol::AfterStatus {
+                    action: AfterAction::None,
+                    countdown_secs: None,
+                };
+            }
+            self.small_requests(
+                vec![Command::SetAfterAction {
+                    action: AfterAction::None,
+                }],
+                lang.err_after(),
+            );
+        } else if run_now && run_allowed {
+            self.small_requests(vec![Command::RunAfterActionNow], lang.err_after());
         }
     }
 }
@@ -863,12 +938,14 @@ fn bits(all: &[bool]) -> u8 {
     all.iter().fold(0, |bits, on| bits << 1 | u8::from(*on))
 }
 
+/// Seconds that newly appeared or changed buttons ignore stray clicks.
+const BUTTONS_RIPE: f64 = 0.4;
+
 /// Whether the buttons have been there long enough to be meant by a click. They change by
 /// themselves when a download ends or fails, maybe just under a finger that wants another.
 fn buttons_ripe(s: &mut Small, now: f64, set: u8) -> bool {
-    const MOMENT: f64 = 0.4;
     match s.buttons {
-        Some((old, since)) if old == set => now - since >= MOMENT,
+        Some((old, since)) if old == set => now - since >= BUTTONS_RIPE,
         Some(_) => {
             s.buttons = Some((set, now));
             false

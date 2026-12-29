@@ -80,6 +80,7 @@ mod imp {
         E_OUTOFMEMORY, GlobalFree, HWND, LPARAM, LRESULT, OLE_E_ADVISENOTSUPPORTED,
         RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
     };
+    use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     use windows_sys::Win32::System::Com::{
         DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
     };
@@ -94,7 +95,9 @@ mod imp {
         DefSubclassProc, RemoveWindowSubclass, SHCreateStdEnumFmtEtc, SHDoDragDrop,
         SetWindowSubclass,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_NCDESTROY};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WM_APP, WM_NCDESTROY, WM_NULL,
+    };
     use windows_sys::core::{GUID, HRESULT, IID_IUnknown};
 
     use super::{DragError, hdrop_bytes};
@@ -423,6 +426,7 @@ mod imp {
     thread_local! {
         static SCHEDULED: RefCell<Option<PendingDrag>> = const { RefCell::new(None) };
         static SUBCLASSED: RefCell<isize> = const { RefCell::new(0) };
+        static MAIN_CTX: RefCell<Option<egui::Context>> = const { RefCell::new(None) };
     }
 
     fn last_error() -> &'static Mutex<Option<DragError>> {
@@ -432,6 +436,35 @@ mod imp {
 
     pub fn take_last_error() -> Option<DragError> {
         last_error().lock().ok()?.take()
+    }
+
+    fn ensure_subclass(hwnd: HWND) -> bool {
+        let raw = hwnd as isize;
+        SUBCLASSED.with(|cur| {
+            if *cur.borrow() == raw {
+                return true;
+            }
+            // SAFETY: `hwnd` is this thread's own window; `subclass_proc` forwards all
+            // unrelated messages via `DefSubclassProc`.
+            let ok = unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0) } != 0;
+            if ok {
+                *cur.borrow_mut() = raw;
+            }
+            ok
+        })
+    }
+
+    /// Install the main window subclass on startup so cross-instance `Sluice.FocusTask`
+    /// messages are received from frame 1.
+    pub fn install_for_main_window(ctx: egui::Context) {
+        let Some(hwnd) = crate::win::own_window() else {
+            return;
+        };
+        if ensure_subclass(hwnd) {
+            MAIN_CTX.with(|slot| {
+                *slot.borrow_mut() = Some(ctx);
+            });
+        }
     }
 
     unsafe extern "system" fn subclass_proc(
@@ -444,6 +477,9 @@ mod imp {
     ) -> LRESULT {
         if msg == WM_NCDESTROY {
             SCHEDULED.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            MAIN_CTX.with(|slot| {
                 slot.borrow_mut().take();
             });
             SUBCLASSED.with(|cur| {
@@ -469,6 +505,23 @@ mod imp {
             }
             return 0;
         }
+        let focus_msg = crate::win::focus_task_msg();
+        if focus_msg != 0 && msg == focus_msg {
+            let id = crate::win::decode_focus_params(wparam, lparam);
+            crate::win::set_focused_task(id);
+            // SAFETY: `hwnd` is this window's handle; invalidating and posting WM_NULL wakes
+            // the event loop so `App::logic` reveals the focused task immediately.
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
+            MAIN_CTX.with(|slot| {
+                if let Some(ctx) = slot.borrow().as_ref() {
+                    ctx.request_repaint();
+                }
+            });
+            return 0;
+        }
         // SAFETY: forwards all other messages to the default subclass chain.
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
@@ -479,20 +532,7 @@ mod imp {
         let Some(hwnd) = crate::win::own_window() else {
             return;
         };
-        let raw = hwnd as isize;
-        let installed = SUBCLASSED.with(|cur| {
-            if *cur.borrow() == raw {
-                return true;
-            }
-            // SAFETY: `hwnd` is this thread's own window; `subclass_proc` forwards all
-            // unrelated messages via `DefSubclassProc`.
-            let ok = unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0) } != 0;
-            if ok {
-                *cur.borrow_mut() = raw;
-            }
-            ok
-        });
-        if !installed {
+        if !ensure_subclass(hwnd) {
             if let Ok(mut slot) = last_error().lock() {
                 *slot = Some(DragError::Failed(-1));
             }
@@ -636,13 +676,16 @@ mod imp {
 #[allow(unused_imports)]
 pub use imp::start_drag;
 #[cfg(windows)]
-pub use imp::{schedule_drag, take_last_error};
+pub use imp::{install_for_main_window, schedule_drag, take_last_error};
 
 #[cfg(not(windows))]
 #[allow(dead_code)]
 pub fn start_drag(_paths: &[PathBuf]) -> Result<bool, DragError> {
     Err(DragError::NoWindow)
 }
+
+#[cfg(not(windows))]
+pub fn install_for_main_window(_ctx: eframe::egui::Context) {}
 
 #[cfg(not(windows))]
 pub fn schedule_drag(_paths: Vec<PathBuf>, _ctx: eframe::egui::Context) {}

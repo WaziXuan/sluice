@@ -119,6 +119,7 @@ class FakeElement {
     this._textContent = '';
     this.shadowRoot = null;
     this._closedShadow = null;
+    this._listeners = new Map();
   }
   get textContent() {
     if (this.children.length === 0) return this._textContent;
@@ -130,6 +131,28 @@ class FakeElement {
   }
   setAttribute(k, v) { this.attributes.set(k, String(v)); }
   getAttribute(k) { return this.attributes.get(k) ?? null; }
+  removeAttribute(k) { this.attributes.delete(k); }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const list = this._listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+  dispatch(type, extra = {}) {
+    let stopped = false;
+    const event = {
+      type,
+      target: this,
+      stopPropagation() { stopped = true; },
+      ...extra,
+    };
+    for (const fn of [...(this._listeners.get(type) || [])]) fn(event);
+    return { event, stopped };
+  }
   appendChild(child) {
     if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
@@ -250,13 +273,23 @@ function makeContentHarness({ messages = enMessages } = {}) {
       const h = this.host();
       return h ? h._closedShadow : null;
     },
+    card() {
+      const s = this.shadow();
+      return s ? s.querySelectorAll((el) => el.className === 'sf-card')[0] || null : null;
+    },
     advance(ms) {
-      now += ms;
-      const due = [...timers.entries()].filter(([, t]) => t.at <= now).sort((a, b) => a[1].at - b[1].at);
-      for (const [id, t] of due) {
+      const target = now + ms;
+      while (true) {
+        const due = [...timers.entries()]
+          .filter(([, t]) => t.at <= target)
+          .sort((a, b) => a[1].at - b[1].at || a[0] - b[0]);
+        if (!due.length) break;
+        const [id, t] = due[0];
         timers.delete(id);
+        now = t.at;
         t.fn();
       }
+      now = target;
     },
     activeTimers: () => timers.size,
   };
@@ -616,8 +649,8 @@ test('content card uses closed shadow root, click-through, no focus APIs, no con
   // Honest desktop note present when desktopMayShow is true
   assert.ok(shadow.textContent.includes(enMessages.feedbackDesktopMayShow.message));
 
-  // Auto-dismiss after ~3s and clean timer
-  ui.advance(3100);
+  // Auto-dismiss after ~3s + 140ms exit choreography and clean timer
+  ui.advance(3200);
   assert.equal(host.hidden, true);
   assert.equal(ui.activeTimers(), 0);
 });
@@ -783,7 +816,7 @@ test('review: screen reader announces a new download after the previous card hid
   ui.emit({ type: 'feedbackNotice', correlation: 'c-sr-1', rev: 1, count: 1, outcome: 'accepted', title: 'Added to Sluice', name: 'a.zip', ttlMs: 3000 });
   const live = ui.shadow().querySelectorAll((el) => el.getAttribute('aria-live') === 'polite')[0];
   assert.ok(live.textContent.includes('Added to Sluice'));
-  ui.advance(3100);
+  ui.advance(3200);
   assert.equal(live.textContent, '');
 
   // Same outcome, title and count after auto-dismiss must re-announce.
@@ -1038,7 +1071,7 @@ test('r2: SW restart with lost dedupe state never double-shows or re-shows finis
   assert.equal(ui.host().hidden, false);
 
   // Card auto-hides after task finished.
-  ui.advance(3100);
+  ui.advance(3200);
   assert.equal(ui.host().hidden, true);
 
   // SW restarts with session storage WIPED (dedupe state lost!).
@@ -1267,4 +1300,149 @@ test('r3: silent awaiting queues global awaiting badge without page card', async
   assert.equal(awBadges.length, 1);
   assert.equal(awBadges[0].tabId, -1);
   assert.equal(awBadges[0].text, '1');
+});
+
+// --- 0.3.8 Dynamic Island choreography, hover-hold & click-to-dismiss --------
+
+test('0.3.8: hover-to-pause holds card under pointer/mouse and resumes after 1200ms or remaining TTL', () => {
+  for (const [enterEv, leaveEv] of [['pointerenter', 'pointerleave'], ['mouseenter', 'mouseleave']]) {
+    const ui = makeContentHarness();
+    ui.emit({
+      type: 'feedbackNotice',
+      correlation: `c-hover-${enterEv}`,
+      rev: 1,
+      outcome: 'accepted',
+      title: 'Added to Sluice',
+      name: 'clip.mp4',
+      ttlMs: 3000,
+    });
+    const host = ui.host();
+    const card = ui.card();
+    assert.ok(host && card);
+
+    // Advance 2500ms (500ms remaining < 1200ms), then hover for 8 seconds.
+    ui.advance(2500);
+    card.dispatch(enterEv);
+    // Double-dispatching both pointerenter + mouseenter is idempotent.
+    card.dispatch(enterEv === 'pointerenter' ? 'mouseenter' : 'pointerenter');
+    assert.equal(ui.activeTimers(), 0, 'hide timer paused while hovered');
+
+    ui.advance(8000);
+    assert.equal(host.hidden, false, 'card never vanishes while hovered');
+    assert.equal(card.getAttribute('data-leaving'), null);
+
+    // Leaving schedules 1200ms calm linger + 140ms exit transition.
+    card.dispatch(leaveEv);
+    card.dispatch(leaveEv === 'pointerleave' ? 'mouseleave' : 'pointerleave');
+    ui.advance(1199);
+    assert.equal(host.hidden, false);
+    assert.equal(card.getAttribute('data-leaving'), null);
+
+    ui.advance(2); // t = 1201ms after leave -> entering 140ms exit choreography
+    assert.equal(host.hidden, false);
+    assert.equal(card.getAttribute('data-leaving'), '1');
+
+    ui.advance(145);
+    assert.equal(host.hidden, true);
+    assert.equal(card.getAttribute('data-leaving'), null);
+    assert.equal(ui.activeTimers(), 0);
+  }
+
+  // When remaining TTL is longer than 1200ms, leave preserves remaining TTL.
+  const uiLong = makeContentHarness();
+  uiLong.emit({
+    type: 'feedbackNotice',
+    correlation: 'c-hover-long',
+    rev: 1,
+    outcome: 'accepted',
+    title: 'Added to Sluice',
+    ttlMs: 6000,
+  });
+  uiLong.advance(1000); // 5000ms remaining
+  uiLong.card().dispatch('pointerenter');
+  uiLong.advance(400);
+  uiLong.card().dispatch('pointerleave');
+  uiLong.advance(4900);
+  assert.equal(uiLong.host().hidden, false, 'longer remaining TTL (5000ms) preserved on leave');
+  assert.equal(uiLong.card().getAttribute('data-leaving'), null);
+  uiLong.advance(110); // passes 5000ms -> data-leaving
+  assert.equal(uiLong.card().getAttribute('data-leaving'), '1');
+  uiLong.advance(150);
+  assert.equal(uiLong.host().hidden, true);
+});
+
+test('0.3.8: smooth 140ms data-leaving exit is cancelled cleanly when a new notice arrives mid-exit', () => {
+  const ui = makeContentHarness();
+  ui.emit({
+    type: 'feedbackNotice',
+    correlation: 'c-exit-1',
+    batchId: 'b-exit',
+    rev: 1,
+    outcome: 'accepted',
+    title: 'Added to Sluice',
+    name: 'part1.zip',
+    ttlMs: 2000,
+  });
+  const host = ui.host();
+  const card = ui.card();
+  const css = ui.shadow().children.find((c) => c.tagName === 'STYLE').textContent;
+  assert.match(css, /border-radius:\s*14px/);
+  assert.match(css, /\.sf-card\[data-leaving="1"\][\s\S]*translateY\(-4px\)\s*scale\(0\.97\)/);
+
+  // Reach 2050ms: hideTimer fired at 2000ms, now 50ms into the 140ms exit transition.
+  ui.advance(2050);
+  assert.equal(host.hidden, false);
+  assert.equal(card.getAttribute('data-leaving'), '1');
+  assert.equal(ui.activeTimers(), 1);
+
+  // New notice arrives mid-exit: cancels pending exit timer and clears data-leaving!
+  ui.emit({
+    type: 'feedbackNotice',
+    correlation: 'c-exit-2',
+    batchId: 'b-exit',
+    rev: 2,
+    outcome: 'accepted',
+    title: 'Added 2 downloads',
+    name: 'part2.zip',
+    ttlMs: 3000,
+  });
+  assert.equal(host.hidden, false);
+  assert.equal(card.getAttribute('data-leaving'), null);
+  assert.ok(ui.shadow().textContent.includes('Added 2 downloads'));
+
+  // Advancing past the old 140ms exit window must NOT hide the refreshed card.
+  ui.advance(300);
+  assert.equal(host.hidden, false);
+  assert.equal(card.getAttribute('data-leaving'), null);
+
+  // Full new TTL + 140ms hides cleanly.
+  ui.advance(2900);
+  assert.equal(host.hidden, true);
+  assert.equal(ui.activeTimers(), 0);
+});
+
+test('0.3.8: clicking passive feedback card dismisses it cleanly without focus calls', () => {
+  const ui = makeContentHarness();
+  ui.emit({
+    type: 'feedbackNotice',
+    correlation: 'c-click-dismiss',
+    rev: 1,
+    outcome: 'accepted',
+    title: 'Added to Sluice',
+    name: 'archive.tar.zst',
+    ttlMs: 8000,
+  });
+  const host = ui.host();
+  const card = ui.card();
+  card.dispatch('pointerenter');
+  const { stopped } = card.dispatch('click');
+  assert.equal(stopped, true);
+  assert.equal(card.getAttribute('data-leaving'), '1');
+  // Trailing pointerleave after click must not re-arm a 1200ms timer.
+  card.dispatch('pointerleave');
+  ui.advance(145);
+  assert.equal(host.hidden, true);
+  assert.equal(card.getAttribute('data-leaving'), null);
+  assert.equal(ui.activeTimers(), 0);
+  assert.deepEqual(ui.doc._focusCalls, []);
 });

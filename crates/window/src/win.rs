@@ -77,9 +77,65 @@ impl Drop for InstanceLock {
 
 /// Bring the Sluice window (class "Window Class", the winit class) to the front.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn show_existing_window(title: &str) -> bool {
+    focus_existing_window(title, None)
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn show_existing_window(title: &str) -> bool {
+    focus_existing_window(title, None)
+}
+
+/// Custom Win32 message posted to an existing main window to reveal a task by id.
+#[cfg(windows)]
+pub fn focus_task_msg() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| {
+        let name = wide("Sluice.FocusTask");
+        // SAFETY: NUL-terminated UTF-16 string outlives the call.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(name.as_ptr())
+        }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn focus_task_msg() -> u32 {
+    0
+}
+
+pub const NO_FOCUSED_TASK: u64 = u64::MAX;
+static FOCUSED_TASK: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(NO_FOCUSED_TASK);
+
+pub fn encode_focus_params(id: u64) -> (usize, isize) {
+    let wparam = (id & 0xFFFF_FFFF) as usize;
+    let lparam = ((id >> 32) & 0xFFFF_FFFF) as isize;
+    (wparam, lparam)
+}
+
+pub fn decode_focus_params(wparam: usize, lparam: isize) -> u64 {
+    (wparam as u64 & 0xFFFF_FFFF) | ((lparam as u64) << 32)
+}
+
+pub fn set_focused_task(id: u64) {
+    if id != NO_FOCUSED_TASK {
+        FOCUSED_TASK.store(id, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn take_focused_task() -> Option<sluice_core::TaskId> {
+    let raw = FOCUSED_TASK.swap(NO_FOCUSED_TASK, std::sync::atomic::Ordering::AcqRel);
+    (raw != NO_FOCUSED_TASK).then_some(sluice_core::TaskId(raw))
+}
+
+/// Bring the existing main window to the front and optionally ask it to reveal `focus`.
+#[cfg(windows)]
+pub fn focus_existing_window(title: &str, focus: Option<sluice_core::TaskId>) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        FindWindowW, IsIconic, PostMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
     let class = wide("Window Class");
     let title = wide(title);
@@ -96,12 +152,21 @@ pub fn show_existing_window(title: &str) -> bool {
         };
         ShowWindow(h, cmd);
         SetForegroundWindow(h);
+        if let Some(id) = focus
+            && id.0 != NO_FOCUSED_TASK
+        {
+            let msg = focus_task_msg();
+            if msg != 0 {
+                let (wparam, lparam) = encode_focus_params(id.0);
+                PostMessageW(h, msg, wparam, lparam);
+            }
+        }
         true
     }
 }
 
 #[cfg(not(windows))]
-pub fn show_existing_window(_title: &str) -> bool {
+pub fn focus_existing_window(_title: &str, _focus: Option<sluice_core::TaskId>) -> bool {
     false
 }
 
@@ -619,6 +684,7 @@ pub fn shell_open(_path: &Path) -> bool {
 
 /// Open Explorer with the file selected. Falls back to opening the folder itself.
 #[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
 pub fn show_in_folder(path: &Path) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -635,6 +701,7 @@ pub fn show_in_folder(path: &Path) {
 }
 
 #[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
 pub fn show_in_folder(_path: &Path) {}
 
 /// Start the background process next to this executable, without a console window.
@@ -741,6 +808,39 @@ pub fn now() -> [u16; 5] {
     local_time(now_unix())
 }
 
+/// Free bytes available to the current user on the volume holding `path` (or its
+/// nearest existing ancestor directory).
+#[cfg(windows)]
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let target = path
+        .ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.exists())?;
+    let w: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut avail: u64 = 0;
+    // SAFETY: `w` is NUL-terminated UTF-16 and outlives the call; `avail` is a valid out-pointer.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            w.as_ptr(),
+            &mut avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn free_disk_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,5 +869,22 @@ mod tests {
         let [y, m, d, ..] = local_time(1_766_232_000);
         assert_eq!((y, m), (2025, 12));
         assert!((19..=21).contains(&d));
+    }
+
+    #[test]
+    fn focus_params_round_trip_full_64_bit_ids() {
+        for id in [
+            0u64,
+            1,
+            42,
+            u32::MAX as u64,
+            (u32::MAX as u64) + 1,
+            0x8000_0000_0000_0001,
+            0xDEAD_BEEF_CAFE_BABE,
+            u64::MAX - 1,
+        ] {
+            let (w, l) = encode_focus_params(id);
+            assert_eq!(decode_focus_params(w, l), id);
+        }
     }
 }

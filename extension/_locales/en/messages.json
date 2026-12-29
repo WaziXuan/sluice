@@ -333,7 +333,7 @@
     "message": "Desktop window"
   },
   "feedbackModeQuiet": {
-    "message": "Card on the page"
+    "message": "On-page card"
   },
   "feedbackModeSilent": {
     "message": "Toolbar icon only"
@@ -345,7 +345,7 @@
     "message": "Waiting for you"
   },
   "feedbackAwaitingHint": {
-    "message": "Confirm or cancel it in the Sluice window or the toolbar"
+    "message": "Confirm or cancel in Sluice or the toolbar"
   },
   "feedbackReused": {
     "message": "Already in Sluice"
@@ -357,7 +357,7 @@
     "message": "Status unknown"
   },
   "feedbackUnknownHint": {
-    "message": "It may or may not have started. Check Sluice in the toolbar"
+    "message": "May or may not have started. Check Sluice in the toolbar"
   },
   "feedbackAddedCount": {
     "message": "Added $COUNT$ downloads",
@@ -389,7 +389,7 @@
     "message": "Failed"
   },
   "feedbackDesktopMayShow": {
-    "message": "The desktop window may still appear on this app version"
+    "message": "Desktop window may still appear on this app version"
   },
   "feedbackAwaitingBadge": {
     "message": "Sluice: waiting for you"

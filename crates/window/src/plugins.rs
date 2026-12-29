@@ -194,10 +194,34 @@ pub struct Plugins {
     skipped: usize,
     /// The rule that is about to be removed; asked once.
     removing: Option<String>,
+    typing: bool,
     pub scripts: crate::scripts::Scripts,
 }
 
 impl Plugins {
+    pub fn open_rule_draft(&mut self, json: String) {
+        self.scripts.stop_adding();
+        self.bundled = false;
+        self.editing = true;
+        self.removing = None;
+        self.draft = json;
+    }
+
+    /// Steps out of an active sub-flow or removal confirmation; `false` when at rest.
+    pub fn cancel_subview(&mut self) -> bool {
+        if self.scripts.adding() {
+            self.scripts.stop_adding();
+            true
+        } else if self.editing {
+            self.editing = false;
+            true
+        } else if self.removing.take().is_some() {
+            true
+        } else {
+            self.scripts.clear_removing()
+        }
+    }
+
     pub(crate) fn focus_search(&self, ctx: &egui::Context) {
         if !self.editing && self.tab != Tab::Mcp {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("plugin-search")));
@@ -236,6 +260,7 @@ impl Plugins {
             bundled: false,
             save_failed: false,
             removing: None,
+            typing: false,
             scripts: Default::default(),
         }
     }
@@ -316,6 +341,15 @@ impl Plugins {
         installed
     }
     pub fn ui(&mut self, ui: &mut Ui, lang: Lang) {
+        let typing = ui.ctx().text_edit_focused();
+        let left_field = std::mem::replace(&mut self.typing, typing) && !typing;
+        let can_esc = !egui::Popup::is_any_open(ui.ctx()) && !typing && !left_field;
+        if can_esc
+            && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Escape))
+            && self.cancel_subview()
+        {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
         if self.scripts.adding() {
             page_header(ui, lang.t("添加插件", "Add a plugin"), "", |ui| {
                 if button(ui, lang.t("返回", "Back")).clicked() {
@@ -428,7 +462,16 @@ impl Plugins {
                 self.draft = format!("{json:#}");
                 self.editing = true;
             }
-            copy_symbol(ui, lang, entry.json);
+            if copy_icon_button(
+                ui,
+                entry.json,
+                lang.t("复制", "Copy"),
+                lang.t("已复制", "Copied"),
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(entry.json.to_owned());
+            }
         });
     }
 
@@ -632,35 +675,6 @@ fn mcp_config(path: &Path) -> String {
     )
 }
 
-/// Whether this was copied a moment ago, so that its button can say so.
-fn copied(ui: &Ui, id: egui::Id) -> bool {
-    let now = ui.input(|i| i.time);
-    let at: Option<f64> = ui.data(|d| d.get_temp(id));
-    let left = at.map_or(0.0, |at| at + 1.5 - now);
-    if left > 0.0 {
-        crate::app::wake(ui.ctx(), left);
-    }
-    left > 0.0
-}
-
-fn copy(ui: &Ui, id: egui::Id, what: &str) {
-    let now = ui.input(|i| i.time);
-    ui.data_mut(|d| d.insert_temp(id, now));
-    ui.ctx().copy_text(what.to_owned());
-}
-
-fn copy_symbol(ui: &mut Ui, lang: Lang, what: &str) {
-    let id = egui::Id::new(("copied", what));
-    let (icon, tip) = if copied(ui, id) {
-        (I_CHECK, lang.t("已复制", "Copied"))
-    } else {
-        (I_COPY, lang.t("复制规则", "Copy JSON"))
-    };
-    if icon_button(ui, icon, tip).clicked() {
-        copy(ui, id, what);
-    }
-}
-
 pub fn mcp_ui(ui: &mut Ui, lang: Lang) {
     panel(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -686,15 +700,15 @@ pub fn mcp_ui(ui: &mut Ui, lang: Lang) {
                 ui.add(egui::Label::new(code).wrap());
             });
         if path.is_file() {
-            let id = egui::Id::new("copied-mcp");
-            let done = copied(ui, id);
-            let (icon, label) = if done {
-                (I_CHECK, lang.t("已复制", "Copied"))
-            } else {
-                (I_COPY, lang.t("复制配置", "Copy"))
-            };
-            if ico_button(ui, icon, label).clicked() {
-                copy(ui, id, &config);
+            if copy_button(
+                ui,
+                "mcp-config",
+                lang.t("复制配置", "Copy"),
+                lang.t("已复制", "Copied"),
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(config.clone());
             }
         } else {
             let words = lang.t(
@@ -970,5 +984,49 @@ mod tests {
             v["mcpServers"]["sluice"]["args"],
             serde_json::json!(["mcp"])
         );
+    }
+
+    #[test]
+    fn escape_cancels_editing_adding_and_removing_in_plugins() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut p = Plugins::load(None);
+        p.approve(parse(EXAMPLE).unwrap());
+        let esc = |p: &mut Plugins| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| p.ui(ui, Lang::En));
+        };
+        p.scripts.start_adding("");
+        assert!(p.scripts.adding());
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| p.ui(ui, Lang::En));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("plugin-source")));
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| p.ui(ui, Lang::En));
+        assert!(ctx.text_edit_focused());
+        // First Escape leaves the focused text field without discarding the sub-flow.
+        esc(&mut p);
+        assert!(!ctx.text_edit_focused());
+        assert!(p.scripts.adding());
+        // Second Escape returns to Plugins.
+        esc(&mut p);
+        assert!(!p.scripts.adding());
+
+        p.open_rule_draft(EXAMPLE.into());
+        assert!(p.editing);
+        esc(&mut p);
+        assert!(!p.editing);
+
+        p.removing = Some(p.rules[0].id.clone());
+        esc(&mut p);
+        assert!(p.removing.is_none());
     }
 }

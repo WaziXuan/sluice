@@ -637,7 +637,7 @@ async fn tell(title: &str, body: &str) -> bool {
     let state = tokio::task::spawn_blocking(crate::notify::foreground_state);
     let fits = crate::notify::may_announce(state.await.ok().flatten());
     if fits {
-        crate::daemon::notify_tray(title, body);
+        crate::daemon::notify_tray(title, body, None);
     }
     fits
 }

@@ -115,6 +115,42 @@ impl Dialog {
         self.picked_dir.as_deref()
     }
 
+    /// Appends deduplicated links dropped into an already-open batch dialog.
+    pub(crate) fn append_links(&mut self, links: &[String]) {
+        if links.is_empty() {
+            return;
+        }
+        let was_reviewing = self.reviewing();
+        let existing: std::collections::HashSet<String> = self
+            .input
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let added: Vec<&str> = links
+            .iter()
+            .map(String::as_str)
+            .filter(|u| !existing.contains(*u))
+            .collect();
+        if added.is_empty() {
+            return;
+        }
+        if self.input.trim().is_empty() {
+            self.input = added.join("\n");
+        } else {
+            if !self.input.ends_with('\n') {
+                self.input.push('\n');
+            }
+            self.input.push_str(&added.join("\n"));
+        }
+        if was_reviewing {
+            self.review();
+        } else {
+            self.focus = true;
+        }
+    }
+
     fn apply_names(
         preview: &mut Preview,
         dir: &Path,
@@ -264,12 +300,16 @@ impl Dialog {
         let mut back = false;
         buttons(ui, |ui| {
             let ready = bounded && !self.input.trim().is_empty();
+            let cmd_enter = ready
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+            let mut preview_clicked = cmd_enter;
             ui.add_enabled_ui(ready, |ui| {
-                if primary_button(ui, lang.batch_preview()).clicked() {
-                    self.review();
-                    ui.ctx().request_repaint();
-                }
+                preview_clicked |= primary_button(ui, lang.batch_preview()).clicked();
             });
+            if preview_clicked {
+                self.review();
+                ui.ctx().request_repaint();
+            }
             back = button(ui, lang.batch_back()).clicked();
         });
         back
@@ -292,6 +332,7 @@ impl Dialog {
         online: bool,
         note: impl FnOnce(&mut Ui),
     ) -> Option<bool> {
+        let idle_focus = ui.ctx().memory(|m| m.focused()).is_none();
         let mut retarget = false;
         if self.directory.as_deref() != Some(dir) {
             self.scan(ui.ctx(), dir);
@@ -314,7 +355,9 @@ impl Dialog {
         }
         self.folder_row(ui, lang, dir);
         form_row(ui, lang.file_name(), |ui| {
-            let edit = TextEdit::singleline(&mut self.template).desired_width(220.0);
+            let edit = TextEdit::singleline(&mut self.template)
+                .id(Id::new("batch-template"))
+                .desired_width(220.0);
             retarget |= field(ui, edit).changed();
             let (note, tone) = if template_parts(&self.template).is_none() {
                 (lang.batch_template_invalid(), Tone::Red)
@@ -403,7 +446,17 @@ impl Dialog {
         let mut go = None;
         buttons(ui, |ui| {
             let count = self.chosen().len();
-            ui.add_enabled_ui(online && count > 0, |ui| {
+            let ready = online && count > 0;
+            let submit_key = ready
+                && !egui::Popup::is_any_open(ui.ctx())
+                && ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                        || (idle_focus && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                });
+            if submit_key {
+                go = Some(false);
+            }
+            ui.add_enabled_ui(ready, |ui| {
                 let label = match count {
                     0 => lang.act_download().to_string(),
                     n => lang.download_many(n),
@@ -536,11 +589,15 @@ fn show_row(ui: &mut Ui, lang: Lang, row: &mut super::Row) -> bool {
     let mut renamed = false;
     let size = vec2(ui.available_width(), ROW);
     let middle = Layout::left_to_right(Align::Center);
-    ui.allocate_ui_with_layout(size, middle, |ui| {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let mut row_focused = false;
+    let out = ui.allocate_ui_with_layout(size, middle, |ui| {
         ui.set_min_height(ROW);
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.add_enabled_ui(row.downloadable(), |ui| {
-            if check(ui, "", row.selected).clicked() {
+            let check = check(ui, "", row.selected);
+            row_focused |= check.has_focus();
+            if check.clicked() {
                 row.selected = !row.selected;
             }
         });
@@ -549,6 +606,7 @@ fn show_row(ui: &mut Ui, lang: Lang, row: &mut super::Row) -> bool {
         if row.source.is_some() {
             let id = ui.make_persistent_id("batch-target");
             let editing = ui.memory(|m| m.has_focus(id));
+            row_focused |= editing;
             let mut target = match &row.manual {
                 Some(name) if editing => name.clone(),
                 _ => row.target.clone(),
@@ -580,9 +638,13 @@ fn show_row(ui: &mut Ui, lang: Lang, row: &mut super::Row) -> bool {
         let undo = vec2(UNDO, 28.0);
         ui.allocate_ui_with_layout(undo, middle, |ui| {
             ui.set_min_size(undo);
-            if row.manual.is_some() && icon_button(ui, I_REFRESH, lang.batch_reset()).clicked() {
-                row.manual = None;
-                renamed = true;
+            if row.manual.is_some() {
+                let btn = icon_button(ui, I_REFRESH, lang.batch_reset());
+                row_focused |= btn.has_focus();
+                if btn.clicked() {
+                    row.manual = None;
+                    renamed = true;
+                }
             }
         });
         let size = row.size.map_or_else(|| "—".into(), crate::fmt::fmt_size);
@@ -610,6 +672,14 @@ fn show_row(ui: &mut Ui, lang: Lang, row: &mut super::Row) -> bool {
             one_line(ui, state, 12.0, if fine { text3() } else { text2() });
         });
     });
+    let hovered =
+        !egui::Popup::is_any_open(ui.ctx()) && ui.rect_contains_pointer(out.response.rect);
+    if ui.is_enabled() && (row_focused || hovered) {
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(out.response.rect, 6.0, hover()),
+        );
+    }
     renamed
 }
 
@@ -853,5 +923,59 @@ mod tests {
             &["Lesson-01.pdf.part".into()],
         );
         assert_eq!(preview.rows[0].target, "Lesson-01 (2).pdf");
+    }
+
+    #[test]
+    fn ctrl_enter_previews_and_enter_submits_settled_batch() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut panel = NewPanel {
+            batch: Some(Dialog::open(
+                "http://127.0.0.1/a.pdf\nhttp://127.0.0.1/b.pdf",
+            )),
+            ..NewPanel::default()
+        };
+        let dir = Path::new("chosen");
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(ui.ctx(), Lang::En, &mut panel, dir, true, 0.0);
+        });
+        let ctrl_enter = egui::RawInput {
+            modifiers: egui::Modifiers::COMMAND,
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let mut out = None;
+        let _ = ctx.run_ui(ctrl_enter, |ui| {
+            out = show(ui.ctx(), Lang::En, &mut panel, dir, true, 0.0);
+        });
+        assert_eq!(out, None);
+        assert!(panel.batch.as_ref().unwrap().reviewing());
+
+        // settle directory scan for "chosen"
+        panel.batch.as_mut().unwrap().scan = None;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            out = show(ui.ctx(), Lang::En, &mut panel, dir, true, 0.0);
+        });
+        // Unfocused Enter in preview triggers the primary Download action.
+        let enter = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(enter, |ui| {
+            out = show(ui.ctx(), Lang::En, &mut panel, dir, true, 0.0);
+        });
+        assert_eq!(out, Some(false));
     }
 }

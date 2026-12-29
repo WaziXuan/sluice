@@ -76,6 +76,7 @@ impl Window {
             match app.mode {
                 Mode::Confirm(_) => app.confirm_ui(ui),
                 Mode::Progress(_) => app.progress_ui(ui),
+                Mode::AfterAll => app.after_all_ui(ui),
                 _ => app.done_ui(ui),
             }
         });
@@ -95,6 +96,17 @@ impl Window {
             task: Box::new(task),
         };
         self.app.on_incoming(event, &self.ctx);
+    }
+
+    /// The answer to everything that was asked: yes.
+    fn accept(&mut self) {
+        let mut open: Vec<u64> = self.app.pending.keys().copied().collect();
+        open.sort_unstable();
+        for seq in open {
+            let result = Ok(sluice_core::protocol::Reply::Ok);
+            self.app
+                .on_incoming(Incoming::Reply { seq, result }, &self.ctx);
+        }
     }
 
     /// The answer to everything that was asked: no.
@@ -226,6 +238,12 @@ fn nothing_is_cut_off_or_covered_in_any_state() {
         for id in 1..=3 {
             let task = crate::demo::demo_confirm_task(TaskId(id), DIR);
             let mut w = Window::new(Mode::Confirm(ID), lang, task);
+            crate::dialogs::seed_free_disk(
+                &w.ctx,
+                std::path::Path::new(DIR),
+                w.now,
+                Some(u64::MAX),
+            );
             look(&mut w, &format!("confirm {id} {lang}"));
             let s = w.app.small.as_mut().unwrap();
             s.error = Some("Couldn't start the download: ".repeat(4));
@@ -236,15 +254,24 @@ fn nothing_is_cut_off_or_covered_in_any_state() {
             let mut w = Window::new(Mode::Done(ID), lang, task);
             look(&mut w, &format!("done {id} {lang}"));
         }
+        for action in [
+            sluice_core::protocol::AfterAction::Sleep,
+            sluice_core::protocol::AfterAction::Shutdown,
+        ] {
+            let mut w = fresh_after_all(lang, action);
+            w.frame(vec![]);
+            look(&mut w, &format!("after_all {action:?} {lang}"));
+        }
     }
 }
 
 /// A window that opens with its final size does not move.
 #[test]
 fn the_windows_open_with_the_size_they_need() {
-    use crate::small::{CONFIRM_SIZE, DONE_SIZE, PROGRESS_SIZE};
+    use crate::small::{AFTER_ALL_SIZE, CONFIRM_SIZE, DONE_SIZE, PROGRESS_SIZE};
     let needs = |mode, task: TaskView, lang: &str, width| {
         let mut w = Window::new(mode, lang, task);
+        crate::dialogs::seed_free_disk(&w.ctx, std::path::Path::new(DIR), w.now, Some(u64::MAX));
         w.size.x = width;
         w.frame(vec![]);
         w.frame(vec![]);
@@ -272,6 +299,20 @@ fn the_windows_open_with_the_size_they_need() {
             (height - CONFIRM_SIZE[1]).abs() <= 1.0,
             "confirm {lang} needs {height}"
         );
+        for action in [
+            sluice_core::protocol::AfterAction::Sleep,
+            sluice_core::protocol::AfterAction::Shutdown,
+        ] {
+            let mut w = fresh_after_all(lang, action);
+            w.size.x = AFTER_ALL_SIZE[0];
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let height = w.app.small.as_ref().unwrap().fitted;
+            assert!(
+                (height - AFTER_ALL_SIZE[1]).abs() <= 1.0,
+                "after_all {action:?} {lang} needs {height}"
+            );
+        }
     }
 }
 
@@ -331,4 +372,212 @@ fn enter_presses_the_button_the_keyboard_is_at() {
         seen.extend(enter(tabs).iter().map(|c| format!("{c:?}")));
     }
     assert!(seen.iter().any(|c| c.starts_with("Remove")), "{seen:?}");
+}
+
+fn fresh_after_all(lang: &str, action: sluice_core::protocol::AfterAction) -> Window {
+    use sluice_core::protocol::{AfterStatus, Startup, Surroundings};
+    let ctx = egui::Context::default();
+    let options = Options {
+        mode: Mode::AfterAll,
+        play: Some(String::new()),
+        lang: Some(lang.into()),
+        ..Default::default()
+    };
+    let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), options);
+    let (backend, asked) = crate::backend::silent();
+    (app.backend, app.demo, app.connected) = (Some(backend), false, true);
+    app.around = Some(Surroundings {
+        startup: Startup::On,
+        ffmpeg: true,
+        extension: true,
+        after: AfterStatus {
+            action,
+            countdown_secs: Some(45),
+        },
+    });
+    app.small = Some(crate::app::Small::new(TaskId(0)));
+    Window {
+        ctx,
+        app,
+        asked,
+        now: 1.0,
+        size: vec2(crate::small::AFTER_ALL_SIZE[0], 220.0),
+    }
+}
+
+#[test]
+fn after_all_suppresses_early_run_now_but_allows_immediate_cancel_and_esc() {
+    use sluice_core::protocol::AfterAction;
+
+    // Frame-1 click on run_now is suppressed for Shutdown.
+    let mut w = fresh_after_all("zh-CN", AfterAction::Shutdown);
+    w.click("立即关机");
+    assert_eq!(commands(&w.asked), []);
+    assert!(!w.closing());
+
+    // Frame-1 click on Cancel immediately disarms and waits for IPC ack before closing.
+    let mut w = fresh_after_all("zh-CN", AfterAction::Shutdown);
+    w.click("取消");
+    assert!(matches!(
+        commands(&w.asked)[..],
+        [Command::SetAfterAction {
+            action: AfterAction::None
+        }]
+    ));
+    assert!(!w.closing(), "must flush IPC reply before closing process");
+    w.accept();
+    assert!(w.closing());
+
+    // If daemon refuses Cancel, window stays open and surfaces the error instead of vanishing.
+    let mut w = fresh_after_all("en", AfterAction::Sleep);
+    w.frame(vec![press(Key::Escape)]);
+    assert!(matches!(
+        commands(&w.asked)[..],
+        [Command::SetAfterAction {
+            action: AfterAction::None
+        }]
+    ));
+    w.refuse();
+    assert!(!w.closing());
+    assert!(w.app.small.as_ref().unwrap().error.is_some());
+
+    // Frame-1 Esc immediately disarms and closes once acknowledged.
+    let mut w = fresh_after_all("en", AfterAction::Sleep);
+    w.frame(vec![press(Key::Escape)]);
+    assert!(matches!(
+        commands(&w.asked)[..],
+        [Command::SetAfterAction {
+            action: AfterAction::None
+        }]
+    ));
+    w.accept();
+    assert!(w.closing());
+
+    // Once settled (>= 0.4s), run_now is allowed even if the window remained unfocused
+    // until the user's click (matching Win32 `with_active(false)` for Mode::AfterAll).
+    let mut w = fresh_after_all("zh-CN", AfterAction::Shutdown);
+    let unfocused = egui::RawInput {
+        time: Some(w.now),
+        screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), w.size)),
+        focused: false,
+        ..Default::default()
+    };
+    let _ = w.ctx.run_ui(unfocused, |ui| {
+        w.app.now = w.now;
+        w.app.after_all_ui(ui);
+    });
+    w.now += 0.5;
+    w.click("立即关机");
+    assert!(matches!(
+        commands(&w.asked)[..],
+        [Command::RunAfterActionNow]
+    ));
+    assert!(!w.closing());
+    w.accept();
+    assert!(w.closing());
+
+    // Cancel strictly overrides run_now when both arrive in the same frame.
+    let mut w = fresh_after_all("zh-CN", AfterAction::Shutdown);
+    w.frame(vec![]);
+    w.now += 0.6;
+    w.frame(vec![]);
+    let shown = w.frame(vec![]);
+    let pos = shown
+        .iter()
+        .find(|(text, _)| text.ends_with("立即关机"))
+        .unwrap()
+        .1
+        .center();
+    w.frame(vec![Event::PointerMoved(pos)]);
+    w.frame(vec![Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    w.frame(vec![
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        },
+        press(Key::Escape),
+    ]);
+    assert!(matches!(
+        commands(&w.asked)[..],
+        [Command::SetAfterAction {
+            action: AfterAction::None
+        }]
+    ));
+    w.accept();
+    assert!(w.closing());
+
+    // Transition from None -> Shutdown resets buttons_ripe and blocks immediate run_now.
+    let mut w = fresh_after_all("en", AfterAction::None);
+    w.frame(vec![]);
+    w.now += 0.6;
+    w.frame(vec![]);
+    if let Some(around) = &mut w.app.around {
+        around.after.action = AfterAction::Shutdown;
+        around.after.countdown_secs = Some(60);
+    }
+    w.click("Shut down now");
+    assert_eq!(commands(&w.asked), []);
+    assert!(!w.closing());
+    w.now += 0.5;
+    w.click("Shut down now");
+    assert!(matches!(
+        commands(&w.asked)[..],
+        [Command::RunAfterActionNow]
+    ));
+    w.accept();
+    assert!(w.closing());
+}
+
+#[test]
+fn confirm_shows_low_disk_advisory_only_when_free_is_below_total() {
+    let task = crate::demo::demo_confirm_task(TaskId(3), DIR);
+    let total = task.total.unwrap();
+    let mut w = Window::new(Mode::Confirm(ID), "en", task);
+    let dir = std::path::Path::new(DIR);
+
+    crate::dialogs::seed_free_disk(&w.ctx, dir, w.now, Some(total));
+    assert!(!w.says("Not enough disk space"));
+    let normal_h = w.app.small.as_ref().unwrap().fitted;
+
+    crate::dialogs::seed_free_disk(&w.ctx, dir, w.now, Some(total / 4));
+    assert!(w.says("Not enough disk space"));
+    let warn_h = w.app.small.as_ref().unwrap().fitted;
+    assert!(warn_h > normal_h, "{warn_h} vs {normal_h}");
+}
+
+#[test]
+fn done_ctrl_enter_opens_folder_only_when_ripe() {
+    let ctrl_enter_event = Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+
+    // Progress -> Done transition: early Ctrl+Enter is ignored while not ripe.
+    let mut w = Window::progress("en");
+    w.told(crate::demo::demo_done_task(ID, DIR));
+    w.frame(vec![ctrl_enter_event.clone()]);
+    assert!(!w.closing());
+    assert_eq!(w.app.small.as_ref().unwrap().error, None);
+
+    // Once ripe, Ctrl+Enter opens the folder and closes cleanly without an open error.
+    w.now += 1.0;
+    w.frame(vec![ctrl_enter_event]);
+    assert!(w.closing());
+    assert_eq!(w.app.small.as_ref().unwrap().error, None);
+
+    // Plain Enter still triggers open (reports missing file instead of closing).
+    let mut w = Window::new(Mode::Done(ID), "en", crate::demo::demo_done_task(ID, DIR));
+    w.frame(vec![press(Key::Enter)]);
+    assert!(!w.closing());
+    assert!(w.app.small.as_ref().unwrap().error.is_some());
 }

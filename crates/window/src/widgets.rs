@@ -216,15 +216,26 @@ pub fn dialog(
     width: f32,
     add: impl FnOnce(&mut Ui),
 ) -> egui::ModalResponse<()> {
+    let id = Id::new(id);
+    let k = motion::modal_entrance(ctx, id);
+    let vis = if k < 1.0 {
+        egui::lerp(0.35..=1.0, k)
+    } else {
+        1.0
+    };
+    let fade = |c: Color32| if vis < 1.0 { c.gamma_multiply(vis) } else { c };
+    let mut sh = modal_shadow();
+    if vis < 1.0 {
+        sh.color = sh.color.gamma_multiply(vis);
+    }
     let frame = Frame::new()
-        .fill(popup())
-        .stroke(Stroke::new(1.0, border()))
+        .fill(fade(popup()))
+        .stroke(Stroke::new(1.0, fade(border())))
         .corner_radius(8)
         .inner_margin(Margin::same(24))
-        .shadow(modal_shadow());
+        .shadow(sh);
     let screen = ctx.content_rect().size();
     let width = width.min(screen.x - 80.0);
-    let id = Id::new(id);
     let pass = ctx.cumulative_pass_nr();
     let last: Option<Held> = ctx.data(|d| d.get_temp(id.with("held")));
     let mut held = last
@@ -241,14 +252,33 @@ pub fn dialog(
     }
     held.top = held.top.min(screen.y - held.height - 16.0).max(16.0);
     let top = vec2(0.0, held.top);
+    let backdrop_alpha = ((if is_dark() { 150.0 } else { 70.0 }) * k).round() as u8;
     let shown = egui::Modal::new(id)
         .area(egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, top))
         .frame(frame)
-        .backdrop_color(Color32::from_black_alpha(if is_dark() { 150 } else { 70 }))
+        .backdrop_color(Color32::from_black_alpha(backdrop_alpha))
         .show(ctx, |ui| {
             ui.set_width(width);
+            if vis < 1.0 {
+                ui.set_opacity(vis);
+            }
             add(ui);
         });
+    let scaled_key = id.with("scaled");
+    if k < 1.0 {
+        let center = shown.response.rect.center();
+        let scale = egui::lerp(0.97..=1.0, k);
+        let transform = egui::emath::TSTransform::new(center.to_vec2() * (1.0 - scale), scale);
+        ctx.set_transform_layer(shown.response.layer_id, transform);
+        ctx.data_mut(|d| d.insert_temp(scaled_key, true));
+        ctx.request_repaint();
+    } else if ctx
+        .data(|d| d.get_temp::<bool>(scaled_key))
+        .unwrap_or(false)
+    {
+        ctx.set_transform_layer(shown.response.layer_id, egui::emath::TSTransform::IDENTITY);
+        ctx.data_mut(|d| d.remove::<bool>(scaled_key));
+    }
     let height = shown.response.rect.height();
     if held.left > 0 || height != held.height {
         ctx.request_repaint();
@@ -396,6 +426,111 @@ pub fn icon_button(ui: &mut Ui, code: char, tip: &str) -> Response {
     } else {
         r.on_hover_text(tip)
     }
+}
+
+const COPY_HOLD: f64 = 1.2;
+
+fn copy_state(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug) -> (Id, f64, bool) {
+    let stamp_id = ui.id().with(("copy-ok", id_salt));
+    let now = ui.input(|i| i.time);
+    let until: Option<f64> = ui.data(|d| d.get_temp(stamp_id));
+    let copied = until.is_some_and(|u| u > now);
+    if let Some(u) = until.filter(|u| *u > now) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64((u - now).max(0.02)));
+    } else if until.is_some() {
+        ui.data_mut(|d| d.remove::<f64>(stamp_id));
+    }
+    (stamp_id, now, copied)
+}
+
+fn mark_copied(ui: &mut Ui, stamp_id: Id, now: f64) {
+    ui.data_mut(|d| d.insert_temp(stamp_id, now + COPY_HOLD));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f64(COPY_HOLD));
+}
+
+/// A copy symbol button that turns into a green tick for a moment after it is clicked.
+pub fn copy_icon_button(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    tip: &str,
+    copied_tip: &str,
+) -> Response {
+    let (stamp_id, now, copied) = copy_state(ui, id_salt);
+    let b = if copied {
+        egui::Button::new(ico(I_CHECK, 17.0, success()))
+            .frame_when_inactive(false)
+            .min_size(ICON_BUTTON)
+    } else {
+        symbol(I_COPY)
+    };
+    let shown_tip = if copied && !copied_tip.is_empty() {
+        copied_tip
+    } else {
+        tip
+    };
+    let r = hand(feel(ui, Feel::Icon, |ui| snug(ui, |ui| ui.add(b))).0);
+    let r = ringed(ui, r);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, shown_tip));
+    let r = if shown_tip.is_empty() {
+        r
+    } else {
+        r.on_hover_text(shown_tip)
+    };
+    if r.clicked() {
+        mark_copied(ui, stamp_id, now);
+    }
+    r
+}
+
+/// A copy button with text that shows a green tick and `copied_label` for 1.2s after click.
+pub fn copy_button(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    copied_label: &str,
+) -> Response {
+    let (stamp_id, now, copied) = copy_state(ui, id_salt);
+    let make_job = |icon: char, words: &str, icon_color: Color32| {
+        let mut job = LayoutJob::default();
+        let format = |family, size, color| egui::TextFormat {
+            font_id: FontId::new(size, family),
+            color,
+            valign: Align::Center,
+            ..Default::default()
+        };
+        job.append(&icon.to_string(), 0.0, format(icons(), 16.0, icon_color));
+        job.append(words, 6.0, format(FontFamily::Proportional, 13.0, text()));
+        job
+    };
+    let idle_w = ui
+        .painter()
+        .layout_job(make_job(I_COPY, label, text()))
+        .size()
+        .x;
+    let done_w = ui
+        .painter()
+        .layout_job(make_job(I_CHECK, copied_label, success()))
+        .size()
+        .x;
+    let max_w = idle_w.max(done_w);
+    let (cur_w, job) = if copied {
+        (done_w, make_job(I_CHECK, copied_label, success()))
+    } else {
+        (idle_w, make_job(I_COPY, label, text()))
+    };
+    let min_w = (max_w + ui.spacing().button_padding.x * 2.0).ceil();
+    let r = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding.x += ((max_w - cur_w) * 0.5).max(0.0);
+            press(ui, egui::Button::new(job).min_size(vec2(min_w, CONTROL_H)))
+        })
+        .inner;
+    if r.clicked() {
+        mark_copied(ui, stamp_id, now);
+    }
+    r
 }
 
 /// Symbol button with a menu behind it.
@@ -670,6 +805,61 @@ pub fn check(ui: &mut Ui, label: &str, on: bool) -> Response {
     hand(resp)
 }
 
+/// Locks Left/Right arrow keys to `id` so egui's spatial focus mover leaves them for WAI-ARIA group wrap.
+fn lock_arrows(ui: &Ui, id: Id) {
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                ..Default::default()
+            },
+        );
+    });
+}
+
+/// WAI-ARIA arrow/Home/End navigation across a horizontal control group.
+fn arrow_nav(ui: &Ui, current: usize, len: usize) -> Option<usize> {
+    if len <= 1 {
+        return None;
+    }
+    ui.input_mut(|input| {
+        let mut hit = |key| input.consume_key(egui::Modifiers::NONE, key);
+        if hit(egui::Key::ArrowRight) {
+            Some((current + 1) % len)
+        } else if hit(egui::Key::ArrowLeft) {
+            Some((current + len - 1) % len)
+        } else if hit(egui::Key::Home) {
+            Some(0)
+        } else if hit(egui::Key::End) {
+            Some(len - 1)
+        } else {
+            None
+        }
+    })
+}
+
+/// Scales the most recently painted label slightly around `center` while pressed.
+fn paint_galley_pressed(
+    ui: &Ui,
+    r: Rect,
+    g: std::sync::Arc<egui::Galley>,
+    color: Color32,
+    down: bool,
+) {
+    let layer = ui.layer_id();
+    let from = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
+    ui.painter().galley(r.center() - g.size() / 2.0, g, color);
+    if down && motion::on() {
+        let to = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
+        let c = r.center();
+        let s = 0.98;
+        let xform = egui::emath::TSTransform::new(c.to_vec2() * (1.0 - s), s);
+        ui.ctx()
+            .graphics_mut(|gfx| gfx.entry(layer).transform_range(from, to, xform));
+    }
+}
+
 /// One of a few choices. Returns the newly picked one.
 pub fn segmented(ui: &mut Ui, items: &[&str], sel: usize) -> Option<usize> {
     let gs: Vec<_> = items
@@ -690,7 +880,8 @@ pub fn segmented(ui: &mut Ui, items: &[&str], sel: usize) -> Option<usize> {
     let total = gs.iter().map(|g| g.1).sum::<f32>() + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, 30.0), Sense::hover());
     ui.painter().rect_filled(rect, 7, raised());
-    let base = ui.id().with(("segmented", items[0], items.len()));
+    let first = items.first().copied().unwrap_or("");
+    let base = ui.id().with(("segmented", first, items.len()));
     // The thumb slides to the new choice, under the labels.
     if let Some(s) = gs.get(sel) {
         let l = 2.0 + gs[..sel].iter().map(|g| g.1).sum::<f32>();
@@ -704,21 +895,45 @@ pub fn segmented(ui: &mut Ui, items: &[&str], sel: usize) -> Option<usize> {
         }
         ui.painter().rect_filled(r, 6, c(0xFFFFFF, 0x434D49));
     }
-    let (mut x, mut hit) = (rect.left() + 2.0, None);
+    let len = gs.len();
+    let (mut x, mut hit, mut focused) = (rect.left() + 2.0, None, None);
     for (i, (g, w)) in gs.into_iter().enumerate() {
         let r = Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), vec2(w, 26.0));
         x += w;
+        let label = items[i];
+        let selected = i == sel;
         let resp = hand(ui.interact(r, base.with(i), Sense::click()));
+        resp.widget_info(move || {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
+        });
+        if resp.has_focus() {
+            focused = Some(i);
+            lock_arrows(ui, resp.id);
+        }
+        let down =
+            i != sel && (resp.is_pointer_button_down_on() || motion::pushed(ui.ctx(), &resp));
         let p = ui.painter();
-        if i != sel && resp.hovered() {
+        if i != sel && down {
+            p.rect_filled(r, 6, btn_active());
+        } else if i != sel && resp.hovered() {
             p.rect_filled(r, 6, btn_hover());
         }
         if resp.has_focus() {
             p.rect_stroke(r, 6, Stroke::new(2.0, accent()), StrokeKind::Inside);
         }
-        p.galley(r.center() - g.size() / 2.0, g, text());
+        paint_galley_pressed(ui, r, g, text(), down);
         if resp.clicked() && i != sel {
             hit = Some(i);
+        }
+    }
+    if let Some(i) = focused
+        && let Some(next) = arrow_nav(ui, i, len)
+    {
+        let next_id = base.with(next);
+        ui.memory_mut(|m| m.request_focus(next_id));
+        lock_arrows(ui, next_id);
+        if next != sel {
+            hit = Some(next);
         }
     }
     hit
@@ -809,7 +1024,8 @@ pub fn say(ui: &mut Ui, tone: Tone, words: &str) {
 
 /// Parts of a page side by side, the chosen one underlined. Returns the newly picked one.
 pub fn tabs(ui: &mut Ui, id: &str, labels: &[&str], sel: usize) -> Option<usize> {
-    let (mut under, mut hit) = (None, None);
+    let (mut under, mut hit, mut focused) = (None, None, None);
+    let len = labels.len();
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (i, label) in labels.iter().enumerate() {
@@ -825,14 +1041,30 @@ pub fn tabs(ui: &mut Ui, id: &str, labels: &[&str], sel: usize) -> Option<usize>
             };
             // Room for the bold text, so that nothing moves when another one is chosen.
             let (g, room) = (lay(font), lay(bold).size().x.ceil() + 20.0);
-            let (r, resp) = ui.allocate_exact_size(vec2(room, 36.0), Sense::click());
-            let p = ui.painter();
+            let (r, _) = ui.allocate_exact_size(vec2(room, 36.0), Sense::hover());
+            let tab_id = Id::new((id, "tab", i));
+            let selected = i == sel;
+            let tab_label = *label;
+            let resp = ui.interact(r, tab_id, Sense::click());
+            resp.widget_info(move || {
+                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, tab_label)
+            });
             if resp.has_focus() {
-                focus_ring(p, r.shrink(1.0), 6);
-            } else if resp.hovered() {
+                focused = Some(i);
+                lock_arrows(ui, resp.id);
+            }
+            let down =
+                i != sel && (resp.is_pointer_button_down_on() || motion::pushed(ui.ctx(), &resp));
+            let p = ui.painter();
+            if down {
+                p.rect_filled(r.shrink2(vec2(0.0, 3.0)), 6, btn_active());
+            } else if resp.hovered() && !resp.has_focus() {
                 p.rect_filled(r.shrink2(vec2(0.0, 3.0)), 6, hover());
             }
-            p.galley(r.center() - g.size() / 2.0, g, color);
+            if resp.has_focus() {
+                focus_ring(p, r.shrink(1.0), 6);
+            }
+            paint_galley_pressed(ui, r, g, color, down);
             if i == sel {
                 under = Some(r);
             }
@@ -841,6 +1073,16 @@ pub fn tabs(ui: &mut Ui, id: &str, labels: &[&str], sel: usize) -> Option<usize>
             }
         }
     });
+    if let Some(i) = focused
+        && let Some(next) = arrow_nav(ui, i, len)
+    {
+        let next_id = Id::new((id, "tab", next));
+        ui.memory_mut(|m| m.request_focus(next_id));
+        lock_arrows(ui, next_id);
+        if next != sel {
+            hit = Some(next);
+        }
+    }
     let y = row.response.rect.bottom();
     let line = ui.max_rect().x_range();
     ui.painter().hline(line, y, Stroke::new(1.0, border()));
@@ -938,6 +1180,254 @@ mod tests {
                 let g = p.layout_no_wrap(code.to_string(), FontId::new(20.0, icons()), text());
                 let off = ink(&g).center().x - g.size().x / 2.0;
                 assert!(off.abs() < 1.0, "{code:?} is off by {off}");
+            }
+        });
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn segmented_supports_arrow_home_and_end_navigation() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let items = ["Ask", "Direct", "Off"];
+        let mut sel = 0usize;
+        let mut base = Id::NULL;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            base = ui.id().with(("segmented", items[0], items.len()));
+            let _ = segmented(ui, &items, sel);
+        });
+        let tab_in = egui::RawInput {
+            events: vec![key_event(egui::Key::Tab)],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(tab_in, |ui| {
+            let _ = segmented(ui, &items, sel);
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = segmented(ui, &items, sel);
+        });
+        assert!(ctx.memory(|m| m.has_focus(base.with(0usize))));
+        for (key, want) in [
+            (egui::Key::ArrowRight, 1usize),
+            (egui::Key::ArrowRight, 2),
+            (egui::Key::ArrowRight, 0),
+            (egui::Key::ArrowLeft, 2),
+            (egui::Key::Home, 0),
+            (egui::Key::End, 2),
+        ] {
+            let input = egui::RawInput {
+                events: vec![key_event(key)],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                if let Some(next) = segmented(ui, &items, sel) {
+                    sel = next;
+                }
+            });
+            assert_eq!(sel, want, "{key:?}");
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = segmented(ui, &items, sel);
+            });
+            assert!(
+                ctx.memory(|m| m.has_focus(base.with(want))),
+                "focus moved to {want} on {key:?} (actual={:?}, want_id={:?})",
+                ctx.memory(|m| m.focused()),
+                base.with(want),
+            );
+        }
+    }
+
+    #[test]
+    fn tabs_support_arrow_home_and_end_navigation() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let labels = ["Discover", "Installed", "MCP"];
+        let mut sel = 0usize;
+        let tab_id = |i: usize| Id::new(("test-tabs", "tab", i));
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = tabs(ui, "test-tabs", &labels, sel);
+        });
+        let tab_in = egui::RawInput {
+            events: vec![key_event(egui::Key::Tab)],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(tab_in, |ui| {
+            let _ = tabs(ui, "test-tabs", &labels, sel);
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = tabs(ui, "test-tabs", &labels, sel);
+        });
+        assert!(ctx.memory(|m| m.has_focus(tab_id(0))));
+        for (key, want) in [
+            (egui::Key::ArrowRight, 1usize),
+            (egui::Key::End, 2),
+            (egui::Key::ArrowRight, 0),
+            (egui::Key::ArrowLeft, 2),
+            (egui::Key::Home, 0),
+        ] {
+            let input = egui::RawInput {
+                events: vec![key_event(key)],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                if let Some(next) = tabs(ui, "test-tabs", &labels, sel) {
+                    sel = next;
+                }
+            });
+            assert_eq!(sel, want, "{key:?}");
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = tabs(ui, "test-tabs", &labels, sel);
+            });
+            assert!(
+                ctx.memory(|m| m.has_focus(tab_id(want))),
+                "focus moved to {want} on {key:?} (actual={:?}, want_id={:?})",
+                ctx.memory(|m| m.focused()),
+                tab_id(want),
+            );
+        }
+    }
+
+    #[test]
+    fn copy_icon_button_shows_tick_for_1_2s_then_resets() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let run = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut pos = egui::Pos2::ZERO;
+            let mut clicked = false;
+            let out = ctx.run_ui(input, |ui| {
+                let r = copy_icon_button(ui, "demo", "Copy", "Copied");
+                pos = r.rect.center();
+                clicked = r.clicked();
+            });
+            let text_glyphs: String = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            (pos, clicked, text_glyphs)
+        };
+        let (pos, _, initial) = run(0.0, vec![]);
+        assert!(initial.contains(I_COPY));
+        let _ = run(0.05, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run(
+            0.06,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (_, clicked, _) = run(
+            0.10,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(clicked);
+        let (_, _, during) = run(1.29, vec![]);
+        assert!(during.contains(I_CHECK), "still showing tick before 1.2s");
+        let (_, _, after) = run(1.30, vec![]);
+        assert!(after.contains(I_COPY), "resets to copy icon after 1.2s");
+    }
+
+    #[test]
+    fn copy_button_keeps_steady_width_across_copied_state() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let run = |time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut rect = Rect::NOTHING;
+            let mut clicked = false;
+            let _ = ctx.run_ui(input, |ui| {
+                let r = copy_button(ui, "install", "Copy install command", "Copied");
+                rect = r.rect;
+                clicked = r.clicked();
+            });
+            (rect, clicked)
+        };
+        let (idle_rect, _) = run(0.0, vec![]);
+        let pos = idle_rect.center();
+        let _ = run(0.05, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run(
+            0.06,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (_, clicked) = run(
+            0.10,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(clicked);
+        let (copied_rect, _) = run(0.50, vec![]);
+        assert!(
+            (copied_rect.width() - idle_rect.width()).abs() < 0.5,
+            "width stays stable: idle={} copied={}",
+            idle_rect.width(),
+            copied_rect.width()
+        );
+        let (after_rect, _) = run(1.35, vec![]);
+        assert!((after_rect.width() - idle_rect.width()).abs() < 0.5);
+    }
+
+    #[test]
+    fn dialog_keeps_layout_height_during_entrance_and_respects_reduced_motion() {
+        crate::motion::with_motion(true, || {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let mut heights = Vec::new();
+            for t in [0.0, 0.04, 0.12, 0.25] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                    time: Some(t),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let shown = dialog("entrance-test", ui.ctx(), 420.0, |ui| {
+                        ui.label("Calm modal entrance");
+                        let _ = primary_button(ui, "OK");
+                    });
+                    heights.push(shown.response.rect.height());
+                });
+            }
+            for h in &heights[1..] {
+                assert!(
+                    (h - heights[0]).abs() < 0.5,
+                    "Held layout height unaffected by layer scale: {heights:?}"
+                );
             }
         });
     }

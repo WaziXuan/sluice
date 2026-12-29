@@ -33,7 +33,11 @@ pub struct Notice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Say {
     Window(TaskId),
-    Text { title: String, body: String },
+    Text {
+        title: String,
+        body: String,
+        focus: Option<TaskId>,
+    },
 }
 
 /// How many names a notification has room for.
@@ -47,6 +51,7 @@ fn compose(held: Vec<Notice>) -> Option<Say> {
             _ => Say::Text {
                 title: one.title.into(),
                 body: one.body,
+                focus: one.id,
             },
         });
     }
@@ -74,9 +79,14 @@ fn compose(held: Vec<Notice>) -> Option<Say> {
     if lines.is_empty() {
         lines.push(t("打开 Sluice 查看", "Open Sluice for details").into());
     }
+    let focus = names
+        .first()
+        .and_then(|n| n.id)
+        .or_else(|| held.last().and_then(|n| n.id));
     Some(Say::Text {
         title,
         body: lines.join("\n"),
+        focus,
     })
 }
 
@@ -224,9 +234,9 @@ mod tests {
         }
     }
 
-    fn text(say: &Say) -> (&str, &str) {
+    fn text(say: &Say) -> (&str, &str, Option<TaskId>) {
         match say {
-            Say::Text { title, body } => (title, body),
+            Say::Text { title, body, focus } => (title, body, *focus),
             Say::Window(id) => panic!("window {id}"),
         }
     }
@@ -240,7 +250,8 @@ mod tests {
         }
         let said = desk.said.lock().unwrap().clone();
         assert_eq!(said.len(), 2);
-        assert_eq!(text(&said[0]), ("one", "body of a"));
+        assert_eq!(text(&said[0]), ("one", "body of a", Some(TaskId(1))));
+        assert_eq!(text(&said[1]), ("one", "body of a", Some(TaskId(2))));
     }
 
     #[tokio::test]
@@ -249,7 +260,7 @@ mod tests {
         assert!(!one.notices.add(notice(1, Outcome::Failed, "a")).await);
         let said = one.freed().await;
         assert_eq!(said.len(), 1);
-        assert_eq!(text(&said[0]), ("one", "body of a"));
+        assert_eq!(text(&said[0]), ("one", "body of a", Some(TaskId(1))));
 
         let window = desk();
         let wanted = Notice {
@@ -269,7 +280,8 @@ mod tests {
         }
         let said = several.freed().await;
         assert_eq!(said.len(), 1);
-        let (title, body) = text(&said[0]);
+        let (title, body, focus) = text(&said[0]);
+        assert_eq!(focus, Some(TaskId(2)));
         assert!(title.contains('4') && title.contains('1'), "{title}");
         let lines: Vec<_> = body.lines().collect();
         assert_eq!(lines[..3], ["f2", "f5", "f4"]);
@@ -285,11 +297,39 @@ mod tests {
         desk.notices.forget(TaskId(2));
         let said = desk.freed().await;
         assert_eq!(said.len(), 1);
-        assert_eq!(text(&said[0]), ("one", "body of b"));
+        assert_eq!(text(&said[0]), ("one", "body of b", Some(TaskId(1))));
 
         let off = self::desk();
         off.notices.add(notice(1, Outcome::Finished, "a")).await;
         off.notices.forget_downloads();
         assert!(off.freed().await.is_empty());
+    }
+
+    #[test]
+    fn compose_carries_focus_task_id() {
+        let refused = Notice {
+            id: None,
+            outcome: Outcome::Refused,
+            title: "refused",
+            body: "no".into(),
+            name: String::new(),
+            window: false,
+        };
+        assert_eq!(text(&compose(vec![refused]).unwrap()).2, None);
+
+        let single = notice(42, Outcome::Finished, "movie.mp4");
+        assert_eq!(text(&compose(vec![single]).unwrap()).2, Some(TaskId(42)));
+
+        let unnamed = vec![
+            Notice {
+                name: String::new(),
+                ..notice(10, Outcome::Finished, "")
+            },
+            Notice {
+                name: String::new(),
+                ..notice(20, Outcome::Finished, "")
+            },
+        ];
+        assert_eq!(text(&compose(unnamed).unwrap()).2, Some(TaskId(20)));
     }
 }

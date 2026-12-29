@@ -109,6 +109,10 @@ impl Scripts {
         self.adding = None;
     }
 
+    pub fn clear_removing(&mut self) -> bool {
+        self.removing.take().is_some()
+    }
+
     pub fn any_enabled(&self) -> bool {
         self.list.iter().any(|p| p.enabled)
     }

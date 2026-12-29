@@ -19,6 +19,8 @@
   let floating = false;
   let refused = false;
   let panelOpen = false;
+  let sentTimer = null;
+  const SENT_CONFIRM_MS = 1200;
 
   function send(message) {
     if (!chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return Promise.resolve(null);
@@ -493,6 +495,9 @@
         --success: #68C785;
         --danger: #E5807A;
       }
+      .pill {
+        box-shadow: 0 2px 10px rgb(0 0 0 / 42%), 0 0 0 0.5px rgb(255 255 255 / 16%);
+      }
     }
     [hidden] { display: none !important; }
     button, select { font: inherit; cursor: pointer; }
@@ -505,23 +510,43 @@
       gap: 6px;
       min-width: 28px;
       height: 28px;
-      padding: 0 7px;
+      padding: 0 10px 0 9px;
       border: 1px solid var(--button-line);
-      border-radius: 6px;
+      border-radius: 999px;
       background: var(--button);
       color: var(--text);
       font-weight: 600;
       white-space: nowrap;
-      box-shadow: 0 1px 4px rgb(0 0 0 / 24%);
-      transition: background-color 80ms ease;
+      box-shadow: 0 1px 2px rgb(0 0 0 / 20%), 0 4px 12px rgb(0 0 0 / 18%), 0 0 0 0.5px rgb(255 255 255 / 14%);
+      transition: background-color 120ms ease, border-color 140ms ease, box-shadow 120ms ease, transform 100ms cubic-bezier(0.22, 1, 0.36, 1);
     }
+    .pill[data-compact="true"] { width: 28px; padding: 0; }
     .pill:hover, .pill[aria-expanded="true"] { background: var(--button-hover); }
-    .pill:active { background: var(--button-active); }
+    .pill:active { background: var(--button-active); transform: scale(0.97); }
+    .pill[data-sent="true"] { border-color: color-mix(in srgb, var(--success) 45%, var(--button-line)); }
     /* An arrow above a line, drawn here: a page may forbid pictures from elsewhere. */
-    .dot { position: relative; width: 12px; height: 12px; color: var(--accent); }
-    .dot::before, .dot::after { content: ""; position: absolute; background: currentcolor; }
+    .dot {
+      position: relative;
+      flex: none;
+      width: 12px;
+      height: 12px;
+      color: var(--accent);
+      transition: color 140ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .dot::before, .dot::after {
+      content: "";
+      position: absolute;
+      background: currentcolor;
+      transition: opacity 120ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
     .dot::before { inset: 0 0 3px; clip-path: polygon(42% 0, 58% 0, 58% 52%, 78% 32%, 90% 44%, 50% 88%, 10% 44%, 22% 32%, 42% 52%); }
-    .dot::after { right: 0; bottom: 0; left: 0; height: 1.5px; }
+    .dot::after { right: 0; bottom: 0; left: 0; height: 1.5px; border-radius: 1px; }
+    .pill[data-sent="true"] .dot { color: var(--success); }
+    .pill[data-sent="true"] .dot::before {
+      inset: 0;
+      clip-path: polygon(12% 54%, 24% 42%, 43% 61%, 78% 22%, 90% 34%, 43% 85%);
+    }
+    .pill[data-sent="true"] .dot::after { opacity: 0; transform: scaleX(0.4); }
 
     .panel {
       position: absolute;
@@ -530,13 +555,23 @@
       display: flex;
       flex-direction: column;
       border: 1px solid var(--line);
-      border-radius: 8px;
+      border-radius: 12px;
       background: var(--popup);
-      box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
+      box-shadow: 0 10px 28px rgb(0 0 0 / 24%), 0 2px 6px rgb(0 0 0 / 12%);
       overflow: hidden;
-      transition: opacity 120ms ease;
+      --panel-shift: -4px;
+      opacity: 1;
+      transform: scale(1) translateY(0);
+      transform-origin: top left;
+      transition: opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    @starting-style { .panel { opacity: 0; } }
+    .panel[data-above="true"] { --panel-shift: 4px; }
+    @starting-style {
+      .panel {
+        opacity: 0;
+        transform: scale(0.97) translateY(var(--panel-shift, -4px));
+      }
+    }
     .head { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 4px 4px 0 12px; }
     .head-title { font-size: 13px; font-weight: 600; }
     .close {
@@ -610,10 +645,10 @@
       background: var(--accent);
       color: var(--accent-text);
       font-weight: 600;
-      transition: background-color 80ms ease;
+      transition: background-color 100ms ease, transform 80ms ease;
     }
     .action:hover { background: color-mix(in srgb, var(--accent) 88%, var(--text)); }
-    .action:active { background: color-mix(in srgb, var(--accent) 76%, var(--text)); transform: translateY(1px); }
+    .action:active { background: color-mix(in srgb, var(--accent) 76%, var(--text)); transform: scale(0.97); }
     .action-quiet { border-color: var(--button-line); background: var(--button); color: var(--text); font-weight: 400; }
     .action-quiet:hover { background: var(--button-hover); }
     .action-quiet:active { background: var(--button-active); }
@@ -778,6 +813,21 @@
     ui.notice.setAttribute('data-tone', ok ? 'ok' : 'danger');
   }
 
+  function flashPillSent() {
+    if (!ui?.pill) return;
+    if (sentTimer !== null) {
+      clearTimeout(sentTimer);
+      sentTimer = null;
+    }
+    ui.pill.setAttribute('data-sent', 'true');
+    sentTimer = setTimeout(() => {
+      sentTimer = null;
+      if (!ui?.pill) return;
+      if (typeof ui.pill.removeAttribute === 'function') ui.pill.removeAttribute('data-sent');
+      else ui.pill.setAttribute('data-sent', 'false');
+    }, SENT_CONFIRM_MS);
+  }
+
   function download(group, choice, _action, sound, finish) {
     say('');
     if (lockedPlayerId && (!anchor || !anchor.isConnected || playerIdFor(anchor) !== lockedPlayerId)) {
@@ -795,6 +845,7 @@
     }).then((result) => {
       const ok = result?.ok === true;
       finish(ok);
+      if (ok) flashPillSent();
       // The row says that it worked; only a problem needs words of its own.
       say(ok && result.outcome !== 'reused' ? '' : result?.message || msg('sendFail'), ok);
       render();
@@ -842,12 +893,20 @@
     ensureUi();
     applyHidden();
     ui.label.hidden = compact;
+    ui.pill.setAttribute('data-compact', String(Boolean(compact)));
+    const pillW = compact ? ICON_ONLY.width : buttonWidth;
+    const viewportW = document.documentElement?.clientWidth || 336;
+    const panelW = Math.min(320, Math.max(160, viewportW - 16));
+    const originX = (x - menuX) + pillW / 2 > panelW / 2 ? 'right' : 'left';
+    const originY = above ? 'bottom' : 'top';
+    ui.panel.setAttribute('data-above', String(Boolean(above)));
     Object.assign(host.style, { display: 'block', left: x + 'px', top: y + 'px' });
     Object.assign(ui.panel.style, {
       left: (menuX - x) + 'px',
       top: above ? 'auto' : 'calc(100% + 6px)',
       bottom: above ? 'calc(100% + 6px)' : 'auto',
       maxHeight: height + 'px',
+      transformOrigin: `${originY} ${originX}`,
     });
   }
 

@@ -129,6 +129,7 @@ function render() {
   const total = currentEntries.length;
   $('count').textContent = String(total);
   $('count').hidden = total === 0;
+  syncTabThumb();
   $('empty').textContent = msg(currentState?.unavailable ? 'siteUnavailable' : 'empty');
   $('empty').hidden = total > 0;
   const media = globalThis.sluiceMedia;
@@ -167,9 +168,10 @@ async function refresh() {
   if (revision !== refreshRevision) return;
   if (state && state.needsConsent) {
     disconnectTaskPort();
-    setActivePanel('page');
+    setActivePanel('page', true);
     document.body.dataset.panel = 'consent';
     $('tabs').hidden = true;
+    syncTabThumb(true);
     $('list').textContent = '';
     shown = '';
     $('empty').textContent = msg('needsConsent');
@@ -181,8 +183,10 @@ async function refresh() {
     return;
   }
   $('ask').hidden = true;
+  const tabsWasHidden = $('tabs').hidden;
   $('tabs').hidden = false;
   document.body.dataset.panel = activePanel;
+  syncTabThumb(tabsWasHidden);
   currentState = state;
   currentEntries = Array.isArray(state.entries) ? state.entries : [];
   buttonHidden = state.hidden === true;
@@ -236,8 +240,65 @@ async function togglePageButton() {
 }
 
 const PANELS = { page: ['tabPage', 'panelPage'], tasks: ['tabTasks', 'panelTasks'], options: ['tabOptions', 'panelOptions'] };
+let tabThumbObserver = null;
+let tabThumbMeasured = false;
+let tabThumbReady = false;
+let tabThumbFrame = 0;
 
-function setActivePanel(name) {
+function cancelTabThumbFrame() {
+  if (tabThumbFrame && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(tabThumbFrame);
+  }
+  tabThumbFrame = 0;
+}
+
+function syncTabThumb(reset = false) {
+  const tabs = $('tabs');
+  if (!tabs || tabs.hidden) {
+    if (tabs) {
+      tabs.removeAttribute('data-tab-ready');
+      tabs.removeAttribute('data-tab-measured');
+    }
+    tabThumbMeasured = false;
+    tabThumbReady = false;
+    cancelTabThumbFrame();
+    return;
+  }
+  const names = Object.keys(PANELS);
+  const index = Math.max(0, names.indexOf(activePanel));
+  const activeTab = $(PANELS[activePanel][0]);
+  tabs.style.setProperty('--tab-index', String(index));
+  tabs.dataset.tabIndex = String(index);
+  if (!activeTab) return;
+  const width = activeTab.offsetWidth;
+  if (!(width > 0)) return;
+  if (reset) {
+    tabThumbMeasured = false;
+    tabThumbReady = false;
+    tabs.removeAttribute('data-tab-ready');
+    cancelTabThumbFrame();
+  }
+  tabs.style.setProperty('--tab-x', `${activeTab.offsetLeft}px`);
+  tabs.style.setProperty('--tab-w', `${width}px`);
+  tabs.dataset.tabMeasured = 'true';
+  if (!tabThumbMeasured) {
+    tabThumbMeasured = true;
+    const arm = () => {
+      tabThumbFrame = 0;
+      if (!tabs.hidden && tabThumbMeasured) {
+        tabThumbReady = true;
+        tabs.dataset.tabReady = 'true';
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') tabThumbFrame = requestAnimationFrame(arm);
+    else queueMicrotask(arm);
+  } else if (!tabThumbReady && !tabThumbFrame) {
+    tabThumbReady = true;
+    tabs.dataset.tabReady = 'true';
+  }
+}
+
+function setActivePanel(name, instant = false) {
   activePanel = name in PANELS ? name : 'page';
   document.body.dataset.panel = activePanel;
   for (const [key, [tab, panel]] of Object.entries(PANELS)) {
@@ -246,6 +307,7 @@ function setActivePanel(name) {
     $(tab).tabIndex = on ? 0 : -1;
     $(panel).hidden = !on;
   }
+  syncTabThumb(instant);
   if (activePanel === 'tasks') refreshTasksState();
 }
 
@@ -261,6 +323,7 @@ function updateTaskTabBadge(status) {
   const n = awaitingCount || attentionCount || tasks.length;
   badge.textContent = n > 99 ? '99+' : (n > 0 ? String(n) : '');
   badge.hidden = n === 0;
+  syncTabThumb();
 }
 
 const isNewer = createStatusGate();
@@ -398,7 +461,17 @@ async function init() {
     ev.preventDefault();
     go(names[(next + names.length) % names.length], true);
   });
-  window.addEventListener('pagehide', () => { disconnectTaskPort(); siteSection.stop(); });
+  window.addEventListener('pagehide', () => {
+    disconnectTaskPort();
+    siteSection.stop();
+    if (tabThumbObserver) { tabThumbObserver.disconnect(); tabThumbObserver = null; }
+    cancelTabThumbFrame();
+  });
+  if (typeof ResizeObserver === 'function') {
+    tabThumbObserver = new ResizeObserver(() => syncTabThumb());
+    tabThumbObserver.observe($('tabs'));
+    for (const name of names) tabThumbObserver.observe($(PANELS[name][0]));
+  }
   floating = (await chrome.storage.local.get('floating')).floating === true;
   $('floating').addEventListener('change', async () => {
     const wanted = $('floating').checked;
@@ -430,7 +503,7 @@ async function init() {
   }
   await refresh();
   // Nothing to download here, but something is on its way: that is what the click was for.
-  if (!chosen && !currentEntries.length && taskCount > 0 && document.body.dataset.panel === 'page') setActivePanel('tasks');
+  if (!chosen && !currentEntries.length && taskCount > 0 && document.body.dataset.panel === 'page') setActivePanel('tasks', true);
   const conn = await connBar.sync();
   if (conn && conn.status === 'unchecked') {
     await connBar.check();

@@ -645,3 +645,118 @@ fn dragging_middle_of_unselected_done_row_starts_marquee() {
     assert_eq!(desk.chosen(), [1, 2]);
     desk.up(b);
 }
+
+#[test]
+fn ctrl_enter_dispatches_open_folder_and_menu_shows_shortcut_hint() {
+    let mut desk = Desk::new(6);
+    let id = desk.app.visible[1];
+    desk.click(desk.row(1).unwrap().center());
+    desk.key(Key::Enter, CTRL);
+    assert_eq!(desk.app.opened_folders, vec![id]);
+
+    desk.key(Key::F10, Modifiers::SHIFT);
+    desk.rest(3);
+    assert!(desk.said.iter().any(|(t, _)| t == "Ctrl+Enter"));
+    desk.key(Key::Escape, Modifiers::NONE);
+}
+
+#[test]
+fn traffic_card_context_menu_toggles_speed_limit() {
+    let mut desk = Desk::new(6);
+    let traffic_at = desk.at("Nothing downloading");
+    commands(&desk.asked);
+
+    desk.go(traffic_at);
+    desk.button(traffic_at, egui::PointerButton::Secondary, true);
+    desk.button(traffic_at, egui::PointerButton::Secondary, false);
+    desk.rest(2);
+
+    assert!(egui::Popup::is_any_open(&desk.ctx));
+    let item = desk.at("Speed limit (1.0 MB/s)");
+    desk.click(item);
+    desk.rest(2);
+
+    assert_eq!(desk.app.settings.speed_limit, 1024 * 1024);
+    let sent = commands(&desk.asked);
+    assert!(matches!(
+        sent.as_slice(),
+        [Command::SetSettings { settings, only: Some(only) }]
+            if settings.speed_limit == 1024 * 1024 && only == &["speed_limit"]
+    ));
+}
+
+#[test]
+fn hover_and_drop_files_into_main_window_frame() {
+    use std::sync::Arc;
+
+    let mut desk = Desk::new(4);
+    // Hovering a .url file paints the drop-in pill without reading disk.
+    desk.time += 0.04;
+    let hover_input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, desk.size)),
+        time: Some(desk.time),
+        hovered_files: vec![egui::HoveredFile {
+            path: Some(PathBuf::from("nonexistent-shortcut.url")),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut frame = eframe::Frame::_new_kittest();
+    let hover_out = desk.ctx.run_ui(hover_input, |ui| {
+        desk.app.logic(&ui.ctx().clone(), &mut frame);
+        desk.app.ui(ui, &mut frame);
+    });
+    let hover_texts: Vec<String> = hover_out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(hover_texts.iter().any(|t| t == "Drop to add links"));
+
+    // Dropping the .url shortcut opens NewPanel with the extracted URL.
+    desk.time += 0.04;
+    let drop_input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, desk.size)),
+        time: Some(desk.time),
+        dropped_files: vec![egui::DroppedFile {
+            name: "release.url".into(),
+            bytes: Some(Arc::from(
+                b"[InternetShortcut]\r\nURL=https://example.test/sluice.zip\r\n".as_slice(),
+            )),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let _ = desk.ctx.run_ui(drop_input, |ui| {
+        desk.app.logic(&ui.ctx().clone(), &mut frame);
+        desk.app.ui(ui, &mut frame);
+    });
+    assert_eq!(
+        desk.app.new_panel.as_ref().map(|p| p.links.as_str()),
+        Some("https://example.test/sluice.zip")
+    );
+}
+
+#[test]
+fn undo_toast_countdown_holds_steady_while_hovered() {
+    let mut desk = Desk::new(6);
+    let id = desk.app.visible[0];
+    desk.app.remove(vec![id]);
+    desk.rest(3);
+    let undo_pos = desk.at("Undo");
+    desk.go(undo_pos);
+    desk.rest(1);
+    let remaining_before = desk.app.toasts[0].until - desk.app.now;
+    assert!(remaining_before > 5.0 && remaining_before <= 10.0);
+    for _ in 0..25 {
+        desk.go(undo_pos);
+    }
+    let remaining_after = desk.app.toasts[0].until - desk.app.now;
+    assert!(
+        (remaining_after - remaining_before).abs() < 0.05,
+        "Undo window should hold steady while hovered: before={remaining_before}, after={remaining_after}"
+    );
+}

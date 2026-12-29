@@ -6,8 +6,27 @@ use eframe::egui::{self, Color32, Id, Response, Stroke, Ui, emath::TSTransform, 
 
 use crate::theme::I_CHEVRON_DOWN;
 
+#[cfg(test)]
+thread_local! {
+    static MOTION_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_motion<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    MOTION_OVERRIDE.with(|cell| {
+        let prev = cell.replace(Some(enabled));
+        let out = f();
+        cell.set(prev);
+        out
+    })
+}
+
 /// Windows' "Animation effects" setting.
 pub fn on() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = MOTION_OVERRIDE.with(|cell| cell.get()) {
+        return enabled;
+    }
     crate::win::animations_on()
 }
 
@@ -337,6 +356,41 @@ pub fn opening(ctx: &egui::Context, id: Id, open: bool) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+#[derive(Clone, Copy)]
+struct Entrance {
+    start: f64,
+    seen: u64,
+}
+
+/// Calm ease-out entrance for a modal dialog, 0 to 1, with no overshoot.
+/// Starts over if the dialog was not shown for more than 3 passes; instant when
+/// Windows animation effects are off.
+pub fn modal_entrance(ctx: &egui::Context, id: Id) -> f32 {
+    if !on() {
+        return 1.0;
+    }
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    let key = id.with("entrance");
+    let mut e = match ctx.data(|d| d.get_temp::<Entrance>(key)) {
+        Some(e) if pass.saturating_sub(e.seen) <= 3 => e,
+        _ => Entrance {
+            start: now,
+            seen: pass,
+        },
+    };
+    e.seen = pass;
+    ctx.data_mut(|d| d.insert_temp(key, e));
+    let dur = secs(0.11);
+    if dur <= 0.0 {
+        return 1.0;
+    }
+    let t = (((now - e.start) as f32) / dur).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    1.0 - (1.0 - t).powi(3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +542,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn modal_entrance_eases_and_rests() {
+        with_motion(true, || {
+            let ctx = egui::Context::default();
+            let id = Id::new("test-modal");
+            let run = |time: f64, show: bool| {
+                let input = egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let mut k = 1.0;
+                let out = ctx.run_ui(input, |ui| {
+                    if show {
+                        k = modal_entrance(ui.ctx(), id);
+                    }
+                });
+                let repaint = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                    == std::time::Duration::ZERO;
+                (k, repaint)
+            };
+            let (first, repaint) = run(0.0, true);
+            assert_eq!(first, 0.0);
+            assert!(repaint, "asks for repaint while entering");
+            let (mid, mid_repaint) = run(0.055, true);
+            assert!(mid > 0.5 && mid < 1.0, "cubic ease-out midpoint: {mid}");
+            assert!(mid_repaint);
+            let (done, _) = run(0.2, true);
+            assert_eq!(done, 1.0);
+            let (rest, rest_repaint) = run(0.22, true);
+            assert_eq!(rest, 1.0);
+            assert!(!rest_repaint, "stops requesting repaint at rest");
+            // Absent for more than 3 passes: starts over.
+            for t in [0.3, 0.4, 0.5, 0.6] {
+                run(t, false);
+            }
+            let (again, again_repaint) = run(0.7, true);
+            assert_eq!(again, 0.0);
+            assert!(again_repaint);
+        });
+
+        with_motion(false, || {
+            let ctx = egui::Context::default();
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+            let id = Id::new("test-modal-reduced");
+            let input = egui::RawInput {
+                time: Some(0.0),
+                ..Default::default()
+            };
+            let mut k = 0.0;
+            let out = ctx.run_ui(input, |ui| {
+                k = modal_entrance(ui.ctx(), id);
+            });
+            let repaint = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                == std::time::Duration::ZERO;
+            assert_eq!(k, 1.0, "instant when reduced motion is active");
+            assert!(!repaint, "no animation repaint under reduced motion");
+        });
     }
 }

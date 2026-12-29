@@ -41,6 +41,7 @@ pub enum Mode {
 #[derive(Clone, Default)]
 pub struct Options {
     pub mode: Mode,
+    pub focus: Option<TaskId>,
     pub play: Option<String>,
     pub live: bool,
     pub shot: Option<PathBuf>,
@@ -71,6 +72,8 @@ pub enum Intent {
     /// A removed task pauses, or goes on after an undo.
     Hold,
     Settings,
+    /// Quick speed-limit toggle from the sidebar traffic card; preserves unsaved form drafts.
+    SpeedLimit,
     Bridge,
     Surroundings,
     /// The switch for starting with Windows.
@@ -323,6 +326,7 @@ pub struct Removal {
 
 /// A note at the bottom right.
 pub struct Toast {
+    pub id: u64,
     pub text: String,
     pub tone: Tone,
     pub until: f64,
@@ -611,6 +615,8 @@ pub struct App {
     pub(crate) pending_drag: Vec<PathBuf>,
     #[cfg(test)]
     pub(crate) dragged_files: Vec<Vec<PathBuf>>,
+    #[cfg(test)]
+    pub(crate) opened_folders: Vec<TaskId>,
     pub details_open: bool,
     pub details_height: f32,
     pub scroll_to: Option<TaskId>,
@@ -635,7 +641,10 @@ pub struct App {
     clipboard: Clipboard,
     pub relink: Option<RelinkDialog>,
     pub confirm_delete: Option<Vec<TaskId>>,
+    pub pending_focus: Option<TaskId>,
     pub toasts: Vec<Toast>,
+    toast_seq: u64,
+    toast_at: Option<f64>,
     pub toast_hover: bool,
     pub small: Option<Small>,
     play: Option<Play>,
@@ -746,6 +755,8 @@ impl App {
             pending_drag: Vec::new(),
             #[cfg(test)]
             dragged_files: Vec::new(),
+            #[cfg(test)]
+            opened_folders: Vec::new(),
             details_open: !saved.details_closed,
             details_height: 0.0,
             scroll_to: None,
@@ -762,7 +773,10 @@ impl App {
             clipboard: Clipboard::Left,
             relink: None,
             confirm_delete: None,
+            pending_focus: opt.focus,
             toasts: Vec::new(),
+            toast_seq: 0,
+            toast_at: None,
             toast_hover: false,
             small: match opt.mode {
                 Mode::Main => None,
@@ -847,7 +861,9 @@ impl App {
             (_, Some(_)) => 10.0,
             _ => 6.0,
         };
+        self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toasts.push(Toast {
+            id: self.toast_seq,
             text,
             tone,
             until: self.now + secs,
@@ -883,10 +899,17 @@ impl App {
     }
 
     fn expire_toasts(&mut self, ctx: &egui::Context) {
+        let dt = self
+            .toast_at
+            .map(|prev| (self.now - prev).max(0.0))
+            .unwrap_or(0.0);
+        self.toast_at = Some(self.now);
         if std::mem::take(&mut self.toast_hover) {
             // Under the pointer they stay, so "undo" never vanishes just before the click.
             for t in &mut self.toasts {
-                t.until = t.until.max(self.now + 2.0);
+                if t.until.is_finite() {
+                    t.until = (t.until + dt).max(self.now + 2.0);
+                }
             }
         }
         while let Some(i) = self.toasts.iter().position(|t| t.until <= self.now) {
@@ -959,6 +982,120 @@ impl App {
             self.filter = filter;
             self.selection.clear();
             self.dirty_list = true;
+        }
+    }
+
+    /// Reveal and select `id` in the main task list, widening filter/search if needed.
+    pub fn reveal_task(&mut self, id: TaskId) -> bool {
+        if self.hidden.contains(&id) {
+            return false;
+        }
+        let Some(matches_filter) = self.task(id).map(|task| self.filter.matches(task)) else {
+            return false;
+        };
+        self.leave_settings();
+        self.view = View::List;
+        self.pull = None;
+        if !matches_filter {
+            self.filter = Filter::All;
+            self.dirty_list = true;
+        }
+        if !self.search.is_empty()
+            && !model::arrange(
+                &self.tasks,
+                self.filter,
+                &self.search,
+                self.sort,
+                self.reverse,
+            )
+            .contains(&id)
+        {
+            self.search.clear();
+            self.dirty_list = true;
+        }
+        self.refresh_visible();
+        self.selection.select_only(id);
+        self.scroll_to = Some(id);
+        self.keep_shown = true;
+        true
+    }
+
+    /// Handle files dropped onto the main window.
+    pub fn apply_dropped_files(&mut self, files: &[egui::DroppedFile]) {
+        let adding_busy = self.new_panel.as_ref().is_some_and(|p| p.adding.is_some());
+        if files.is_empty() || self.confirm_delete.is_some() || self.relink.is_some() || adding_busy
+        {
+            return;
+        }
+        let batch = crate::drop_in::classify_dropped_files(files);
+        if let Some(raw) = batch.settings_json.as_deref() {
+            self.import_settings_json(raw);
+        }
+        if let Some(pretty) = batch.link_rule.clone() {
+            let panel_dirty = self
+                .new_panel
+                .as_ref()
+                .is_some_and(|p| !p.links.trim().is_empty() || p.batch.is_some());
+            if !panel_dirty {
+                self.new_panel = None;
+                self.open_plugins();
+                self.plugins.open_rule_draft(pretty);
+            }
+        }
+        if !batch.links.is_empty() {
+            if let Some(p) = self.new_panel.as_mut() {
+                if let Some(batch_dlg) = p.batch.as_mut() {
+                    batch_dlg.append_links(&batch.links);
+                } else {
+                    if p.links.trim().is_empty() {
+                        p.links = batch.links.join("\n");
+                    } else {
+                        let existing: std::collections::HashSet<String> = p
+                            .links
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        let added: Vec<&str> = batch
+                            .links
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|u| !existing.contains(*u))
+                            .collect();
+                        if !added.is_empty() {
+                            if !p.links.ends_with('\n') {
+                                p.links.push('\n');
+                            }
+                            p.links.push_str(&added.join("\n"));
+                        }
+                    }
+                    p.link_changed();
+                    p.failed = None;
+                    p.probe_at = Some(self.now);
+                    p.focus = true;
+                }
+            } else {
+                self.open_new(&batch.links.join("\n"));
+            }
+        } else if !batch.has_actionable() {
+            if batch.saw_torrent && !batch.saw_unsupported {
+                self.toast(
+                    self.lang.t(
+                        "暂不支持种子文件，请使用 HTTP、HTTPS、FTP 或 m3u8 链接",
+                        "Torrent files aren't supported. Use HTTP, HTTPS, FTP or m3u8 links",
+                    ),
+                    Tone::Yellow,
+                );
+            } else if batch.saw_unsupported {
+                self.toast(
+                    self.lang.t(
+                        "可拖入 .url 快捷方式、链接文本或设置备份 .json",
+                        "Drop a .url shortcut, a link list, or a settings .json file",
+                    ),
+                    Tone::Gray,
+                );
+            }
         }
     }
 
@@ -1313,6 +1450,7 @@ impl App {
                 self.form.saved_at = Some(self.now);
                 self.on_settings(self.just_saved(), true);
             }
+            (Intent::SpeedLimit, Reply::Ok) => {}
             (intent, Reply::Settings { settings }) => {
                 if intent == Intent::Settings {
                     self.form.unsaved = false;
@@ -1364,6 +1502,12 @@ impl App {
             Intent::Add => self.lang.err_add(),
             Intent::Settings => {
                 self.settings_refused();
+                self.lang.err_save()
+            }
+            Intent::SpeedLimit => {
+                if self.connected && !self.demo {
+                    self.request(Command::GetSettings, Intent::Other);
+                }
                 self.lang.err_save()
             }
             Intent::Tune => self.lang.err_tune(),
@@ -1421,11 +1565,19 @@ impl App {
             Act::Open(id) => self.open(id),
             Act::OpenFolder(id) => {
                 if let Some(t) = self.task(id) {
-                    let file = t.dir.join(&t.file_name);
-                    if file.exists() {
-                        crate::win::show_in_folder(&file);
-                    } else {
-                        crate::win::shell_open(&t.dir);
+                    #[cfg(test)]
+                    {
+                        let _ = t;
+                        self.opened_folders.push(id);
+                    }
+                    #[cfg(not(test))]
+                    {
+                        let file = t.dir.join(&t.file_name);
+                        if file.exists() {
+                            crate::win::show_in_folder(&file);
+                        } else {
+                            crate::win::shell_open(&t.dir);
+                        }
                     }
                 }
             }
@@ -2107,16 +2259,6 @@ impl App {
         self.request(Command::SetAfterAction { action }, Intent::After);
     }
 
-    pub fn run_after_action_now(&mut self) {
-        if self.demo {
-            if let Some(s) = &mut self.small {
-                s.closing = true;
-            }
-            return;
-        }
-        self.request(Command::RunAfterActionNow, Intent::After);
-    }
-
     /// Our extension has never called. `false` also while that is not known.
     pub fn extension_missing(&self) -> bool {
         self.around.is_some_and(|around| !around.extension)
@@ -2180,18 +2322,78 @@ impl App {
         self.toast(msg, Tone::Gray);
     }
 
+    pub fn speed_limit_toggle_state(&self) -> (bool, u64) {
+        const DEFAULT_LIMIT: u64 = 1024 * 1024;
+        let on = self.settings.speed_limit > 0;
+        let bytes = [self.settings.speed_limit, self.settings.last_limit]
+            .into_iter()
+            .find(|v| *v > 0)
+            .unwrap_or(DEFAULT_LIMIT);
+        (on, bytes)
+    }
+
+    pub fn toggle_speed_limit(&mut self) {
+        let (on, limit_bytes) = self.speed_limit_toggle_state();
+        let next = if on { 0 } else { limit_bytes };
+        let mut settings = self.settings.clone();
+        if on {
+            settings.last_limit = self.settings.speed_limit;
+            self.form.draft.last_limit = settings.last_limit;
+            self.form.base.last_limit = settings.last_limit;
+        }
+        settings.speed_limit = next;
+        self.form.draft.speed_limit = next;
+        self.form.base.speed_limit = next;
+        self.settings = settings.clone();
+        self.request(
+            Command::SetSettings {
+                settings,
+                only: Some(vec!["speed_limit".into()]),
+            },
+            Intent::SpeedLimit,
+        );
+    }
+
     pub(crate) fn import_settings_from(&mut self, path: &std::path::Path) {
-        let raw = match std::fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(err) => {
-                let text = self
-                    .lang
-                    .because(self.lang.err_import_settings(), &err.to_string());
-                self.toast(text, Tone::Red);
-                return;
-            }
+        let Some((buf, truncated)) =
+            crate::drop_in::read_bounded(path, crate::drop_in::MAX_JSON_BYTES)
+        else {
+            let text = self.lang.err_import_settings().to_string();
+            self.toast(text, Tone::Red);
+            return;
         };
-        let (settings, note) = match sluice_core::portable::import_json(&raw) {
+        if truncated {
+            let text = self.lang.because(
+                self.lang.err_import_settings(),
+                self.lang.t("文件过大", "File is too large"),
+            );
+            self.toast(text, Tone::Red);
+            return;
+        }
+        let Some(raw) = crate::drop_in::decode_bytes(&buf) else {
+            let text = self.lang.err_import_settings().to_string();
+            self.toast(text, Tone::Red);
+            return;
+        };
+        self.import_settings_json(&raw);
+    }
+
+    pub(crate) fn import_settings_json(&mut self, raw: &str) {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let normalized = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| {
+                let obj = v.as_object()?;
+                (obj.get("schema").and_then(serde_json::Value::as_str) == Some("sluice.settings")
+                    && !obj.contains_key("app"))
+                .then(|| {
+                    obj.get("settings")
+                        .and_then(|s| serde_json::to_string(s).ok())
+                })
+                .flatten()
+            });
+        let payload = normalized.as_deref().unwrap_or(raw);
+        let (settings, note) = match sluice_core::portable::import_json(payload) {
             Ok(imported) => imported,
             Err(err) => {
                 let text = self
@@ -2392,6 +2594,9 @@ impl App {
         let on_button = focused.is_some() && !in_list;
         if self.view != View::List {
             if hit(Modifiers::NONE, Key::Escape) {
+                if self.view == View::Plugins && self.plugins.cancel_subview() {
+                    return;
+                }
                 self.show(self.filter);
             }
             return;
@@ -2447,10 +2652,12 @@ impl App {
         } else if hit(Modifiers::NONE, Key::Delete) {
             self.remove(chosen);
         }
-        if let Some(id) = self.selection.primary().filter(|_| !on_button)
-            && hit(Modifiers::NONE, Key::Enter)
-        {
-            self.open(id);
+        if let Some(id) = self.selection.primary().filter(|_| !on_button) {
+            if hit(Modifiers::COMMAND, Key::Enter) {
+                self.act(ctx, Act::OpenFolder(id));
+            } else if hit(Modifiers::NONE, Key::Enter) {
+                self.open(id);
+            }
         }
         if let Some(id) = self.selection.focus().or(self.selection.primary())
             && hit(Modifiers::SHIFT, Key::F10)
@@ -2568,6 +2775,18 @@ impl eframe::App for App {
             self.refresh_visible();
         }
         if self.mode == Mode::Main {
+            if let Some(id) = crate::win::take_focused_task() {
+                self.pending_focus = Some(id);
+            }
+            if let Some(id) = self.pending_focus
+                && self.reveal_task(id)
+            {
+                self.pending_focus = None;
+            }
+            let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+            if !dropped.is_empty() {
+                self.apply_dropped_files(&dropped);
+            }
             self.handle_keys(ctx);
             self.tick_plugins();
             self.tick_probe(ctx);
@@ -2636,24 +2855,39 @@ impl eframe::App for App {
             };
             saved.save();
         }
-        if self.demo || !self.connected {
+        if self.demo || self.offline_reason.is_some() {
             return;
         }
-        if self.view == View::Settings {
-            self.leave_settings();
+        if self.connected {
+            if self.view == View::Settings {
+                self.leave_settings();
+            }
+            while !self.toasts.is_empty() {
+                self.drop_toast(0);
+            }
         }
-        while !self.toasts.is_empty() {
-            self.drop_toast(0);
-        }
-        let last = |i: &Intent| matches!(i, Intent::Remove(_) | Intent::Settings | Intent::After);
+        let last = |i: &Intent| {
+            matches!(
+                i,
+                Intent::Remove(_)
+                    | Intent::Settings
+                    | Intent::SpeedLimit
+                    | Intent::After
+                    | Intent::Small
+            )
+        };
         let until = std::time::Instant::now() + Duration::from_secs(2);
         while self.pending.values().any(last) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             let Some(Ok(event)) = self.backend.as_ref().map(|b| b.rx.recv_timeout(left)) else {
                 return;
             };
-            if let Incoming::Reply { seq, .. } = event {
-                self.pending.remove(&seq);
+            match event {
+                Incoming::Reply { seq, .. } => {
+                    self.pending.remove(&seq);
+                }
+                Incoming::Disconnected(_) => return,
+                _ => {}
             }
         }
     }
@@ -2878,6 +3112,292 @@ pub(crate) mod tests {
         let url = "http://127.0.0.1:8080".to_string();
         assert_eq!(new.proxy, ProxySetting::Manual { url });
         assert_eq!(new.capture_skip_ext, ["exe", "msi", "zip"]);
+    }
+
+    #[test]
+    fn dropped_files_populate_new_panel_settings_rule_draft_and_toasts() {
+        use std::sync::Arc;
+
+        let (_, mut app, asked) = main_window(vec![]);
+        app.lang = Lang::En;
+
+        // 1. Multiple .url shortcuts open NewPanel with combined deduplicated links.
+        app.apply_dropped_files(&[
+            egui::DroppedFile {
+                name: "a.url".into(),
+                bytes: Some(Arc::from(
+                    b"[InternetShortcut]\r\nURL=https://a.test/one.zip\r\n".as_slice(),
+                )),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                name: "b.url".into(),
+                bytes: Some(Arc::from(
+                    b"[InternetShortcut]\nurl=https://a.test/two.zip\n".as_slice(),
+                )),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(
+            app.new_panel.as_ref().unwrap().links,
+            "https://a.test/one.zip\nhttps://a.test/two.zip"
+        );
+
+        // 2. Dropping a .txt link list while NewPanel is open appends new links cleanly.
+        app.apply_dropped_files(&[egui::DroppedFile {
+            name: "more.txt".into(),
+            bytes: Some(Arc::from(
+                b"https://a.test/two.zip\nhttps://a.test/three.mp4\n".as_slice(),
+            )),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            app.new_panel.as_ref().unwrap().links,
+            "https://a.test/one.zip\nhttps://a.test/two.zip\nhttps://a.test/three.mp4"
+        );
+        app.new_panel = None;
+
+        // 3. Dropping a sluice.settings or PortableSettings JSON imports settings and dispatches SetSettings.
+        commands(&asked);
+        app.apply_dropped_files(&[egui::DroppedFile {
+            name: "schema-settings.json".into(),
+            bytes: Some(Arc::from(
+                br#"{"schema":"sluice.settings","settings":{"connections":9}}"#.as_slice(),
+            )),
+            ..Default::default()
+        }]);
+        assert_eq!(app.settings.connections, 9);
+        assert_eq!(app.form.draft.connections, 9);
+
+        let exported_source = Settings {
+            connections: 12,
+            ..Default::default()
+        };
+        let (exported_json, _) = sluice_core::portable::export_json(&exported_source).unwrap();
+        commands(&asked);
+        app.apply_dropped_files(&[egui::DroppedFile {
+            name: "sluice-settings.json".into(),
+            bytes: Some(Arc::from(exported_json.into_bytes())),
+            ..Default::default()
+        }]);
+        assert_eq!(app.settings.connections, 12);
+        assert_eq!(app.form.draft.connections, 12);
+        assert!(commands(&asked).iter().any(
+            |c| matches!(c, Command::SetSettings { settings, .. } if settings.connections == 12)
+        ));
+
+        // 4. Dropping a link-rule JSON switches to Plugins view in draft mode without auto-installing.
+        app.view = View::List;
+        let rule_bytes = br#"{"id":"my-rule","from":"https://github.com/x/y/blob/","to":"https://raw.githubusercontent.com/x/y/"}"#;
+        app.apply_dropped_files(&[egui::DroppedFile {
+            name: "rule.json".into(),
+            bytes: Some(Arc::from(rule_bytes.as_slice())),
+            ..Default::default()
+        }]);
+        assert_eq!(app.view, View::Plugins);
+        let mut probe_panel = NewPanel {
+            links: "https://github.com/x/y/blob/main/README.md".into(),
+            ..Default::default()
+        };
+        let probe_ctx = egui::Context::default();
+        let _ = probe_ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(
+                !app.plugins.suggest(ui, &mut probe_panel, Lang::En),
+                "dropped rule must never auto-install without explicit user approval"
+            );
+        });
+
+        // 5. Dropping only a .torrent shows a calm yellow toast; unknown local file shows gray toast.
+        for (lang, expected_word) in [(Lang::En, "Torrent"), (Lang::Zh, "种子文件")] {
+            app.lang = lang;
+            app.toasts.clear();
+            app.apply_dropped_files(&[egui::DroppedFile {
+                name: "linux.torrent".into(),
+                ..Default::default()
+            }]);
+            assert_eq!(app.toasts.len(), 1);
+            assert_eq!(app.toasts[0].tone, Tone::Yellow);
+            assert!(
+                app.toasts[0].text.contains(expected_word),
+                "got: {}",
+                app.toasts[0].text
+            );
+        }
+
+        app.toasts.clear();
+        app.apply_dropped_files(&[egui::DroppedFile {
+            name: "archive.iso".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].tone, Tone::Gray);
+    }
+
+    #[test]
+    fn reveal_task_switches_view_widens_filter_clears_search_and_selects() {
+        let tasks = crate::demo::demo_tasks("temp");
+        let running_id = tasks
+            .iter()
+            .find(|t| t.state == TaskState::Running)
+            .unwrap()
+            .id;
+        let (ctx, mut app, _asked) = main_window(tasks.clone());
+        app.open_settings();
+        app.filter = Filter::Done;
+        app.search = "definitely-no-such-file".into();
+        app.dirty_list = true;
+        app.refresh_visible();
+        assert!(!app.visible.contains(&running_id));
+
+        assert!(app.reveal_task(running_id));
+        assert_eq!(app.view, View::List);
+        assert_eq!(app.filter, Filter::All);
+        assert!(app.search.is_empty());
+        assert!(app.visible.contains(&running_id));
+        assert_eq!(app.selection.primary(), Some(running_id));
+        assert_eq!(app.scroll_to, Some(running_id));
+        assert!(app.keep_shown);
+
+        // Cold-start pending_focus waits until Incoming::Tasks arrives.
+        let (_, mut cold, _) = main_window(vec![]);
+        cold.pending_focus = Some(running_id);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            eframe::App::logic(&mut cold, ui.ctx(), &mut frame);
+        });
+        assert_eq!(cold.pending_focus, Some(running_id));
+        cold.on_incoming(Incoming::Tasks { tasks }, &ctx);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            eframe::App::logic(&mut cold, ui.ctx(), &mut frame);
+        });
+        assert_eq!(cold.pending_focus, None);
+        assert_eq!(cold.selection.primary(), Some(running_id));
+    }
+
+    #[test]
+    fn toggle_speed_limit_preserves_last_limit_and_sends_only_speed_limit() {
+        let (_, mut app, asked) = main_window(vec![]);
+        assert_eq!(app.speed_limit_toggle_state(), (false, 1024 * 1024));
+
+        // First toggle turns on default 1 MB/s.
+        app.toggle_speed_limit();
+        assert_eq!(app.settings.speed_limit, 1024 * 1024);
+        assert_eq!(app.form.draft.speed_limit, 1024 * 1024);
+        let sent = commands(&asked);
+        assert!(matches!(
+            sent.as_slice(),
+            [Command::SetSettings { settings, only: Some(only) }]
+                if settings.speed_limit == 1024 * 1024 && only == &["speed_limit"]
+        ));
+
+        // Custom limit 2.5 MB/s turned off remembers 2.5 MB/s for the next toggle on.
+        app.settings.speed_limit = 2560 * 1024;
+        app.form.draft.speed_limit = 2560 * 1024;
+        app.toggle_speed_limit();
+        assert_eq!(app.settings.speed_limit, 0);
+        assert_eq!(app.settings.last_limit, 2560 * 1024);
+        assert_eq!(app.speed_limit_toggle_state(), (false, 2560 * 1024));
+        app.toggle_speed_limit();
+        assert_eq!(app.settings.speed_limit, 2560 * 1024);
+
+        // Unsaved SettingsForm edits survive a quick speed-limit toggle + Reply::Ok without false "Saved".
+        let (ctx, mut app, _asked) = main_window(vec![]);
+        app.open_settings();
+        app.form.draft.connections = 16;
+        app.form.unsaved = true;
+        app.form.saved_at = None;
+        app.toggle_speed_limit();
+        let (&seq, &intent) = app.pending.iter().next().unwrap();
+        assert_eq!(intent, Intent::SpeedLimit);
+        app.on_incoming(
+            Incoming::Reply {
+                seq,
+                result: Ok(Reply::Ok),
+            },
+            &ctx,
+        );
+        assert!(app.form.unsaved, "unsaved form state must stay intact");
+        assert_eq!(app.form.saved_at, None, "must not flash false Saved");
+        assert_eq!(app.form.draft.connections, 16);
+    }
+
+    #[test]
+    fn drop_in_appends_to_open_batch_dialog_guards_inflight_add_and_handles_disk_bom() {
+        let (_, mut app, asked) = main_window(vec![]);
+        app.open_new("https://a.test/1.zip\nhttps://a.test/2.zip");
+        {
+            let p = app.new_panel.as_mut().unwrap();
+            p.batch = Some(crate::batch::Dialog::preview_of(&p.links));
+        }
+        app.apply_dropped_files(&[egui::DroppedFile {
+            name: "more.url".into(),
+            bytes: Some(std::sync::Arc::from(
+                b"[InternetShortcut]\r\nURL=https://a.test/3.zip\r\n".as_slice(),
+            )),
+            ..Default::default()
+        }]);
+        let chosen = app
+            .new_panel
+            .as_ref()
+            .unwrap()
+            .batch
+            .as_ref()
+            .unwrap()
+            .chosen();
+        assert_eq!(chosen.len(), 3);
+
+        // While `adding` is in flight, drops are ignored and never clobber `adding`.
+        app.submit_batch(false);
+        assert!(app.new_panel.as_ref().unwrap().adding.is_some());
+        let pending_before = app.pending.len();
+        app.apply_dropped_files(&[egui::DroppedFile {
+            name: "extra.url".into(),
+            bytes: Some(std::sync::Arc::from(
+                b"[InternetShortcut]\nURL=https://a.test/4.zip\n".as_slice(),
+            )),
+            ..Default::default()
+        }]);
+        assert!(app.new_panel.as_ref().unwrap().adding.is_some());
+        assert_eq!(app.pending.len(), pending_before);
+        app.new_panel = None;
+
+        // Disk-backed UTF-8 BOM settings JSON imports cleanly in a single bounded read.
+        let dir = std::env::temp_dir().join(format!("sluice-bom-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sluice-settings.json");
+        let custom = Settings {
+            connections: 14,
+            ..Default::default()
+        };
+        let (exported, _) = sluice_core::portable::export_json(&custom).unwrap();
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(exported.as_bytes());
+        std::fs::write(&path, with_bom).unwrap();
+        commands(&asked);
+        app.apply_dropped_files(&[egui::DroppedFile {
+            path: Some(path),
+            ..Default::default()
+        }]);
+        assert_eq!(app.settings.connections, 14);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_enter_opens_containing_folder_for_selected_task() {
+        let tasks = crate::demo::demo_tasks("temp");
+        let id = tasks[0].id;
+        let (ctx, mut app, _asked) = main_window(tasks);
+        app.selection.select_only(id);
+        let ev = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        ctx.input_mut(|i| i.events = vec![ev]);
+        app.handle_keys(&ctx);
+        assert_eq!(app.opened_folders, vec![id]);
     }
 }
 

@@ -333,7 +333,7 @@
     "message": "桌面小窗"
   },
   "feedbackModeQuiet": {
-    "message": "网页上的卡片"
+    "message": "页内卡片"
   },
   "feedbackModeSilent": {
     "message": "只用工具栏图标"
@@ -345,10 +345,10 @@
     "message": "等待确认"
   },
   "feedbackAwaitingHint": {
-    "message": "请在 Sluice 的窗口或工具栏里确认或取消"
+    "message": "请在 Sluice 窗口或工具栏中确认"
   },
   "feedbackReused": {
-    "message": "Sluice 中已有该任务"
+    "message": "已在 Sluice 中"
   },
   "feedbackRefused": {
     "message": "将由 Chrome 下载"
@@ -357,7 +357,7 @@
     "message": "状态未知"
   },
   "feedbackUnknownHint": {
-    "message": "下载可能已开始或未开始，请在工具栏查看 Sluice"
+    "message": "可能已开始或未开始，请在工具栏查看 Sluice"
   },
   "feedbackAddedCount": {
     "message": "已添加 $COUNT$ 个下载",
@@ -389,7 +389,7 @@
     "message": "失败"
   },
   "feedbackDesktopMayShow": {
-    "message": "当前桌面版仍可能弹出窗口"
+    "message": "当前桌面版仍可能显示窗口"
   },
   "feedbackAwaitingBadge": {
     "message": "Sluice：等待确认"

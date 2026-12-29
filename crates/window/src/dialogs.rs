@@ -148,10 +148,51 @@ pub(crate) fn add_note(ui: &mut Ui, lang: Lang, now: f64, p: &crate::app::NewPan
     }
 }
 
+/// Advisory message when known required bytes strictly exceed known free disk bytes.
+pub(crate) fn low_disk_note(lang: Lang, needed: Option<u64>, free: Option<u64>) -> Option<String> {
+    let (Some(need), Some(free)) = (needed, free) else {
+        return None;
+    };
+    (need > 0 && free < need).then(|| lang.low_disk(&fmt::fmt_size(free), &fmt::fmt_size(need)))
+}
+
+/// Queries free disk bytes at most once every 3 seconds per directory (or immediately on change).
+pub(crate) fn cached_free_disk(
+    ctx: &egui::Context,
+    dir: &std::path::Path,
+    now: f64,
+) -> Option<u64> {
+    const TTL: f64 = 3.0;
+    let id = Id::new("free-disk-cache");
+    let hit: Option<(std::path::PathBuf, f64, Option<u64>)> = ctx.data(|d| d.get_temp(id));
+    if let Some((cached_dir, at, free)) = hit
+        && cached_dir == dir
+        && (now - at) >= 0.0
+        && (now - at) < TTL
+    {
+        return free;
+    }
+    let free = crate::win::free_disk_bytes(dir);
+    ctx.data_mut(|d| d.insert_temp(id, (dir.to_path_buf(), now, free)));
+    free
+}
+
+#[cfg(test)]
+pub(crate) fn seed_free_disk(
+    ctx: &egui::Context,
+    dir: &std::path::Path,
+    now: f64,
+    free: Option<u64>,
+) {
+    let id = Id::new("free-disk-cache");
+    ctx.data_mut(|d| d.insert_temp(id, (dir.to_path_buf(), now, free)));
+}
+
 impl App {
     pub fn new_dialog(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
         let now = self.now;
+        let demo = self.demo;
         let dir = self.default_dir();
         let by_kind = self.settings.category_folders;
         let online = self.connected;
@@ -219,10 +260,35 @@ impl App {
                         None => dir.display().to_string(),
                     };
                     if folder(ui, lang, &shown) {
-                        let start = p.dir.clone().unwrap_or(dir);
+                        let start = p.dir.clone().unwrap_or_else(|| dir.clone());
                         p.folder.open(ctx, start, lang.save_to());
                     }
                 });
+                if !demo && links.as_ref().is_some_and(|l| l.len() == 1) {
+                    let plugin_total = p.plugin.found.as_ref().and_then(|f| {
+                        let sum: u64 = f
+                            .files
+                            .iter()
+                            .zip(&p.plugin.picked)
+                            .filter(|(_, on)| **on)
+                            .filter_map(|(file, _)| file.size)
+                            .sum();
+                        (sum > 0).then_some(sum)
+                    });
+                    let needed = p
+                        .probe
+                        .as_ref()
+                        .and_then(|i| i.total)
+                        .filter(|t| *t > 0)
+                        .or(plugin_total);
+                    if let Some(total) = needed {
+                        let target_dir = p.dir.as_deref().unwrap_or(&dir);
+                        let free = cached_free_disk(ctx, target_dir, now);
+                        if let Some(warn) = low_disk_note(lang, Some(total), free) {
+                            say(ui, Tone::Yellow, &warn);
+                        }
+                    }
+                }
                 if let Some(info) = p.probe.as_ref().filter(|i| one && i.variants.len() > 1) {
                     form_row(ui, lang.quality(), |ui| {
                         variant_menu(ui, lang, &info.variants, &mut p.variant);
@@ -595,4 +661,165 @@ fn reveal(ui: &mut Ui, id: &str, k: f32, add: impl FnOnce(&mut Ui)) {
         ui.ctx().request_repaint();
     }
     ui.allocate_space(vec2(ui.available_width(), height * k));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_disk_note_warns_only_when_known_positive_need_exceeds_free() {
+        let mib = 1024 * 1024;
+        // Sufficient or equal space: no warning.
+        assert_eq!(
+            low_disk_note(Lang::Zh, Some(100 * mib), Some(100 * mib)),
+            None
+        );
+        assert_eq!(
+            low_disk_note(Lang::En, Some(100 * mib), Some(101 * mib)),
+            None
+        );
+        // Zero or unknown need / unknown free: no warning.
+        assert_eq!(low_disk_note(Lang::Zh, Some(0), Some(0)), None);
+        assert_eq!(low_disk_note(Lang::En, None, Some(0)), None);
+        assert_eq!(low_disk_note(Lang::Zh, Some(100 * mib), None), None);
+        assert_eq!(low_disk_note(Lang::En, None, None), None);
+        // Strictly less free space than positive need: concise bilingual warning without '!'.
+        let zh = low_disk_note(Lang::Zh, Some(200 * mib), Some(50 * mib)).unwrap();
+        assert!(zh.contains("50 MB") && zh.contains("200 MB"), "{zh}");
+        assert!(!zh.contains(['！', '!']), "{zh}");
+        let en = low_disk_note(Lang::En, Some(200 * mib), Some(50 * mib)).unwrap();
+        assert!(en.contains("50 MB") && en.contains("200 MB"), "{en}");
+        assert!(!en.contains('!'), "{en}");
+    }
+
+    #[test]
+    fn cached_free_disk_reuses_value_within_ttl_per_directory() {
+        let ctx = egui::Context::default();
+        let dir_a = std::path::Path::new(r"C:\Downloads\A");
+        seed_free_disk(&ctx, dir_a, 10.0, Some(1234));
+        assert_eq!(cached_free_disk(&ctx, dir_a, 10.0), Some(1234));
+        assert_eq!(cached_free_disk(&ctx, dir_a, 12.9), Some(1234));
+    }
+
+    #[test]
+    fn new_dialog_shows_low_disk_warning_for_probe_or_plugin_files() {
+        use crate::app::Options;
+        let mib = 1024 * 1024;
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(
+            &cc,
+            Options {
+                lang: Some("en".into()),
+                play: Some(String::new()),
+                ..Default::default()
+            },
+        );
+        app.demo = false;
+        app.connected = true;
+        app.now = 5.0;
+        let target_dir = app.default_dir();
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let render_texts = |ctx: &egui::Context, app: &mut App| -> Vec<String> {
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                texts.clear();
+                let input = egui::RawInput {
+                    time: Some(app.now),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        vec2(900.0, 640.0),
+                    )),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| app.new_dialog(ui.ctx()));
+                for clipped in &out.shapes {
+                    collect_texts(&clipped.shape, &mut texts);
+                }
+            }
+            texts
+        };
+
+        let mut panel = NewPanel {
+            links: "https://example.test/archive.iso".into(),
+            connections: 8,
+            ..Default::default()
+        };
+        panel.probe = Some(ProbeInfo {
+            kind: TaskKind::Http,
+            file_name: "archive.iso".into(),
+            total: Some(500 * mib),
+            resumable: true,
+            content_type: None,
+            etag: None,
+            last_modified: None,
+            variants: Vec::new(),
+        });
+        app.new_panel = Some(panel);
+
+        // Low free space -> warning shown for single probed link.
+        seed_free_disk(&ctx, &target_dir, 5.0, Some(120 * mib));
+        let texts = render_texts(&ctx, &mut app);
+        assert!(
+            texts.iter().any(|t| t.contains("Not enough disk space")),
+            "{texts:?}"
+        );
+
+        // Sufficient free space -> zero clutter.
+        seed_free_disk(&ctx, &target_dir, 5.0, Some(500 * mib));
+        let texts = render_texts(&ctx, &mut app);
+        assert!(
+            !texts.iter().any(|t| t.contains("Not enough disk space")),
+            "{texts:?}"
+        );
+
+        // Picked plugin files total exceeding free space -> warning shown.
+        let p = app.new_panel.as_mut().unwrap();
+        p.probe = None;
+        let resolved = sluice_core::Resolved {
+            plugin: "demo".into(),
+            name: "Bundle".into(),
+            files: vec![
+                sluice_core::ResolvedFile {
+                    request: sluice_core::RequestSpec::new("https://example.test/a.bin"),
+                    name: "a.bin".into(),
+                    path: String::new(),
+                    size: Some(300 * mib),
+                },
+                sluice_core::ResolvedFile {
+                    request: sluice_core::RequestSpec::new("https://example.test/b.bin"),
+                    name: "b.bin".into(),
+                    path: String::new(),
+                    size: Some(400 * mib),
+                },
+            ],
+        };
+        p.plugin.picked = vec![true, false];
+        p.plugin.found = Some(resolved);
+        seed_free_disk(&ctx, &target_dir, 5.0, Some(350 * mib));
+        let texts = render_texts(&ctx, &mut app);
+        assert!(
+            !texts.iter().any(|t| t.contains("Not enough disk space")),
+            "{texts:?}"
+        );
+        app.new_panel.as_mut().unwrap().plugin.picked = vec![true, true];
+        let texts = render_texts(&ctx, &mut app);
+        assert!(
+            texts.iter().any(|t| t.contains("Not enough disk space")),
+            "{texts:?}"
+        );
+    }
 }

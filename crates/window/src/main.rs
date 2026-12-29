@@ -8,6 +8,7 @@ pub mod batch;
 mod demo;
 mod dialogs;
 mod drag_out;
+mod drop_in;
 mod fmt;
 mod glyphs;
 mod gpu;
@@ -56,6 +57,13 @@ fn parse_args(args: &[String]) -> Options {
                 }
             }
             "--after-all" => opt.mode = Mode::AfterAll,
+            "--focus" => {
+                if let Some(id) = args.get(i + 1).and_then(|v| v.parse::<u64>().ok()) {
+                    opt.mode = Mode::Main;
+                    opt.focus = Some(sluice_core::TaskId(id));
+                    i += 1;
+                }
+            }
             "--play" => {
                 opt.play = args.get(i + 1).cloned();
                 i += 1;
@@ -113,7 +121,7 @@ fn main() {
         match win::InstanceLock::acquire(&name) {
             Some(l) => Some(l),
             None => {
-                win::show_existing_window("Sluice");
+                win::focus_existing_window("Sluice", opt.focus);
                 return;
             }
         }
@@ -221,6 +229,9 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
                     && let RawWindowHandle::Win32(w32) = handle.as_raw()
                 {
                     win::set_hwnd(w32.hwnd.get());
+                    if opt.mode == Mode::Main {
+                        drag_out::install_for_main_window(cc.egui_ctx.clone());
+                    }
                 }
             }
             if glass {
@@ -235,4 +246,25 @@ fn run(mut opt: Options, headless: bool, glass: bool, any_gpu: bool) -> eframe::
             Ok(Box::new(App::new(cc, opt)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_reads_focus_in_main_mode() {
+        let opt = parse_args(&args(&["--focus", "1042"]));
+        assert_eq!(opt.mode, Mode::Main);
+        assert_eq!(opt.focus, Some(sluice_core::TaskId(1042)));
+
+        let bad = parse_args(&args(&["--focus", "not-a-number", "--lang", "en"]));
+        assert_eq!(bad.mode, Mode::Main);
+        assert_eq!(bad.focus, None);
+        assert_eq!(bad.lang.as_deref(), Some("en"));
+    }
 }
