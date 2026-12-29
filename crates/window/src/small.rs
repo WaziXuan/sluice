@@ -737,7 +737,7 @@ impl App {
         let Some(mut s) = self.small.take() else {
             return;
         };
-        let after = self.around.map(|a| a.after).unwrap_or_default();
+        let after = self.around.as_ref().map(|a| a.after).unwrap_or_default();
         let error = s.error.clone();
         // Guard `run_now` against stray clicks/keys on popup or mode transitions.
         let opened = *s.opened.get_or_insert(now);

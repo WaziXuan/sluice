@@ -321,7 +321,7 @@ impl App {
                 }
             }
         };
-        let second = match self.around.map(|a| a.after) {
+        let second = match self.around.as_ref().map(|a| a.after) {
             Some(after) if after.action != sluice_core::protocol::AfterAction::None => {
                 let note = match (after.action, after.countdown_secs) {
                     (action, Some(secs)) => lang.after_countdown_short(action, secs),
@@ -382,7 +382,11 @@ impl App {
             .on_hover_cursor(CursorIcon::PointingHand);
         let ctx = ui.ctx().clone();
         let (limit_on, limit_bytes) = self.speed_limit_toggle_state();
-        let current_after = self.around.map(|a| a.after.action).unwrap_or_default();
+        let current_after = self
+            .around
+            .as_ref()
+            .map(|a| a.after.action)
+            .unwrap_or_default();
         let (mut toggle_limit, mut menu_act, mut new_after) = (false, None, None);
         egui::Popup::context_menu(&resp).show(|ui| {
             menu_space(ui);

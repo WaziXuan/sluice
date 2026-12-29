@@ -10,7 +10,7 @@ const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Star
 const NAME: &str = "Sluice";
 
 /// A copy with its own data or pipe would not be the one that starts with Windows.
-fn set_apart() -> bool {
+pub(crate) fn set_apart() -> bool {
     ["SLUICE_HOME", "SLUICE_PIPE"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
@@ -155,6 +155,22 @@ pub fn set(exe: &Path, on: bool) -> std::io::Result<()> {
     }
     let _ = (exe, on);
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Writes the default `(Default)` string value of `HKCU\<key>` when not running isolated.
+pub(crate) fn register_hkcu_default(key: &str, value: &str) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    if !set_apart() {
+        registry::write(
+            windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+            key,
+            "",
+            value,
+        )?;
+        return Ok(true);
+    }
+    let _ = (key, value);
+    Ok(false)
 }
 
 #[cfg(test)]

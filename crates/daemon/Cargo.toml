@@ -41,6 +41,10 @@ path = "src/fake_window.rs"
 name = "fake-update"
 path = "src/fake_update.rs"
 
+[build-dependencies]
+flate2.workspace = true
+serde_json.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 sluice-testserver.workspace = true

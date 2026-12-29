@@ -394,6 +394,7 @@ fn fresh_after_all(lang: &str, action: sluice_core::protocol::AfterAction) -> Wi
             action,
             countdown_secs: Some(45),
         },
+        ..Default::default()
     });
     app.small = Some(crate::app::Small::new(TaskId(0)));
     Window {

@@ -626,7 +626,7 @@ fn the_switch_for_starting_with_windows_shows_what_was_asked_last() {
     app.request(Command::Surroundings, Intent::Surroundings);
     let first = seq(&asked(&from), &Command::Surroundings);
     app.on_incoming(answer(first, Startup::Blocked), &ctx);
-    assert_eq!(app.around.unwrap().startup, Startup::Blocked);
+    assert_eq!(app.around.as_ref().unwrap().startup, Startup::Blocked);
 
     // An answer that is older than the click does not turn the switch back.
     app.request(Command::Surroundings, Intent::Surroundings);
@@ -635,10 +635,36 @@ fn the_switch_for_starting_with_windows_shows_what_was_asked_last() {
     let old = seq(&sent, &Command::Surroundings);
     let new = seq(&sent, &Command::SetStartup { on: true });
     app.on_incoming(answer(old, Startup::Blocked), &ctx);
-    assert_eq!(app.around.unwrap().startup, Startup::On);
+    assert_eq!(app.around.as_ref().unwrap().startup, Startup::On);
     app.on_incoming(answer(new, Startup::On), &ctx);
-    assert_eq!(app.around.unwrap().startup, Startup::On);
+    assert_eq!(app.around.as_ref().unwrap().startup, Startup::On);
     assert!(app.extension_missing());
+
+    // A late poll sent before `UnpackExtension` cannot revert the newly unpacked version.
+    app.request(Command::Surroundings, Intent::Surroundings);
+    app.unpack_extension(&ctx, true, false, false);
+    let sent = asked(&from);
+    let stale_poll = seq(&sent, &Command::Surroundings);
+    let unpack_seq = seq(&sent, &Command::UnpackExtension);
+    app.on_incoming(
+        Incoming::Reply {
+            seq: unpack_seq,
+            result: Ok(Reply::Surroundings {
+                found: Surroundings {
+                    extension_version: Some(crate::app::APP_VERSION.into()),
+                    ..Default::default()
+                },
+            }),
+        },
+        &ctx,
+    );
+    app.on_incoming(answer(stale_poll, Startup::On), &ctx);
+    assert_eq!(
+        app.around
+            .as_ref()
+            .and_then(|a| a.extension_version.as_deref()),
+        Some(crate::app::APP_VERSION)
+    );
 }
 
 struct TempJson(PathBuf);

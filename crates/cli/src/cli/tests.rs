@@ -206,6 +206,8 @@ fn rejects_bad_arguments() {
         &["settings", "export", "a.json", "extra.json"],
         &["settings", "export", ""],
         &["settings", "import", "--bogus", "a.json"],
+        &["extension", "install"],
+        &["extension", "unpack", "extra"],
     ];
     for case in cases {
         assert!(parse(case).is_err(), "should reject {case:?}");
@@ -292,4 +294,12 @@ fn parses_settings_export_and_import() {
     );
 
     assert_eq!(parse(&["settings", "--help"]).unwrap().cli, Cli::Help);
+    assert_eq!(
+        parse(&["extension"]).unwrap().cli,
+        Cli::Client(ClientCommand::ExtensionStatus)
+    );
+    let unpack = parse(&["extension", "unpack", "--json"]).unwrap();
+    assert!(unpack.json);
+    assert_eq!(unpack.cli, Cli::Client(ClientCommand::ExtensionUnpack));
+    assert_eq!(parse(&["extension", "--help"]).unwrap().cli, Cli::Help);
 }

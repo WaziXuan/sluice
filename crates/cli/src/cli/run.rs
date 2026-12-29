@@ -151,6 +151,8 @@ async fn run_client(command: ClientCommand, json: bool) -> i32 {
         }
         ClientCommand::SettingsExport(path) => run_settings_export(&client, &path, json).await,
         ClientCommand::SettingsImport(path) => run_settings_import(&client, &path, json).await,
+        ClientCommand::ExtensionStatus => run_extension(&client, false, json).await,
+        ClientCommand::ExtensionUnpack => run_extension(&client, true, json).await,
         ClientCommand::Quit => run_quit(&client, json).await,
     }
 }
@@ -517,6 +519,67 @@ async fn run_settings_import(client: &Client, path: &std::path::Path, json: bool
     }
 }
 
+async fn run_extension(client: &Client, unpack: bool, json: bool) -> i32 {
+    let cmd = if unpack {
+        Command::UnpackExtension
+    } else {
+        Command::Surroundings
+    };
+    let found = match client.request(cmd).await {
+        Ok(Reply::Surroundings { found }) => found,
+        Ok(other) => return report_error(json, &output::unexpected_reply(&other), EXIT_FAILURE),
+        Err(error) => return report_error(json, &error, EXIT_FAILURE),
+    };
+    let app_version = env!("CARGO_PKG_VERSION");
+    let path = found
+        .extension_dir
+        .as_ref()
+        .map(|p| p.display().to_string());
+    if json {
+        return finish_json(&json!({
+            "unpacked": found.extension_version.is_some(),
+            "version": found.extension_version,
+            "app_version": app_version,
+            "connected": found.extension,
+            "path": path,
+        }));
+    }
+    let shown_path = path.as_deref().unwrap_or("-");
+    if unpack {
+        let ver = found.extension_version.as_deref().unwrap_or(app_version);
+        println!(
+            "{}",
+            say!(
+                "已解压浏览器扩展 v{ver}：{shown_path}",
+                "Unpacked browser extension v{ver}: {shown_path}"
+            )
+        );
+    } else {
+        let conn = if found.extension {
+            pick("已连接过", "connected")
+        } else {
+            pick("尚未连接", "not connected yet")
+        };
+        match found.extension_version.as_deref() {
+            Some(ver) => println!(
+                "{}",
+                say!(
+                    "浏览器扩展 v{ver}（{conn}）：{shown_path}",
+                    "Browser extension v{ver} ({conn}): {shown_path}"
+                )
+            ),
+            None => println!(
+                "{}",
+                say!(
+                    "浏览器扩展尚未解压（{conn}），目标目录：{shown_path}",
+                    "Browser extension not unpacked ({conn}), target folder: {shown_path}"
+                )
+            ),
+        }
+    }
+    EXIT_OK
+}
+
 async fn run_quit(client: &Client, json: bool) -> i32 {
     match client.request(Command::Quit).await {
         Ok(Reply::Ok) => {
@@ -587,6 +650,7 @@ const USAGE_ZH: &str = "sluicectl — Sluice 下载管理器的命令行
   sluicectl tune <编号> [-l 限速] [-c 连接数] [--json]
   sluicectl settings export <文件> [--json]
   sluicectl settings import <文件> [--json]
+  sluicectl extension [unpack] [--json]
   sluicectl quit [--json]
   sluicectl mcp
 
@@ -626,6 +690,7 @@ Usage:
   sluicectl tune <number> [-l limit] [-c connections] [--json]
   sluicectl settings export <file> [--json]
   sluicectl settings import <file> [--json]
+  sluicectl extension [unpack] [--json]
   sluicectl quit [--json]
   sluicectl mcp
 

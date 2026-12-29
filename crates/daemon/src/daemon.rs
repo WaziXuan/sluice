@@ -139,6 +139,9 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
             Ok(false) => {}
             Err(e) => log.warn(&format!("cannot update the file for Chrome: {e}")),
         }
+        if let Err(e) = crate::host_file::register_manifest(&dir.join(crate::swap::INSTALLED)) {
+            log.warn(&format!("cannot register native messaging host: {e}"));
+        }
     }
 
     let store = match Store::open(home.clone()) {
@@ -212,7 +215,8 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
     let updater = Updater::start(
         Around {
             home: home.clone(),
-            dir: program_dir,
+            exe_dir: exe_dir.clone(),
+            dir: program_dir.clone(),
             manager: manager.clone(),
             windows: windows.clone(),
             quit: {
@@ -275,7 +279,7 @@ pub async fn run(args: Args, log: Arc<Log>, home: PathBuf) -> i32 {
         progress,
         bridge,
         updater: updater.clone(),
-        computer: Arc::new(Computer::new(&home, exe_dir)),
+        computer: Arc::new(Computer::new(&home, exe_dir, program_dir, Arc::clone(&log))),
         after: after.clone(),
         power_tx,
     });
@@ -1079,33 +1083,85 @@ fn announce(notices: &Notices, notice: Notice, log: &Arc<Log>) {
     });
 }
 
-/// What the service finds around it, and the one thing it changes there.
+/// What the service finds around it, and what it can prepare there.
 struct Computer {
+    home: PathBuf,
     exe: PathBuf,
     exe_dir: Option<PathBuf>,
+    program_dir: Option<PathBuf>,
     /// There once the browser extension has called.
     mark: PathBuf,
     extension: AtomicBool,
+    log: Arc<Log>,
 }
 
 impl Computer {
-    fn new(home: &std::path::Path, exe_dir: Option<PathBuf>) -> Self {
+    fn new(
+        home: &std::path::Path,
+        exe_dir: Option<PathBuf>,
+        program_dir: Option<PathBuf>,
+        log: Arc<Log>,
+    ) -> Self {
         let mark = home.join("extension-seen");
         Self {
+            home: home.to_path_buf(),
             exe: std::env::current_exe().unwrap_or_default(),
             exe_dir,
+            program_dir,
             extension: AtomicBool::new(mark.exists()),
             mark,
+            log,
         }
     }
 
+    fn extension_root(&self) -> PathBuf {
+        crate::extension::root_dir(
+            &self.home,
+            self.exe_dir.as_deref(),
+            self.program_dir.as_deref(),
+        )
+    }
+
     fn found(&self, after_all: &AfterAll) -> Surroundings {
+        let root = self.extension_root();
         Surroundings {
             startup: crate::startup::now(&self.exe),
             ffmpeg: crate::tools::find_ffmpeg(self.exe_dir.as_deref()).is_some(),
             extension: self.extension.load(Ordering::SeqCst),
+            extension_dir: Some(crate::extension::folder(&root)),
+            extension_version: crate::extension::current_version(&root),
             after: after_all.status(),
         }
+    }
+
+    fn unpack_extension(&self) -> Result<()> {
+        let root = self.extension_root();
+        crate::extension::unpack_embedded(&root, crate::update::VERSION)
+            .map_err(|e| Error::new(ErrorKind::Io, format!("无法解压浏览器扩展：{e}")))?;
+        // Write `com.wazixuan.sluice.json` into `program_dir` only for installed copies;
+        // non-installed copies keep it in `home` so `exe_dir` is never mistaken for `INSTALLED`.
+        let host_exe = self
+            .exe_dir
+            .as_ref()
+            .map(|d| d.join("sluice-host.exe"))
+            .filter(|p| p.is_file());
+        if let Some(host_exe) = host_exe {
+            let manifest_dir = self.program_dir.as_deref().unwrap_or(&self.home);
+            if let Err(e) = crate::host_file::ensure(manifest_dir, &host_exe) {
+                self.log
+                    .warn(&format!("cannot register native messaging host: {e}"));
+            }
+        } else {
+            self.log.warn(
+                "sluice-host.exe not found beside sluice.exe; skipped native host registration",
+            );
+        }
+        self.log.info(&format!(
+            "unpacked browser extension {} to {}",
+            crate::update::VERSION,
+            crate::extension::folder(&root).display()
+        ));
+        Ok(())
     }
 
     fn set_startup(&self, on: bool) -> Result<()> {
@@ -1302,6 +1358,7 @@ impl Handler for ServiceHandler {
                 Box::pin(async move { Reply::Bridge { status } })
             }
             command @ (Command::Surroundings
+            | Command::UnpackExtension
             | Command::SetStartup { .. }
             | Command::SetAfterAction { .. }
             | Command::RunAfterActionNow
@@ -1312,6 +1369,7 @@ impl Handler for ServiceHandler {
                 Box::pin(async move {
                     let look = move || {
                         match command {
+                            Command::UnpackExtension => computer.unpack_extension(),
                             Command::SetStartup { on } => computer.set_startup(on),
                             Command::SetAfterAction { action } => {
                                 after.set(action);

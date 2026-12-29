@@ -58,8 +58,10 @@ export function isNewer(version, than) {
  * function given back does: when there is nothing to do, and once for each version.
  */
 export function followFolder({ busy }) {
+  let checking = false;
   return async () => {
-    if (busy()) return;
+    if (checking || busy()) return;
+    checking = true;
     try {
       const response = await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' });
       const { version } = await response.json();
@@ -69,6 +71,8 @@ export function followFolder({ busy }) {
       if (!busy()) chrome.runtime.reload();
     } catch {
       // The folder is just being changed, or is gone.
+    } finally {
+      checking = false;
     }
   };
 }

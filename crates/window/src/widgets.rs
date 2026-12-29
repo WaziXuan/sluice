@@ -431,15 +431,26 @@ pub fn icon_button(ui: &mut Ui, code: char, tip: &str) -> Response {
 const COPY_HOLD: f64 = 1.2;
 
 fn copy_state(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug) -> (Id, f64, bool) {
-    let stamp_id = ui.id().with(("copy-ok", id_salt));
+    let stamp_id = ui.id().with(("copy-ok", &id_salt));
+    let global_id = Id::new(("copy-ok-global", &id_salt));
     let now = ui.input(|i| i.time);
-    let until: Option<f64> = ui.data(|d| d.get_temp(stamp_id));
+    let local_until: Option<f64> = ui.data(|d| d.get_temp(stamp_id));
+    let global_until: Option<f64> = ui.data(|d| d.get_temp(global_id));
+    let until = match (local_until, global_until) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     let copied = until.is_some_and(|u| u > now);
     if let Some(u) = until.filter(|u| *u > now) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64((u - now).max(0.02)));
-    } else if until.is_some() {
-        ui.data_mut(|d| d.remove::<f64>(stamp_id));
+    } else {
+        if local_until.is_some() {
+            ui.data_mut(|d| d.remove::<f64>(stamp_id));
+        }
+        if global_until.is_some() {
+            ui.data_mut(|d| d.remove::<f64>(global_id));
+        }
     }
     (stamp_id, now, copied)
 }
@@ -448,6 +459,17 @@ fn mark_copied(ui: &mut Ui, stamp_id: Id, now: f64) {
     ui.data_mut(|d| d.insert_temp(stamp_id, now + COPY_HOLD));
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_secs_f64(COPY_HOLD));
+}
+
+/// Flashes a `copy_button` / `copy_icon_button` matching `id_salt` as copied for 1.2s.
+pub fn flash_copied(
+    ctx: &egui::Context,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    now: f64,
+) {
+    let global_id = Id::new(("copy-ok-global", &id_salt));
+    ctx.data_mut(|d| d.insert_temp(global_id, now + COPY_HOLD));
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(COPY_HOLD));
 }
 
 /// A copy symbol button that turns into a green tick for a moment after it is clicked.

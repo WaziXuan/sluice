@@ -120,6 +120,8 @@ struct Inner {
     source: Option<String>,
     pace: Pace,
     home: PathBuf,
+    /// The folder of the running binary, used to locate a portable `extension/` folder.
+    exe_dir: Option<PathBuf>,
     /// The program folder, when it is one the install script made.
     dir: Option<PathBuf>,
     manager: Manager,
@@ -184,6 +186,7 @@ pub fn installed(exe_dir: Option<&Path>) -> Option<PathBuf> {
 /// What the updater needs from the service around it.
 pub struct Around {
     pub home: PathBuf,
+    pub exe_dir: Option<PathBuf>,
     pub dir: Option<PathBuf>,
     pub manager: Manager,
     pub windows: WindowLauncher,
@@ -209,6 +212,7 @@ impl Updater {
             source,
             pace,
             home: around.home,
+            exe_dir: around.exe_dir,
             dir: around.dir,
             manager: around.manager,
             windows: around.windows,
@@ -302,17 +306,40 @@ impl Updater {
         .await;
     }
 
-    /// The extension in the program folder belongs to these programs. An update replaces
-    /// only them, so the new version fetches its extension once it has proved itself.
+    /// Keeps an existing unpacked extension folder at the version of these programs.
+    /// Offline builds sync immediately from the embedded bundle; custom update URLs
+    /// exercise the signed release bundle path.
     async fn bring_extension(self) {
         let inner = &self.0;
-        let (Some(source), Some(dir)) = (&inner.source, &inner.dir) else {
-            return;
-        };
-        if let Err(e) = extension::settle(dir) {
+        let target =
+            extension::root_dir(&inner.home, inner.exe_dir.as_deref(), inner.dir.as_deref());
+        if let Err(e) = extension::settle(&target) {
             let text = format!("cannot put the extension back: {e}");
             inner.log.warn(&text);
         }
+        if !extension::outdated(&target, VERSION) {
+            return;
+        }
+        if std::env::var_os("SLUICE_UPDATE_URL").is_none() {
+            let folder = target.clone();
+            match tokio::task::spawn_blocking(move || extension::unpack_embedded(&folder, VERSION))
+                .await
+            {
+                Ok(Ok(())) => {
+                    inner.log.info("the browser extension was updated");
+                    return;
+                }
+                Ok(Err(e)) => inner
+                    .log
+                    .warn(&format!("cannot sync embedded browser extension: {e}")),
+                Err(e) => inner
+                    .log
+                    .warn(&format!("cannot sync embedded browser extension: {e}")),
+            }
+        }
+        let (Some(source), Some(dir)) = (&inner.source, &inner.dir) else {
+            return;
+        };
         let mut failures = 0;
         while extension::outdated(dir, VERSION) {
             match self.fetch_extension(source, dir).await {

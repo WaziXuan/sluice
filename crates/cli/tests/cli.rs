@@ -781,3 +781,43 @@ async fn settings_export_and_import_round_trip_and_strip_proxy_auth() {
 
     running.shutdown().await;
 }
+
+#[tokio::test]
+async fn extension_status_and_unpack_round_trip() {
+    let home = temp_home();
+    let pipe = unique_pipe_name("cli-ext");
+    let running = start_daemon(&pipe, Settings::default()).await;
+    {
+        let mut state = lock(&running.daemon.state);
+        state.surroundings.extension_dir =
+            Some("C:/Users/test/AppData/Local/Sluice/extension".into());
+        state.surroundings.extension_version = None;
+        state.surroundings.extension = false;
+    }
+
+    let status = run_cli(&pipe, home.path(), &["extension", "--json"]).await;
+    assert_eq!(status.code, 0, "{}", status.stderr);
+    let val = parser(&status);
+    assert_eq!(val["unpacked"], false);
+    assert!(val["version"].is_null());
+    assert_eq!(val["connected"], false);
+
+    let unpacked = run_cli(&pipe, home.path(), &["extension", "unpack", "--json"]).await;
+    assert_eq!(unpacked.code, 0, "{}", unpacked.stderr);
+    let val = parser(&unpacked);
+    assert_eq!(val["unpacked"], true);
+    assert_eq!(val["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(val["path"], "C:/Users/test/AppData/Local/Sluice/extension");
+
+    let en = sluicectl(&pipe, home.path(), &["extension", "unpack"])
+        .env("SLUICE_LANG", "en")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(en.status.code(), Some(0));
+    let en_text = String::from_utf8(en.stdout).unwrap();
+    assert!(en_text.contains("Unpacked browser extension"), "{en_text}");
+    assert!(en_text.is_ascii(), "{en_text}");
+
+    running.shutdown().await;
+}

@@ -463,6 +463,28 @@ async fn the_service_says_what_it_found_and_marks_a_wanted_end() {
     let refused = running.client.request(change).await;
     assert!(refused.is_err(), "{refused:?}");
     assert!(!first.extension);
+    assert_eq!(first.extension_version, None);
+    let expected_ext = running.home.path().join("extension");
+    assert_eq!(first.extension_dir.as_deref(), Some(expected_ext.as_path()));
+
+    // One-click unpack extracts the embedded bundle into SLUICE_HOME/extension.
+    let unpacked = found(ask(IpcCommand::UnpackExtension).await);
+    let own = env!("CARGO_PKG_VERSION");
+    assert_eq!(unpacked.extension_version.as_deref(), Some(own));
+    assert!(expected_ext.join("manifest.json").is_file());
+    assert!(expected_ext.join("background.js").is_file());
+
+    // Simulate an older unpacked extension on disk, then verify one-click update replaces it.
+    fs::write(expected_ext.join("manifest.json"), r#"{"version":"0.1.0"}"#)
+        .expect("downgrade manifest");
+    fs::write(expected_ext.join("obsolete.js"), "old").expect("stale file");
+    let downgraded = found(ask(IpcCommand::Surroundings).await);
+    assert_eq!(downgraded.extension_version.as_deref(), Some("0.1.0"));
+
+    let updated = found(ask(IpcCommand::UnpackExtension).await);
+    assert_eq!(updated.extension_version.as_deref(), Some(own));
+    assert!(!expected_ext.join("obsolete.js").exists());
+
     ask(IpcCommand::ExtensionHere).await;
     assert!(found(ask(IpcCommand::Surroundings).await).extension);
 
@@ -475,4 +497,51 @@ async fn the_service_says_what_it_found_and_marks_a_wanted_end() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(sluice_core::home::stopped(&home));
+}
+
+#[tokio::test]
+async fn an_existing_outdated_extension_folder_syncs_offline_on_startup() {
+    let home = tempfile::tempdir().expect("home");
+    let ext = home.path().join("extension");
+    fs::create_dir_all(&ext).expect("ext dir");
+    fs::write(ext.join("manifest.json"), r#"{"version":"0.1.0"}"#).expect("old manifest");
+    fs::write(ext.join("legacy.js"), "old").expect("legacy file");
+
+    let pipe = format!(
+        "sluice-ndm-extsync-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    );
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sluice"))
+        .args(["--no-tray", "--no-window"])
+        .env("SLUICE_HOME", home.path())
+        .env("SLUICE_PIPE", &pipe)
+        .env("SLUICE_NDM_PORT", free_port().to_string())
+        .spawn()
+        .expect("spawn daemon");
+    let deadline = Instant::now() + LIMIT;
+    let client = loop {
+        match Client::connect(&pipe).await {
+            Ok(client) => break client,
+            Err(err) => assert!(Instant::now() < deadline, "no service: {err:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let own = env!("CARGO_PKG_VERSION");
+    loop {
+        if let Ok(Reply::Surroundings { found }) = client.request(IpcCommand::Surroundings).await
+            && found.extension_version.as_deref() == Some(own)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "offline extension sync timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(!ext.join("legacy.js").exists());
+    assert!(ext.join("background.js").is_file());
+    let _ = client.request(IpcCommand::Quit).await;
+    let _ = child.wait();
 }

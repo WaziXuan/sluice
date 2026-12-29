@@ -47,6 +47,8 @@ pub enum ClientCommand {
     },
     SettingsExport(PathBuf),
     SettingsImport(PathBuf),
+    ExtensionStatus,
+    ExtensionUnpack,
     Quit,
 }
 
@@ -244,6 +246,7 @@ where
         "limit" => parse_limit_command(&mut parser, &mut json)?,
         "tune" => parse_tune(&mut parser, &mut json)?,
         "settings" => parse_settings(&mut parser, &mut json)?,
+        "extension" => parse_extension(&mut parser, &mut json)?,
         "quit" => parse_plain(&mut parser, &mut json, || Cli::Client(ClientCommand::Quit))?,
         "mcp" => parse_plain(&mut parser, &mut json, || Cli::Mcp)?,
         other => return Err(say!("未知的子命令：{other}", "Unknown command: {other}")),
@@ -588,4 +591,18 @@ fn parse_settings(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, S
         )
     })?;
     Ok(Cli::Client(make(path)))
+}
+
+fn parse_extension(parser: &mut lexopt::Parser, json: &mut bool) -> Result<Cli, String> {
+    let Some([action]) = values(parser, json)? else {
+        return Ok(Cli::Help);
+    };
+    match action.as_deref() {
+        None => Ok(Cli::Client(ClientCommand::ExtensionStatus)),
+        Some("unpack") => Ok(Cli::Client(ClientCommand::ExtensionUnpack)),
+        Some(other) => Err(say!(
+            "未知的 extension 操作：{other}（支持 unpack 或不带参数查看状态）",
+            "Unknown extension action: {other} (use unpack, or no argument for status)"
+        )),
+    }
 }

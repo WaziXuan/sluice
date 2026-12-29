@@ -50,7 +50,10 @@ if ($TestRoot) {
 }
 $InstallDir = Join-Path $Local 'Programs\Sluice'
 $DataDir = Join-Path $Local 'Sluice'
-$RegHostsKey = "$Software\Google\Chrome\NativeMessagingHosts\$HostName"
+$RegHostsKeys = @(
+    "$Software\Google\Chrome\NativeMessagingHosts\$HostName",
+    "$Software\Microsoft\Edge\NativeMessagingHosts\$HostName"
+)
 $RunKey = "$Software\Microsoft\Windows\CurrentVersion\Run"
 $RunValueName = 'Sluice'
 $UninstallKey = "$Software\Microsoft\Windows\CurrentVersion\Uninstall\Sluice"
@@ -91,10 +94,12 @@ if (@(Get-Installed 'sluice.exe').Count -gt 0 -and (Test-Path -LiteralPath $ctlP
 }
 
 # 2. Native Messaging 注册（先删，浏览器就不会再启动 sluice-host.exe）、开机启动、开始菜单
-if (Test-Path -LiteralPath $RegHostsKey) {
-    if ($PSCmdlet.ShouldProcess($RegHostsKey, (Say '删除 Native Messaging 主机注册' 'Remove the native messaging host'))) {
-        Remove-Item -LiteralPath $RegHostsKey -Recurse -Force
-        Write-Step (Say "已删除注册表项 $RegHostsKey" "Removed the registry key $RegHostsKey")
+foreach ($regKey in $RegHostsKeys) {
+    if (Test-Path -LiteralPath $regKey) {
+        if ($PSCmdlet.ShouldProcess($regKey, (Say '删除 Native Messaging 主机注册' 'Remove the native messaging host'))) {
+            Remove-Item -LiteralPath $regKey -Recurse -Force
+            Write-Step (Say "已删除注册表项 $regKey" "Removed the registry key $regKey")
+        }
     }
 }
 

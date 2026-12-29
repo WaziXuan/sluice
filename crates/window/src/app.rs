@@ -60,6 +60,24 @@ pub enum View {
     Settings,
 }
 
+/// Version of this desktop build, matched against unpacked `extension/manifest.json`.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// True when `current` is strictly older than `target` (or unparseable and different).
+pub(crate) fn version_older(current: &str, target: &str) -> bool {
+    let parse = |v: &str| -> Option<[u64; 3]> {
+        let mut it = v.trim().trim_start_matches('v').split('.');
+        let a = it.next()?.parse().ok()?;
+        let b = it.next()?.parse().ok()?;
+        let c = it.next()?.parse().ok()?;
+        it.next().is_none().then_some([a, b, c])
+    };
+    match (parse(current), parse(target)) {
+        (Some(cur), Some(tgt)) => cur < tgt,
+        _ => current.trim() != target.trim(),
+    }
+}
+
 /// What a request was for, so its answer reaches the right place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Intent {
@@ -76,6 +94,12 @@ pub enum Intent {
     SpeedLimit,
     Bridge,
     Surroundings,
+    /// One-click unpack or update of the embedded browser extension folder.
+    UnpackExtension {
+        copy_path: bool,
+        reveal_folder: bool,
+        is_update: bool,
+    },
     /// The switch for starting with Windows.
     Startup,
     /// Post-download sleep/shutdown command.
@@ -580,6 +604,8 @@ pub struct App {
     /// What the service found on this computer. `None`: not known yet.
     pub around: Option<Surroundings>,
     around_at: f64,
+    /// Highest `seq` whose `Reply::Surroundings` was applied, guarding against late poll replies.
+    around_seq: u64,
     /// True once `Mode::AfterAll` has received at least one `Surroundings` reply.
     after_seen: bool,
     pub update: Option<UpdateStatus>,
@@ -617,6 +643,8 @@ pub struct App {
     pub(crate) dragged_files: Vec<Vec<PathBuf>>,
     #[cfg(test)]
     pub(crate) opened_folders: Vec<TaskId>,
+    #[cfg(test)]
+    pub(crate) opened_paths: Vec<PathBuf>,
     pub details_open: bool,
     pub details_height: f32,
     pub scroll_to: Option<TaskId>,
@@ -719,6 +747,10 @@ impl App {
                 startup: Startup::On,
                 ffmpeg: true,
                 extension: true,
+                extension_dir: Some(
+                    r"C:\Users\Demo\AppData\Local\Programs\Sluice\extension".into(),
+                ),
+                extension_version: Some(APP_VERSION.into()),
                 after: if opt.mode == Mode::AfterAll {
                     AfterStatus {
                         action: AfterAction::Sleep,
@@ -729,6 +761,7 @@ impl App {
                 },
             }),
             around_at: 0.0,
+            around_seq: 0,
             after_seen: false,
             update: None,
             update_at: 0.0,
@@ -757,6 +790,8 @@ impl App {
             dragged_files: Vec::new(),
             #[cfg(test)]
             opened_folders: Vec::new(),
+            #[cfg(test)]
+            opened_paths: Vec::new(),
             details_open: !saved.details_closed,
             details_height: 0.0,
             scroll_to: None,
@@ -1149,6 +1184,7 @@ impl App {
                     s.waiting = 0;
                 }
                 (self.bridge, self.around) = (None, None);
+                self.around_seq = 0;
             }
             Incoming::Tasks { tasks } => {
                 // What a lost connection kept from being removed shows up again.
@@ -1331,7 +1367,7 @@ impl App {
                 if !matches!(self.filter, Filter::All | Filter::Active) {
                     self.show(Filter::All);
                 }
-                self.on_answer(reply, intent, ctx);
+                self.on_answer(seq, reply, intent, ctx);
             }
             return self.on_added(seq, refusal);
         }
@@ -1351,12 +1387,12 @@ impl App {
                 }
                 self.on_probe(seq, Err(reason));
             }
-            Ok(reply) => self.on_answer(reply, intent, ctx),
+            Ok(reply) => self.on_answer(seq, reply, intent, ctx),
             Err(e) => self.on_refusal(e, intent),
         }
     }
 
-    fn on_answer(&mut self, reply: Reply, intent: Intent, ctx: &egui::Context) {
+    fn on_answer(&mut self, seq: u64, reply: Reply, intent: Intent, ctx: &egui::Context) {
         match (intent, reply) {
             (Intent::SmallStep, reply) => {
                 if let Some(s) = &mut self.small {
@@ -1402,11 +1438,15 @@ impl App {
             }
             (Intent::Bridge, Reply::Bridge { status }) => self.bridge = Some(status),
             (intent, Reply::Surroundings { found }) => {
+                if intent == Intent::Surroundings && seq < self.around_seq {
+                    return;
+                }
+                self.around_seq = self.around_seq.max(seq);
                 // Keep in-flight optimistic updates from being reverted by an older poll.
                 let newer_startup = self.pending.values().any(|i| *i == Intent::Startup);
                 let newer_after = self.pending.values().any(|i| *i == Intent::After);
                 let mut next = found;
-                if let Some(prev) = self.around {
+                if let Some(prev) = &self.around {
                     if intent != Intent::Startup && newer_startup {
                         next.startup = prev.startup;
                     }
@@ -1414,10 +1454,32 @@ impl App {
                         next.after = prev.after;
                     }
                 }
+                if let Intent::UnpackExtension {
+                    copy_path,
+                    reveal_folder,
+                    is_update,
+                } = intent
+                {
+                    if copy_path && let Some(dir) = &next.extension_dir {
+                        ctx.copy_text(dir.display().to_string());
+                        crate::widgets::flash_copied(ctx, "ext-path", self.now);
+                    }
+                    if reveal_folder && let Some(dir) = next.extension_dir.clone() {
+                        self.open_extension_folder(dir);
+                    }
+                    let note = if is_update {
+                        let ver = next.extension_version.as_deref().unwrap_or(APP_VERSION);
+                        self.lang.extension_updated(ver)
+                    } else {
+                        self.lang.extension_unpacked_toast().to_string()
+                    };
+                    self.toast(note, Tone::Green);
+                }
+                let action = next.after.action;
                 self.around = Some(next);
                 if self.mode == Mode::AfterAll && !self.demo {
                     self.after_seen = true;
-                    if next.after.action == AfterAction::None
+                    if action == AfterAction::None
                         && let Some(s) = &mut self.small
                     {
                         s.closing = true;
@@ -1514,6 +1576,10 @@ impl App {
             Intent::Startup => {
                 self.around_at = 0.0;
                 self.lang.err_startup()
+            }
+            Intent::UnpackExtension { .. } => {
+                self.around_at = 0.0;
+                self.lang.err_unpack_ext()
             }
             Intent::After => {
                 self.around_at = 0.0;
@@ -2261,7 +2327,68 @@ impl App {
 
     /// Our extension has never called. `false` also while that is not known.
     pub fn extension_missing(&self) -> bool {
-        self.around.is_some_and(|around| !around.extension)
+        self.around.as_ref().is_some_and(|around| !around.extension)
+    }
+
+    pub fn unpacking_extension(&self) -> bool {
+        self.pending
+            .values()
+            .any(|i| matches!(i, Intent::UnpackExtension { .. }))
+    }
+
+    pub fn unpack_extension(
+        &mut self,
+        ctx: &egui::Context,
+        copy_path: bool,
+        reveal_folder: bool,
+        is_update: bool,
+    ) {
+        if self.unpacking_extension() {
+            return;
+        }
+        if self.demo {
+            let around = self.around.get_or_insert_with(Surroundings::default);
+            let dir = around
+                .extension_dir
+                .get_or_insert_with(|| {
+                    r"C:\Users\Demo\AppData\Local\Programs\Sluice\extension".into()
+                })
+                .clone();
+            around.extension_version = Some(APP_VERSION.into());
+            if copy_path {
+                ctx.copy_text(dir.display().to_string());
+                crate::widgets::flash_copied(ctx, "ext-path", self.now);
+            }
+            if reveal_folder {
+                self.open_extension_folder(dir);
+            }
+            let note = if is_update {
+                self.lang.extension_updated(APP_VERSION)
+            } else {
+                self.lang.extension_unpacked_toast().to_string()
+            };
+            self.toast(note, Tone::Green);
+            return;
+        }
+        self.request(
+            Command::UnpackExtension,
+            Intent::UnpackExtension {
+                copy_path,
+                reveal_folder,
+                is_update,
+            },
+        );
+    }
+
+    pub fn open_extension_folder(&mut self, dir: PathBuf) {
+        #[cfg(test)]
+        {
+            self.opened_paths.push(dir);
+        }
+        #[cfg(not(test))]
+        if !self.demo {
+            crate::win::show_in_folder(&dir);
+        }
     }
 
     fn leave_settings(&mut self) {
@@ -2468,16 +2595,18 @@ impl App {
         let unknown = self.around.is_none() && self.small.is_none();
         let after_active = self
             .around
+            .as_ref()
             .is_some_and(|a| a.after.action != AfterAction::None);
         let after_counting = self
             .around
+            .as_ref()
             .is_some_and(|a| a.after.countdown_secs.is_some());
         if (self.view == View::Settings || hinted || unknown || after_active)
             && self.connected
             && !self.demo
             && (ctx.input(|i| i.focused) || after_counting)
         {
-            if self.around_at <= self.now {
+            if self.around_at <= self.now && !self.unpacking_extension() {
                 let wait = if after_counting { 1.0 } else { 5.0 };
                 self.around_at = self.now + wait;
                 self.request(Command::Surroundings, Intent::Surroundings);

@@ -760,3 +760,177 @@ fn undo_toast_countdown_holds_steady_while_hovered() {
         "Undo window should hold steady while hovered: before={remaining_before}, after={remaining_after}"
     );
 }
+
+#[test]
+fn browser_settings_one_click_unpack_and_update_flow_and_no_overlap() {
+    assert!(crate::app::version_older("0.3.7", "0.3.8"));
+    assert!(crate::app::version_older("0.3.9", "0.3.10"));
+    assert!(!crate::app::version_older("0.3.8", "0.3.8"));
+    assert!(!crate::app::version_older("0.4.0", "0.3.8"));
+    assert!(crate::app::version_older("corrupt", "0.3.8"));
+
+    let mut desk = Desk::new(0);
+    desk.size = vec2(820.0, 640.0);
+    desk.app.open_settings();
+    desk.app.section = crate::settings::BROWSER;
+    let ext_path = PathBuf::from(r"C:\Users\Test\AppData\Local\Programs\Sluice\extension");
+
+    // 1. Not unpacked yet -> click "Unpack" -> sends UnpackExtension, copies path & flashes "Copied".
+    desk.app.around = Some(Surroundings {
+        startup: Startup::On,
+        ffmpeg: true,
+        extension: false,
+        extension_dir: Some(ext_path.clone()),
+        extension_version: None,
+        ..Default::default()
+    });
+    // Let the smooth scroll to the Browser section come to rest before clicking.
+    desk.rest(18);
+    commands(&desk.asked);
+    let unpack_pos = desk.at("Unpack");
+    desk.click(unpack_pos);
+    let (&seq, &intent) = desk
+        .app
+        .pending
+        .iter()
+        .find(|(_, i)| matches!(i, Intent::UnpackExtension { .. }))
+        .expect("UnpackExtension pending");
+    assert_eq!(
+        intent,
+        Intent::UnpackExtension {
+            copy_path: true,
+            reveal_folder: true,
+            is_update: false,
+        }
+    );
+    assert!(
+        commands(&desk.asked)
+            .iter()
+            .any(|c| matches!(c, Command::UnpackExtension))
+    );
+
+    desk.app.on_incoming(
+        Incoming::Reply {
+            seq,
+            result: Ok(Reply::Surroundings {
+                found: Surroundings {
+                    startup: Startup::On,
+                    ffmpeg: true,
+                    extension: false,
+                    extension_dir: Some(ext_path.clone()),
+                    extension_version: Some(crate::app::APP_VERSION.into()),
+                    ..Default::default()
+                },
+            }),
+        },
+        &desk.ctx.clone(),
+    );
+    desk.rest(2);
+    assert!(
+        desk.said.iter().any(|(t, _)| t.contains("Copied")),
+        "copy_button should flash Copied right after unpack: {:?}",
+        desk.said
+    );
+    assert_eq!(
+        desk.app.opened_paths,
+        vec![ext_path.clone()],
+        "initial unpack must reveal the extension folder in Explorer"
+    );
+    assert_eq!(desk.app.toasts.last().unwrap().tone, Tone::Green);
+
+    // 2. Outdated unpacked folder -> shows "Update" primary button -> updates quietly without opening Explorer.
+    desk.app.toasts.clear();
+    desk.app.opened_paths.clear();
+    desk.app.around = Some(Surroundings {
+        startup: Startup::On,
+        ffmpeg: true,
+        extension: true,
+        extension_dir: Some(ext_path.clone()),
+        extension_version: Some("0.1.0".into()),
+        ..Default::default()
+    });
+    desk.rest(3);
+    commands(&desk.asked);
+    let update_pos = desk.at("Update");
+    desk.click(update_pos);
+    let (&seq2, &intent2) = desk
+        .app
+        .pending
+        .iter()
+        .find(|(_, i)| matches!(i, Intent::UnpackExtension { .. }))
+        .expect("Update UnpackExtension pending");
+    assert_eq!(
+        intent2,
+        Intent::UnpackExtension {
+            copy_path: false,
+            reveal_folder: false,
+            is_update: true,
+        }
+    );
+    desk.app.on_incoming(
+        Incoming::Reply {
+            seq: seq2,
+            result: Ok(Reply::Surroundings {
+                found: Surroundings {
+                    startup: Startup::On,
+                    ffmpeg: true,
+                    extension: true,
+                    extension_dir: Some(ext_path.clone()),
+                    extension_version: Some(crate::app::APP_VERSION.into()),
+                    ..Default::default()
+                },
+            }),
+        },
+        &desk.ctx.clone(),
+    );
+    desk.rest(4);
+    assert!(
+        desk.app.opened_paths.is_empty(),
+        "update must not pop Explorer"
+    );
+    assert!(
+        desk.app
+            .toasts
+            .last()
+            .unwrap()
+            .text
+            .contains(crate::app::APP_VERSION)
+    );
+
+    // 3. Layout collision check at minimum 820x640 across Zh & En for all 3 extension states.
+    for lang in [Lang::En, Lang::Zh] {
+        desk.app.lang = lang;
+        desk.app.toasts.clear();
+        for ver in [
+            None,
+            Some("0.1.0".into()),
+            Some(crate::app::APP_VERSION.into()),
+        ] {
+            desk.app.around = Some(Surroundings {
+                startup: Startup::On,
+                ffmpeg: true,
+                extension: false,
+                extension_dir: Some(ext_path.clone()),
+                extension_version: ver.clone(),
+                ..Default::default()
+            });
+            desk.rest(3);
+            for (i, (a_txt, a_r)) in desk.said.iter().enumerate() {
+                let a_shrunk = a_r.shrink(0.75);
+                if !a_shrunk.is_positive() || a_txt.trim().is_empty() {
+                    continue;
+                }
+                for (b_txt, b_r) in &desk.said[i + 1..] {
+                    let b_shrunk = b_r.shrink(0.75);
+                    if !b_shrunk.is_positive() || b_txt.trim().is_empty() {
+                        continue;
+                    }
+                    assert!(
+                        !a_shrunk.intersects(b_shrunk),
+                        "text overlap in {lang:?} ver={ver:?}: {a_txt:?} {a_r:?} vs {b_txt:?} {b_r:?}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -52,7 +52,10 @@ if ($TestRoot) {
     $Software = "HKCU:\Software\Sluice-test\$(Split-Path -Leaf $TestRoot)"
 }
 $InstallDir = Join-Path $Local 'Programs\Sluice'
-$RegHostsKey = "$Software\Google\Chrome\NativeMessagingHosts\$HostName"
+$RegHostsKeys = @(
+    "$Software\Google\Chrome\NativeMessagingHosts\$HostName",
+    "$Software\Microsoft\Edge\NativeMessagingHosts\$HostName"
+)
 $RunKey = "$Software\Microsoft\Windows\CurrentVersion\Run"
 $RunValueName = 'Sluice'
 $UninstallKey = "$Software\Microsoft\Windows\CurrentVersion\Uninstall\Sluice"
@@ -194,12 +197,14 @@ if ($PSCmdlet.ShouldProcess($manifestPath, (Say '写入 Native Messaging 主机�
     Write-Step (Say "已写入 $manifestPath" "Wrote $manifestPath")
 }
 
-if ($PSCmdlet.ShouldProcess($RegHostsKey, (Say "注册 Native Messaging 主机，默认值 = $manifestPath" "Register the native messaging host as $manifestPath"))) {
-    if (-not (Test-Path -LiteralPath $RegHostsKey)) {
-        New-Item -Path $RegHostsKey -Force | Out-Null
+foreach ($regKey in $RegHostsKeys) {
+    if ($PSCmdlet.ShouldProcess($regKey, (Say "注册 Native Messaging 主机，默认值 = $manifestPath" "Register the native messaging host as $manifestPath"))) {
+        if (-not (Test-Path -LiteralPath $regKey)) {
+            New-Item -Path $regKey -Force | Out-Null
+        }
+        Set-ItemProperty -LiteralPath $regKey -Name '(default)' -Value $manifestPath
+        Write-Step (Say "已注册 $regKey" "Registered $regKey")
     }
-    Set-ItemProperty -LiteralPath $RegHostsKey -Name '(default)' -Value $manifestPath
-    Write-Step (Say "已注册 $RegHostsKey" "Registered $RegHostsKey")
 }
 
 # 4. 开始菜单与“已安装的应用”

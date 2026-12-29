@@ -73,6 +73,7 @@ pub struct FakeState {
     pub quit_received: bool,
     pub show_window_received: bool,
     pub features: Vec<String>,
+    pub surroundings: sluice_core::protocol::Surroundings,
 }
 
 pub struct FakeDaemon {
@@ -246,6 +247,18 @@ impl Handler for FakeDaemon {
                 Command::ShowWindow => {
                     state.show_window_received = true;
                     Reply::Ok
+                }
+                Command::Surroundings => Reply::Surroundings {
+                    found: state.surroundings.clone(),
+                },
+                Command::UnpackExtension => {
+                    state.surroundings.extension_dir = Some(PathBuf::from(
+                        "C:/Users/test/AppData/Local/Sluice/extension",
+                    ));
+                    state.surroundings.extension_version = Some(env!("CARGO_PKG_VERSION").into());
+                    Reply::Surroundings {
+                        found: state.surroundings.clone(),
+                    }
                 }
                 Command::Quit => {
                     state.quit_received = true;

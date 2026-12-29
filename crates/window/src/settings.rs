@@ -250,20 +250,111 @@ impl App {
     fn set_browser(&mut self, ui: &mut Ui) {
         let lang = self.lang;
         let (status, saved) = (self.bridge, self.settings.ndm_bridge);
-        let seen = self.around.map(|around| around.extension);
+        let around = self.around.clone();
+        let unpacking = self.unpacking_extension();
+        let mut unpack_req: Option<(bool, bool, bool)> = None;
+        let mut copy_dir: Option<std::path::PathBuf> = None;
+        let mut open_dir: Option<std::path::PathBuf> = None;
         let form = &mut self.form;
         let d = &mut form.draft;
         let quiet = Tone::Gray;
         group(ui, |ui| {
-            if let Some(seen) = seen {
-                let (note, tone) = if seen {
-                    (lang.extension_seen(), Tone::Green)
-                } else {
-                    (lang.extension_missing(), quiet)
+            if let Some(around) = &around {
+                let own = crate::app::APP_VERSION;
+                let ext_dir = around.extension_dir.clone();
+                let (note, tone, outdated, has_local) = match around.extension_version.as_deref() {
+                    Some(ver) if crate::app::version_older(ver, own) => {
+                        (lang.extension_outdated(ver, own), Tone::Yellow, true, true)
+                    }
+                    Some(ver) if around.extension => {
+                        (lang.extension_ready(ver), Tone::Green, false, true)
+                    }
+                    Some(ver) => (lang.extension_unpacked_load(ver), quiet, false, true),
+                    None if around.extension => {
+                        (lang.extension_seen().to_string(), Tone::Green, false, false)
+                    }
+                    None => (
+                        lang.extension_unpack_note().to_string(),
+                        quiet,
+                        false,
+                        false,
+                    ),
                 };
-                setting_row(ui, I_EXTENSION, lang.set_extension(), note, tone, |ui| {
-                    if button(ui, lang.act_how_to_install()).clicked() {
-                        crate::win::open_page(extension_page(lang));
+                setting_row(ui, I_EXTENSION, lang.set_extension(), &note, tone, |ui| {
+                    if unpacking {
+                        busy_mark(ui);
+                    }
+                    if outdated {
+                        more_menu(ui, lang.more(), |ui| {
+                            if let Some(dir) = &ext_dir {
+                                if menu_item(ui, I_COPY, lang.act_copy_path()).clicked() {
+                                    copy_dir = Some(dir.clone());
+                                    ui.close();
+                                }
+                                if menu_item(ui, I_FOLDER, lang.act_open_dir()).clicked() {
+                                    open_dir = Some(dir.clone());
+                                    ui.close();
+                                }
+                                menu_line(ui);
+                            }
+                            if menu_item(ui, I_INFO, lang.act_how_to_install()).clicked() {
+                                crate::win::open_page(extension_page(lang));
+                                ui.close();
+                            }
+                        });
+                        if ui
+                            .add_enabled(!unpacking, |ui: &mut Ui| {
+                                primary_button(ui, lang.act_update_ext())
+                            })
+                            .clicked()
+                        {
+                            unpack_req = Some((false, false, true));
+                        }
+                    } else if has_local {
+                        more_menu(ui, lang.more(), |ui| {
+                            if let Some(dir) = &ext_dir
+                                && menu_item(ui, I_FOLDER, lang.act_open_dir()).clicked()
+                            {
+                                open_dir = Some(dir.clone());
+                                ui.close();
+                            }
+                            if !unpacking
+                                && menu_item(ui, I_REFRESH, lang.act_reunpack_ext()).clicked()
+                            {
+                                unpack_req = Some((true, false, false));
+                                ui.close();
+                            }
+                            menu_line(ui);
+                            if menu_item(ui, I_INFO, lang.act_how_to_install()).clicked() {
+                                crate::win::open_page(extension_page(lang));
+                                ui.close();
+                            }
+                        });
+                        if let Some(dir) = &ext_dir
+                            && copy_button(ui, "ext-path", lang.act_copy_path(), lang.copied())
+                                .clicked()
+                        {
+                            copy_dir = Some(dir.clone());
+                        }
+                    } else {
+                        more_menu(ui, lang.more(), |ui| {
+                            if menu_item(ui, I_INFO, lang.act_how_to_install()).clicked() {
+                                crate::win::open_page(extension_page(lang));
+                                ui.close();
+                            }
+                        });
+                        let clicked = ui
+                            .add_enabled(!unpacking, |ui: &mut Ui| {
+                                if around.extension {
+                                    button(ui, lang.act_unpack_ext())
+                                } else {
+                                    primary_button(ui, lang.act_unpack_ext())
+                                }
+                            })
+                            .clicked();
+                        if clicked {
+                            unpack_req = Some((true, true, false));
+                        }
                     }
                 });
                 divider(ui);
@@ -360,6 +451,15 @@ impl App {
                 );
             }
         });
+        if let Some(dir) = copy_dir {
+            ui.ctx().copy_text(dir.display().to_string());
+        }
+        if let Some(dir) = open_dir {
+            self.open_extension_folder(dir);
+        }
+        if let Some((copy_path, reveal_folder, is_update)) = unpack_req {
+            self.unpack_extension(ui.ctx(), copy_path, reveal_folder, is_update);
+        }
     }
 
     fn set_network(&mut self, ui: &mut Ui) {
@@ -438,8 +538,12 @@ impl App {
 
     fn set_finish(&mut self, ui: &mut Ui) {
         let lang = self.lang;
-        let no_ffmpeg = self.around.is_some_and(|around| !around.ffmpeg);
-        let after = self.around.map(|around| around.after).unwrap_or_default();
+        let no_ffmpeg = self.around.as_ref().is_some_and(|around| !around.ffmpeg);
+        let after = self
+            .around
+            .as_ref()
+            .map(|around| around.after)
+            .unwrap_or_default();
         let d = &mut self.form.draft;
         let quiet = Tone::Gray;
         let mut copied = false;
@@ -527,7 +631,7 @@ impl App {
 
     fn set_look(&mut self, ui: &mut Ui) {
         let lang = self.lang;
-        let startup = self.around.map(|around| around.startup);
+        let startup = self.around.as_ref().map(|around| around.startup);
         let mut starts = startup == Some(Startup::On);
         let was = starts;
         let mut export_clicked = false;

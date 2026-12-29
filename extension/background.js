@@ -264,11 +264,14 @@ let handing = 0;
 let handedAt = 0;
 async function handOver(...args) {
   handing += 1;
+  let holdReload = false;
   try {
-    return await handOverNow(...args);
+    const out = await handOverNow(...args);
+    holdReload = ['accept', 'unknown', 'candidate'].includes(out?.outcome);
+    return out;
   } finally {
     handing -= 1;
-    handedAt = Date.now();
+    if (holdReload) handedAt = Date.now();
   }
 }
 
@@ -1327,8 +1330,8 @@ const lookInFolder = followFolder({
   busy: () => handing > 0 || Date.now() - handedAt < 10_000 || handovers.busy()
     || popupPorts.size > 0 || startingRelink || boundRelink !== null,
 });
-// Chrome is no longer in front: the best moment to be gone for a second.
-chrome.windows?.onFocusChanged.addListener((id) => { if (id === chrome.windows.WINDOW_ID_NONE) lookInFolder(); });
+// Check on window focus transitions (both blur and return from Sluice Settings) while idle.
+chrome.windows?.onFocusChanged.addListener(() => { lookInFolder(); });
 
 // No native handshake runs on worker start: nothing is read before consent,
 // and no background polling/heartbeat is started.

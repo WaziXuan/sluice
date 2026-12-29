@@ -136,7 +136,7 @@ pub struct AfterStatus {
 }
 
 /// What the service finds around it on this computer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Surroundings {
     pub startup: Startup,
@@ -144,6 +144,12 @@ pub struct Surroundings {
     pub ffmpeg: bool,
     /// Sluice's own browser extension has called at least once.
     pub extension: bool,
+    /// Folder where the unpacked browser extension lives (or will be unpacked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_dir: Option<PathBuf>,
+    /// Version in `extension_dir/manifest.json`, when unpacked on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_version: Option<String>,
     /// One-shot post-download sleep/shutdown state.
     #[serde(default)]
     pub after: AfterStatus,
@@ -323,9 +329,11 @@ pub enum Command {
     Subscribe,
     /// State of the Neat Download Manager extension port.
     BridgeStatus,
-    /// Answered with `Reply::Surroundings`, and so are `SetStartup`, `SetAfterAction`
-    /// and `RunAfterActionNow`.
+    /// Answered with `Reply::Surroundings`, and so are `SetStartup`, `SetAfterAction`,
+    /// `RunAfterActionNow` and `UnpackExtension`.
     Surroundings,
+    /// Unpacks or updates the embedded browser extension folder and registers the native host.
+    UnpackExtension,
     /// Whether to start with Windows.
     SetStartup {
         on: bool,
@@ -725,7 +733,7 @@ mod tests {
                 action: AfterAction::Sleep,
                 countdown_secs: None,
             },
-            ..parsed
+            ..parsed.clone()
         };
         let armed_json = serde_json::to_value(armed).unwrap();
         assert_eq!(armed_json["after"], serde_json::json!({"action": "sleep"}));
@@ -749,10 +757,25 @@ mod tests {
             serde_json::json!({"seq": 11, "cmd": "set_after_action", "action": "shutdown"}),
             serde_json::json!({"seq": 12, "cmd": "set_after_action", "action": "none"}),
             serde_json::json!({"seq": 13, "cmd": "run_after_action_now"}),
+            serde_json::json!({"seq": 14, "cmd": "unpack_extension"}),
         ] {
             let cmd: Envelope<Command> = serde_json::from_value(input.clone()).unwrap();
             assert_eq!(serde_json::to_value(cmd).unwrap(), input);
         }
+
+        assert_eq!(parsed.extension_dir, None);
+        assert_eq!(parsed.extension_version, None);
+        let with_ext = Surroundings {
+            extension_dir: Some(PathBuf::from(r"C:\Sluice\extension")),
+            extension_version: Some("0.3.8".into()),
+            ..Default::default()
+        };
+        let ext_json = serde_json::to_value(&with_ext).unwrap();
+        assert_eq!(ext_json["extension_version"], "0.3.8");
+        assert_eq!(
+            serde_json::from_value::<Surroundings>(ext_json).unwrap(),
+            with_ext
+        );
     }
 
     #[test]

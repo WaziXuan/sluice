@@ -242,8 +242,16 @@ texts! {
     set_skip: "不接管的扩展名", "Extensions to leave alone";
     set_skip_note: "用逗号分隔，例如 exe, msi", "Separate with commas, for example exe, msi";
     set_extension: "Sluice 浏览器扩展", "Sluice browser extension";
-    extension_missing: "尚未连接，安装后才能接管浏览器下载", "Not seen yet. Install it to catch browser downloads";
     extension_seen: "已安装并连接过", "Installed and has connected";
+    extension_unpack_note: "一键解压到本地文件夹，再在 chrome://extensions 加载已解压的扩展程序", "Unpack to a folder, then click Load unpacked at chrome://extensions";
+    extension_unpacked_toast: "已解压扩展并复制路径，在 chrome://extensions 点“加载已解压的扩展程序”粘贴即可", "Extension unpacked and path copied. Paste it into Load unpacked at chrome://extensions";
+    act_unpack_ext: "解压扩展", "Unpack";
+    act_update_ext: "更新扩展", "Update";
+    act_reunpack_ext: "重新解压", "Re-unpack";
+    act_copy_path: "复制路径", "Copy path";
+    act_open_dir: "打开文件夹", "Open folder";
+    copied: "已复制", "Copied";
+    err_unpack_ext: "无法解压浏览器扩展", "Couldn't unpack the browser extension";
     act_how_to_install: "查看安装方法", "How to install";
     act_get_extension: "安装浏览器扩展…", "Install the browser extension…";
     hint_extension: "浏览器里点的下载，也可以由 Sluice 接管", "Sluice can also take over downloads from your browser";
@@ -562,6 +570,38 @@ impl Lang {
             (Lang::Zh, n) => format!("NDM 扩展已连接 {n} 个浏览器"),
             (Lang::En, 1) => "NDM connected".into(),
             (Lang::En, n) => format!("NDM connected in {n} browsers"),
+        }
+    }
+
+    pub fn extension_ready(self, version: &str) -> String {
+        match self {
+            Lang::Zh => format!("已安装并连接过（v{version}）"),
+            Lang::En => format!("Installed and connected (v{version})"),
+        }
+    }
+
+    pub fn extension_unpacked_load(self, version: &str) -> String {
+        match self {
+            Lang::Zh => {
+                format!("已解压（v{version}）· 在 chrome://extensions 开启开发者模式并加载此文件夹")
+            }
+            Lang::En => format!(
+                "Unpacked (v{version}) · Turn on Developer mode at chrome://extensions and load this folder"
+            ),
+        }
+    }
+
+    pub fn extension_outdated(self, current: &str, target: &str) -> String {
+        match self {
+            Lang::Zh => format!("本地扩展为 v{current}，可一键更新到 v{target}"),
+            Lang::En => format!("Local folder is v{current}. Update to v{target} in one click"),
+        }
+    }
+
+    pub fn extension_updated(self, version: &str) -> String {
+        match self {
+            Lang::Zh => format!("浏览器扩展已更新到 v{version}"),
+            Lang::En => format!("Browser extension updated to v{version}"),
         }
     }
 

@@ -4,13 +4,58 @@
 //! copy that updated itself would turn away an extension ID added since.
 
 use std::io::{Error, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::swap::INSTALLED;
 
+const HOST_NAME: &str = "com.wazixuan.sluice";
 const ORIGINS: &str = "allowed_origins";
+const REG_BROWSER_HOSTS: [&str; 2] = [
+    r"Software\Google\Chrome\NativeMessagingHosts\com.wazixuan.sluice",
+    r"Software\Microsoft\Edge\NativeMessagingHosts\com.wazixuan.sluice",
+];
+
+/// Registers `manifest_path` under Chrome and Edge `HKCU\Software\...\NativeMessagingHosts`
+/// when not running in an isolated test home/pipe.
+pub fn register_manifest(manifest_path: &Path) -> Result<()> {
+    let value = manifest_path.display().to_string();
+    for key in REG_BROWSER_HOSTS {
+        let _ = crate::startup::register_hkcu_default(key, &value)?;
+    }
+    Ok(())
+}
+
+/// Writes or updates `manifest_dir/com.wazixuan.sluice.json` pointing to `host_exe`.
+pub fn write_manifest(manifest_dir: &Path, host_exe: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(manifest_dir)?;
+    let origins: Vec<String> = sluice_core::EXTENSION_IDS
+        .iter()
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect();
+    let manifest = serde_json::json!({
+        "name": HOST_NAME,
+        "description": "Sluice native messaging host",
+        "path": host_exe.display().to_string(),
+        "type": "stdio",
+        "allowed_origins": origins,
+    });
+    let text = serde_json::to_vec_pretty(&manifest).map_err(Error::other)?;
+    let path = manifest_dir.join(INSTALLED);
+    let fresh = manifest_dir.join(format!("{INSTALLED}.new"));
+    std::fs::write(&fresh, text)?;
+    crate::swap::rename(&fresh, &path)?;
+    Ok(path)
+}
+
+/// Writes `com.wazixuan.sluice.json` and registers it under Chrome and Edge `HKCU`
+/// when not running in an isolated test home/pipe.
+pub fn ensure(manifest_dir: &Path, host_exe: &Path) -> Result<PathBuf> {
+    let path = write_manifest(manifest_dir, host_exe)?;
+    register_manifest(&path)?;
+    Ok(path)
+}
 
 /// Adds missing extension IDs. True when the file was changed. A file that is not there
 /// or not from the install script is left alone.
@@ -42,7 +87,7 @@ pub fn refresh(dir: &Path) -> Result<bool> {
     // Chrome may read at any moment: it sees the old file or the new one.
     let fresh = dir.join(format!("{INSTALLED}.new"));
     std::fs::write(&fresh, text)?;
-    std::fs::rename(&fresh, &path)?;
+    crate::swap::rename(&fresh, &path)?;
     Ok(true)
 }
 
@@ -83,5 +128,23 @@ mod tests {
             assert_eq!(text, other);
         }
         assert!(!refresh(tempfile::tempdir().unwrap().path()).unwrap());
+    }
+
+    #[test]
+    fn write_manifest_produces_clean_utf8_native_host_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Path::new(r"C:\Program Files\Sluice\sluice-host.exe");
+        let origins: Vec<String> = sluice_core::EXTENSION_IDS
+            .iter()
+            .map(|id| format!("chrome-extension://{id}/"))
+            .collect();
+        let written = write_manifest(dir.path(), host).unwrap();
+        let raw = std::fs::read(&written).unwrap();
+        assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]), "no UTF-8 BOM");
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["name"], "com.wazixuan.sluice");
+        assert_eq!(parsed["type"], "stdio");
+        assert_eq!(parsed["path"], host.display().to_string());
+        assert_eq!(parsed[ORIGINS], serde_json::json!(origins));
     }
 }

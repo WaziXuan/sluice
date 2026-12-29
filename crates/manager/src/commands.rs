@@ -327,6 +327,7 @@ impl Actor {
             Command::Subscribe
             | Command::BridgeStatus
             | Command::Surroundings
+            | Command::UnpackExtension
             | Command::SetStartup { .. }
             | Command::SetAfterAction { .. }
             | Command::RunAfterActionNow
