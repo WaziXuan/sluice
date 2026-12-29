@@ -94,6 +94,8 @@ globalThis.sluiceMedia = (() => {
     return list.reduce((best, c) => ((c.pos?.area || 0) > (best.pos?.area || 0) ? c : best));
   }
 
+  const SAFE_THUMB_RE = /^data:image\/(?:webp|jpeg|png);base64,[A-Za-z0-9+/=]{16,16384}$/;
+
   function node(tag, cls, text) {
     const el = document.createElement(tag);
     if (cls) el.className = cls;
@@ -109,7 +111,10 @@ globalThis.sluiceMedia = (() => {
     select.setAttribute('data-part', 'quality');
     select.setAttribute('aria-label', msg('qualityLabel') + ' · ' + (entry.name || ''));
     for (const choice of [{ id: '', label: msg('qualityAuto') }, ...choices]) {
-      const option = node('option', '', choice.label);
+      const text = choice.sizeLabel && !String(choice.label || '').includes(choice.sizeLabel)
+        ? `${choice.label} · ${choice.sizeLabel}`
+        : choice.label;
+      const option = node('option', '', text);
       option.value = choice.id;
       option.selected = selections.get(id) === choice.id;
       select.appendChild(option);
@@ -203,7 +208,7 @@ globalThis.sluiceMedia = (() => {
     button.setAttribute('aria-busy', String(state === 'busy'));
   }
 
-  function renderRows(target, items, { msg, onDownload, isCurrent, primary = false }) {
+  function renderRows(target, items, { msg, onDownload, onHover, isCurrent, primary = false }) {
     for (const [index, group] of items.entries()) {
       const id = group.groupId || group.id;
       const row = node('div', group.protected ? 'item item-protected' : (isCurrent ? 'item item-current' : 'item'));
@@ -211,6 +216,20 @@ globalThis.sluiceMedia = (() => {
       row.setAttribute('role', 'group');
       const displayName = group.name || group.host || '';
       row.setAttribute('aria-label', displayName);
+      if (onHover && group.playerId) {
+        row.addEventListener('pointerenter', () => onHover(group));
+        row.addEventListener('pointerleave', () => onHover(null));
+        row.addEventListener('focusin', () => onHover(group));
+        row.addEventListener('focusout', () => onHover(null));
+      }
+
+      if (typeof group.thumb === 'string' && SAFE_THUMB_RE.test(group.thumb)) {
+        const thumb = node('img', 'thumb');
+        thumb.src = group.thumb;
+        thumb.alt = '';
+        thumb.setAttribute('aria-hidden', 'true');
+        row.appendChild(thumb);
+      }
 
       const meta = node('div', 'meta');
       const name = node('div', 'name', displayName);
@@ -222,12 +241,22 @@ globalThis.sluiceMedia = (() => {
         ? msg('groupAudioOnly', msg('typeAudio', 'audio'))
         : (group.typeKey ? msg(group.typeKey, group.kind || '') : (group.kind || ''));
       tags.appendChild(node('span', 'badge', typeText));
-      if (group.sizeLabel) tags.appendChild(node('span', '', group.sizeLabel));
-      if (group.mergedCount > 1) {
-        tags.appendChild(node('span', 'badge', msg('groupMerged', '$1').replace('$1', String(group.mergedCount))));
+      if (group.live) {
+        tags.appendChild(node('span', 'badge', msg('groupLive', 'Live')));
+      } else if (group.durationLabel) {
+        tags.appendChild(node('span', 'tag-duration', group.durationLabel));
       }
-      if (isCurrent && group.confidence && group.confidence !== 'low') {
-        tags.appendChild(node('span', 'badge', msg(group.confidence === 'high' ? 'groupConfidenceHigh' : 'groupConfidenceMedium', group.confidence)));
+      const activeChoices = group.nativeChoices?.length
+        ? group.nativeChoices
+        : (Array.isArray(group.choices) ? group.choices : []);
+      const hasAnyRes = Boolean(group.resolutionLabel || activeChoices.some((c) => c && c.resolutionLabel));
+      const hasAnySize = Boolean(group.sizeLabel || activeChoices.some((c) => c && c.sizeLabel));
+      const resSpan = hasAnyRes ? node('span', 'tag-res', group.resolutionLabel || '') : null;
+      if (resSpan) tags.appendChild(resSpan);
+      const sizeSpan = hasAnySize ? node('span', 'tag-size', group.sizeLabel || '') : null;
+      if (sizeSpan) tags.appendChild(sizeSpan);
+      if (isCurrent && group.confidence === 'medium') {
+        tags.appendChild(node('span', 'badge', msg('groupConfidenceMedium', group.confidence)));
       }
       let sent = null;
       if (wasSent(group)) {
@@ -235,11 +264,28 @@ globalThis.sluiceMedia = (() => {
         tags.appendChild(sent);
       }
       const buttons = [];
+      let quality = null;
+      const syncSelectedTraits = () => {
+        const val = quality ? quality.value : '';
+        const picked = val ? activeChoices.find((c) => c.id === val) : null;
+        if (resSpan) {
+          const nextRes = picked ? (picked.resolutionLabel || '') : (group.resolutionLabel || '');
+          resSpan.textContent = nextRes;
+          resSpan.hidden = !nextRes;
+        }
+        if (sizeSpan) {
+          const nextSize = picked ? (picked.sizeLabel || '') : (group.sizeLabel || '');
+          sizeSpan.textContent = nextSize;
+          sizeSpan.hidden = !nextSize;
+        }
+      };
       const chosen = () => {
         if (sent) sent.hidden = !wasSent(group);
+        syncSelectedTraits();
         for (const paint of buttons) paint();
       };
-      const quality = picker(group, msg, chosen);
+      quality = picker(group, msg, chosen);
+      syncSelectedTraits();
       if (quality) tags.appendChild(quality);
       else if (group.autoOnlyReason === 'externalAudio' && !group.protected) {
         tags.appendChild(node('span', 'badge', msg('qualityAuto', 'Auto')));
@@ -291,7 +337,7 @@ globalThis.sluiceMedia = (() => {
   }
 
   function renderGroupedList(container, state, opts = {}) {
-    const { msg = (k, fb = '') => fb || k, onDownload } = opts;
+    const { msg = (k, fb = '') => fb || k, onDownload, onHover } = opts;
     if (state && typeof state.docGen === 'string') setDocGen(state.docGen);
     container.textContent = '';
     const current = Array.isArray(state?.current) ? state.current : [];
@@ -305,7 +351,7 @@ globalThis.sluiceMedia = (() => {
       const curLabel = msg('groupCurrent', 'Current player');
       container.setAttribute?.('aria-label', curLabel);
       container.appendChild(node('div', 'group-heading group-heading-current', curLabel));
-      renderRows(container, current, { msg, onDownload, isCurrent: true, primary: true });
+      renderRows(container, current, { msg, onDownload, onHover, isCurrent: true, primary: true });
       if (others.length) {
         const otherLabel = msg('groupOthers', 'Other videos ($1)').replace('$1', String(others.length));
         const details = node('details', 'group-others');
@@ -313,16 +359,45 @@ globalThis.sluiceMedia = (() => {
         const summary = node('summary', 'group-heading', otherLabel);
         summary.setAttribute('data-part', 'others');
         details.appendChild(summary);
-        renderRows(details, others, { msg, onDownload, isCurrent: false });
+        renderRows(details, others, { msg, onDownload, onHover, isCurrent: false });
         container.appendChild(details);
       }
     } else {
       const unconfirmedLabel = msg('groupUnconfirmed', 'May not be the video you are watching ($1)').replace('$1', String(others.length));
       container.setAttribute?.('aria-label', unconfirmedLabel);
       container.appendChild(node('div', 'group-heading', unconfirmedLabel));
-      renderRows(container, others, { msg, onDownload, isCurrent: false, primary: others.length === 1 });
+      renderRows(container, others, { msg, onDownload, onHover, isCurrent: false, primary: others.length === 1 });
     }
   }
 
-  return { picker, selected, visible, placement, setDocGen, chooseAnchor, begin, sendState, sendsChanged, redraw, renderGroupedList };
+  function patchThumbs(container, state) {
+    if (!container || typeof container.querySelectorAll !== 'function') return;
+    const all = [...(state?.current || []), ...(state?.others || [])];
+    const byId = new Map(all.map((g) => [String(g.groupId || g.id), g]));
+    for (const row of container.querySelectorAll('[data-group-id]')) {
+      const g = byId.get(row.getAttribute('data-group-id'));
+      const valid = g && typeof g.thumb === 'string' && SAFE_THUMB_RE.test(g.thumb) ? g.thumb : '';
+      const existing = typeof row.querySelector === 'function' ? row.querySelector('img.thumb') : null;
+      if (valid) {
+        if (existing) {
+          if (existing.src !== valid) existing.src = valid;
+        } else {
+          const thumb = node('img', 'thumb');
+          thumb.src = valid;
+          thumb.alt = '';
+          thumb.setAttribute('aria-hidden', 'true');
+          row.insertBefore(thumb, row.firstChild);
+        }
+      } else if (existing) {
+        existing.remove();
+      }
+    }
+  }
+
+  function stripThumbs(state) {
+    const clean = (list) => (Array.isArray(list) ? list.map(({ thumb: _t, ...rest }) => rest) : []);
+    return { docGen: state?.docGen, current: clean(state?.current), others: clean(state?.others) };
+  }
+
+  return { picker, selected, visible, placement, setDocGen, chooseAnchor, begin, sendState, sendsChanged, redraw, patchThumbs, stripThumbs, renderGroupedList };
 })();

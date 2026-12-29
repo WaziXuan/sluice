@@ -412,6 +412,9 @@
   "groupMerged": {
     "message": "$1 项"
   },
+  "groupLive": {
+    "message": "直播"
+  },
   "soundLabel": {
     "message": "声音"
   },

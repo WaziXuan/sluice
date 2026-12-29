@@ -412,6 +412,9 @@
   "groupMerged": {
     "message": "$1 items"
   },
+  "groupLive": {
+    "message": "Live"
+  },
   "soundLabel": {
     "message": "Sound"
   },

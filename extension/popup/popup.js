@@ -124,7 +124,15 @@ function renderFooter() {
   foot.hidden = false;
 }
 
+function highlightOnPage(playerId) {
+  if (activeTabId < 0) return;
+  chrome.runtime.sendMessage({ type: 'popupHighlight', tabId: activeTabId, playerId: playerId || '' }).catch(() => {});
+}
+
+window.addEventListener('pagehide', () => highlightOnPage(''));
+
 let shown = '';
+let shownThumbs = '';
 function render() {
   const total = currentEntries.length;
   $('count').textContent = String(total);
@@ -135,15 +143,24 @@ function render() {
   const media = globalThis.sluiceMedia;
   const state = Array.isArray(currentState?.current) ? currentState : { current: [], others: currentEntries };
   const view = { docGen: state.docGen, current: state.current, others: state.others };
-  const now = JSON.stringify([view, media.sendsChanged()]);
-  if (now === shown) return;
+  const now = JSON.stringify([media.stripThumbs(view), media.sendsChanged()]);
+  const nowFull = JSON.stringify([view, media.sendsChanged()]);
+  if (now === shown) {
+    if (nowFull !== shownThumbs && total > 0) {
+      shownThumbs = nowFull;
+      media.patchThumbs($('list'), view);
+    }
+    return;
+  }
   media.redraw($('list'), document, () => {
     shown = now;
+    shownThumbs = nowFull;
     if (total === 0) $('list').textContent = '';
     else {
       media.renderGroupedList($('list'), view, {
         msg,
         onDownload: (group, choice, _button, sound, finish) => sendDownload(group, choice, sound, finish),
+        onHover: (group) => highlightOnPage(group?.playerId || ''),
       });
     }
   });

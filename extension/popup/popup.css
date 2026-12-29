@@ -269,6 +269,16 @@ body[data-panel="options"] #pauseStrip { display: none; }
 .item:hover { background: var(--hover); }
 .item-protected .name { color: var(--muted); }
 
+.thumb {
+  flex: none;
+  width: 48px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--hover);
+  object-fit: cover;
+}
+
 .meta { min-width: 0; flex: 1; }
 
 .name {

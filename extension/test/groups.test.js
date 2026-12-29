@@ -10,10 +10,14 @@ import {
   canMergeSameVersion,
   canSubmitSelection,
   dedupeEntries,
+  isOpaqueMediaFilename,
   matchPlayerToEntry,
+  mediaTokensFromUrl,
+  rootEntriesForMatch,
   safeTitle,
+  sanitizeMediaTitleForFile,
 } from '../lib/groups.js';
-import { inspectMasterPlaylist } from '../lib/m3u8.js';
+import { inspectMasterPlaylist, parseMediaPlaylistInfo } from '../lib/m3u8.js';
 
 const fixture = JSON.parse(
   fs.readFileSync(new URL('./fixtures/multi-player.json', import.meta.url), 'utf8'),
@@ -378,4 +382,241 @@ test('hostile review: bare t query param alone is not treated as volatile signat
   const a = { id: 'a', url: 'https://cdn.example/clip.mp4?t=10', kind: 'video', etag: '"same"', ts: 100 };
   const b = { id: 'b', url: 'https://cdn.example/clip.mp4?t=90', kind: 'video', etag: '"same"', ts: 200 };
   assert.equal(canMergeSameVersion(a, b).merge, false);
+});
+
+test('multi-video feed: X/Twitter blob players match poster media IDs, extract tweet titles, duration, portrait resolution, estimated size, and safe thumbnails', () => {
+  const thumb1 = 'data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAUAmJaQAA3AA/vuUAAA=';
+  const thumb2 = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+  const entries = [
+    {
+      id: 'tw-1',
+      url: 'https://video.twimg.com/ext_tw_video/1873245678901234567/pu/pl/bDjd_p6bCw5rxKlO.m3u8?tag=14',
+      kind: 'hls',
+      name: 'bDjd_p6bCw5rxKlO.m3u8',
+      durationSec: 6.2,
+      resolutions: [
+        { width: 720, height: 900, bandwidth: 1600000 },
+        { width: 480, height: 600, bandwidth: 832000 },
+      ],
+      autoOnlyReason: 'externalAudio',
+      childUrls: [
+        'https://video.twimg.com/ext_tw_video/1873245678901234567/pu/vid/avc1/720x900/child1.m3u8',
+      ],
+      ts: 1000,
+    },
+    {
+      id: 'tw-2',
+      url: 'https://video.twimg.com/amplify_video/1873999888777666555/pl/R8gDjyHBokT3z26X.m3u8?tag=16',
+      kind: 'hls',
+      name: 'R8gDjyHBokT3z26X.m3u8',
+      durationSec: 102.4,
+      resolutions: [
+        { width: 1920, height: 1080, bandwidth: 3200000 },
+      ],
+      autoOnlyReason: 'externalAudio',
+      childUrls: [],
+      ts: 1050,
+    },
+  ];
+  const players = [
+    {
+      playerId: 'p-tw-1',
+      frameId: 0,
+      title: '',
+      contextTitle: '青桃 — 又发现了一个有趣的的GIF，我要保存',
+      posterTokens: mediaTokensFromUrl('https://pbs.twimg.com/ext_tw_video_thumb/1873245678901234567/pu/img/AbCdEfGhIjKlMnOp.jpg:small'),
+      thumbData: thumb1,
+      duration: 6.22,
+      videoWidth: 720,
+      videoHeight: 900,
+      isBlob: true,
+      playing: true,
+      playTs: 1010,
+    },
+    {
+      playerId: 'p-tw-2',
+      frameId: 0,
+      title: '',
+      contextTitle: '路人甲 — 长视频演示片段',
+      posterTokens: mediaTokensFromUrl('https://pbs.twimg.com/amplify_video_thumb/1873999888777666555/img/XyZaBcDeFgHiJkLm.jpg'),
+      thumbData: thumb2,
+      duration: 102.4,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      isBlob: true,
+      playing: false,
+      playTs: 0,
+    },
+  ];
+
+  const grouped = buildGroups({
+    entries,
+    players,
+    activePlayerId: 'p-tw-1',
+    docGen: 'gen-tw',
+    pageTitle: 'Home / X',
+  });
+  assert.equal(grouped.confirmed, true);
+  assert.equal(grouped.current.length, 1);
+  assert.equal(grouped.others.length, 1);
+
+  const cur = grouped.current[0];
+  assert.equal(cur.entryId, 'tw-1');
+  assert.equal(cur.playerId, 'p-tw-1');
+  assert.equal(cur.evidence, 'poster-id');
+  assert.equal(cur.confidence, 'high');
+  assert.equal(cur.name, '青桃 — 又发现了一个有趣的的GIF，我要保存');
+  assert.equal(cur.durationLabel, '0:06');
+  assert.equal(cur.resolutionLabel, '720×900');
+  assert.equal(cur.sizeLabel, '~1.2 MB');
+  assert.equal(cur.thumb, thumb1);
+
+  const other = grouped.others[0];
+  assert.equal(other.entryId, 'tw-2');
+  assert.equal(other.playerId, 'p-tw-2');
+  assert.equal(other.name, '路人甲 — 长视频演示片段');
+  assert.equal(other.durationLabel, '1:42');
+  assert.equal(other.resolutionLabel, '1080p');
+  assert.equal(other.thumb, thumb2);
+
+  // Privacy invariant: zero http(s) URLs or query parameters in serialized output.
+  const serialized = JSON.stringify(grouped);
+  assert.equal(/https?:\/\//i.test(serialized), false);
+  assert.equal(serialized.includes('tag='), false);
+});
+
+test('multi-video feed: generic MSE blob players match unique duration + aspect ratio, but stay unconfirmed when ambiguous', () => {
+  const entries = [
+    {
+      id: 'mse-short-vertical',
+      url: 'https://cdn.example/s1/master.m3u8',
+      kind: 'hls',
+      name: 'master.m3u8',
+      durationSec: 14.8,
+      resolutions: [{ width: 720, height: 1280, bandwidth: 2000000 }],
+      choices: [
+        { id: 'c1', label: '720×1280', url: 'https://cdn.example/s1/720.m3u8', width: 720, height: 1280, bandwidth: 2000000 },
+        { id: 'c2', label: '360×640', url: 'https://cdn.example/s1/360.m3u8', width: 360, height: 640, bandwidth: 800000 },
+      ],
+      ts: 1000,
+    },
+    {
+      id: 'mse-long-landscape',
+      url: 'https://cdn.example/s2/master.m3u8',
+      kind: 'hls',
+      name: 'master.m3u8',
+      durationSec: 14.8,
+      resolutions: [{ width: 1920, height: 1080, bandwidth: 4000000 }],
+      choices: [],
+      ts: 1010,
+    },
+  ];
+  const players = [
+    {
+      playerId: 'p-vert',
+      frameId: 0,
+      contextTitle: 'Vertical Clip',
+      duration: 14.9,
+      videoWidth: 720,
+      videoHeight: 1280,
+      isBlob: true,
+      playing: true,
+    },
+    {
+      playerId: 'p-land',
+      frameId: 0,
+      contextTitle: 'Landscape Clip',
+      duration: 14.9,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      isBlob: true,
+      playing: false,
+    },
+  ];
+  // Even with identical 14.8s duration, opposite aspect ratios (9:16 vs 16:9) uniquely disambiguate!
+  const grouped = buildGroups({ entries, players, activePlayerId: 'p-vert', docGen: 'g1' });
+  assert.equal(grouped.confirmed, true);
+  assert.equal(grouped.current[0].entryId, 'mse-short-vertical');
+  assert.equal(grouped.current[0].evidence, 'media-traits');
+  assert.equal(grouped.current[0].confidence, 'medium');
+  assert.equal(grouped.current[0].choices[0].sizeLabel, '~3.5 MB');
+  assert.equal(grouped.current[0].choices[1].sizeLabel, '~1.4 MB');
+
+  // If both entries ALSO share the exact same aspect ratio & duration, fail closed to unconfirmed!
+  const twinEntries = [entries[0], { ...entries[1], resolutions: [{ width: 720, height: 1280, bandwidth: 2000000 }] }];
+  const ambiguous = buildGroups({ entries: twinEntries, players: [players[0]], activePlayerId: 'p-vert', docGen: 'g2' });
+  assert.equal(ambiguous.confirmed, false);
+  assert.equal(ambiguous.current.length, 0);
+});
+
+test('isOpaqueMediaFilename & parseMediaPlaylistInfo distinguish hashes/generic names from human filenames and VOD from Live', () => {
+  for (const opaque of [
+    'bDjd_p6bCw5rxKlO.m3u8',
+    'R8gDjyHBokT3z26X.m3u8',
+    'bDjd_pAbCwZrxKlO.m3u8',
+    'index.m3u8',
+    'master.m3u8',
+    'chunklist_b1200000.m3u8',
+    'a1b2c3d4-e5f6-7890-abcd-ef1234567890.mp4',
+    '1873245678901234567.mp4',
+  ]) {
+    assert.equal(isOpaqueMediaFilename(opaque), true, `expected opaque: ${opaque}`);
+  }
+  for (const human of [
+    'promo.mp4',
+    'clip.mp4',
+    'lecture-01.mp4',
+    'Lecture01_IntroToRust.mp4',
+    'MySummerVacation2026.mp4',
+    'Sluice Demo.webm',
+  ]) {
+    assert.equal(isOpaqueMediaFilename(human), false, `expected human: ${human}`);
+  }
+
+  // Meaningful human filename is preserved even when matched to active player inside a card with contextTitle.
+  const humanGrouped = buildGroups({
+    entries: [{ id: 'e-lec', url: 'https://uni.example/Lecture01_IntroToRust.mp4', kind: 'video', name: 'Lecture01_IntroToRust.mp4', size: 10485760 }],
+    players: [{ playerId: 'p1', frameId: 0, title: '', contextTitle: 'Week 1 Card', srcHint: 'https://uni.example/Lecture01_IntroToRust.mp4', playing: true }],
+    activePlayerId: 'p1',
+    docGen: 'g-lec',
+    pageTitle: 'CS101',
+  });
+  assert.equal(humanGrouped.current[0].name, 'Lecture01_IntroToRust.mp4');
+
+  const vod = parseMediaPlaylistInfo('#EXTM3U\n#EXTINF:2.002,\na.ts\n#EXTINF:4.198,\nb.ts\n#EXT-X-ENDLIST\n');
+  assert.deepEqual(vod, { durationSec: 6.2, live: false, segments: 2 });
+  const live = parseMediaPlaylistInfo('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\na.ts\n#EXTINF:4.0,\nb.ts\n');
+  assert.equal(live.live, true);
+  assert.equal(live.durationSec, null);
+
+  // Slash/backslash and .html suffix sanitization prevents Rust clean_file_name from truncating before `/`.
+  assert.equal(
+    sanitizeMediaTitleForFile('青桃 on X: "演示 2026/12/29" / X'),
+    '青桃 on X: "演示 2026 12 29" X',
+  );
+  assert.equal(sanitizeMediaTitleForFile('Tutorial on index.html'), 'Tutorial on index_html');
+
+  // rootEntriesForMatch folds HLS child variant entries so media-traits does not self-collide.
+  const rawHls = [
+    {
+      id: 'm1',
+      url: 'https://cdn.example/v/master.m3u8',
+      kind: 'hls',
+      durationSec: 42,
+      resolutions: [{ width: 1280, height: 720, bandwidth: 2000000 }],
+      childUrls: ['https://cdn.example/v/720p.m3u8'],
+    },
+    {
+      id: 'c1',
+      url: 'https://cdn.example/v/720p.m3u8',
+      kind: 'hls',
+      durationSec: 42,
+      resolutions: [],
+    },
+  ];
+  const roots = rootEntriesForMatch(rawHls);
+  assert.equal(roots.length, 1);
+  assert.equal(roots[0].id, 'm1');
+  const blobP = { playerId: 'p1', frameId: 0, isBlob: true, duration: 42.1, videoWidth: 1280, videoHeight: 720 };
+  assert.equal(matchPlayerToEntry(blobP, roots[0], { allPlayers: [blobP], allEntries: roots }).reliable, true);
 });

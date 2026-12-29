@@ -55,15 +55,26 @@ globalThis.chrome = {
     },
   },
 };
-globalThis.fetch = async () => ({
-  ok: true, url: masterUrl, headers: new Headers(),
-  text: async () => [
-    '#EXTM3U',
-    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Main",URI="audio/index.m3u8"',
-    '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="a"',
-    '720p/index.m3u8',
-  ].join('\n'),
-});
+const fetchOptsSeen = [];
+globalThis.fetch = async (reqUrl, opts = {}) => {
+  const href = String(reqUrl);
+  fetchOptsSeen.push({ href, opts });
+  if (href.endsWith('720p/index.m3u8')) {
+    return {
+      ok: true, url: childUrl, headers: new Headers(),
+      text: async () => '#EXTM3U\n#EXTINF:3.2,\nseg0.ts\n#EXTINF:2.8,\nseg1.ts\n#EXT-X-ENDLIST\n',
+    };
+  }
+  return {
+    ok: true, url: masterUrl, headers: new Headers(),
+    text: async () => [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Main",URI="audio/index.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=720x900,AUDIO="a"',
+      '720p/index.m3u8',
+    ].join('\n'),
+  };
+};
 
 await import('../background.js');
 
@@ -92,12 +103,17 @@ test('01/background: rejects child of protected master, auto-only choice, stale 
   const getState = () => ask({ type: 'getState', playerId: 'p-1' }, script);
   let st = await getState();
   const deadline = Date.now() + 2000;
-  while (!st.current?.[0]?.trackOptions && Date.now() < deadline) {
+  while ((!st.current?.[0]?.trackOptions || !st.current?.[0]?.durationLabel) && Date.now() < deadline) {
     await settle();
     st = await getState();
   }
   assert.equal(st.current.length, 1);
   assert.equal(st.current[0].autoOnlyReason, 'externalAudio');
+  assert.equal(st.current[0].durationLabel, '0:06');
+  assert.equal(st.current[0].resolutionLabel, '720×900');
+  assert.ok(st.current[0].sizeLabel.startsWith('~'));
+  const childFetches = fetchOptsSeen.filter((f) => f.href.endsWith('720p/index.m3u8'));
+  assert.equal(childFetches.some((f) => f.opts?.redirect === 'error' && f.opts?.referrerPolicy === 'no-referrer'), true);
   assert.equal(st.current[0].choices.length, 0);
   assert.equal(st.current[0].mergedCount, 2);
   assert.equal(JSON.stringify(st).includes('https://'), false);
@@ -122,6 +138,9 @@ test('01/background: rejects child of protected master, auto-only choice, stale 
   assert.equal(automatic.ok, true);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].capture.request.url, masterUrl);
+  // Opaque `master.m3u8` matched to player `Main` sends `Main` as both file_name and page_title!
+  assert.equal(sent[0].capture.file_name, 'Main');
+  assert.equal(sent[0].capture.page_title, 'Main');
   masterEntry.protected = true;
   await chrome.storage.session.set({ 'tabs:42': rawBefore['tabs:42'] });
   const bypassChild = await ask({ type: 'downloadEntry', id: childEntry.id, choice: '', docGen: st.docGen, playerId: 'p-1' }, script);

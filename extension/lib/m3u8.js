@@ -1,6 +1,8 @@
 // Pure HLS master playlist parsing for showing quality labels.
 // No chrome.* APIs so the rules run under `node --test`.
 
+import { formatResolution } from './format.js';
+
 function* attributePairs(input) {
   if (typeof input !== 'string') return;
   for (const match of input.matchAll(/([A-Za-z0-9-]+)=("([^"]*)"|[^,]*)/g)) {
@@ -41,7 +43,7 @@ export function parseMasterPlaylist(text) {
     let width = null;
     let height = null;
     if (typeof attrs.RESOLUTION === 'string') {
-      const res = /^(\d+)x(\d+)$/i.exec(attrs.RESOLUTION.trim());
+      const res = /^(\d{1,5})x(\d{1,5})$/i.exec(attrs.RESOLUTION.trim());
       if (res) {
         width = Number(res[1]);
         height = Number(res[2]);
@@ -149,11 +151,63 @@ export function safeSameOriginChild(rawUri, master) {
   return child.href;
 }
 
+/**
+ * Parses a single-variant HLS media playlist for total VOD duration (`#EXTINF:`)
+ * and live status (`#EXTINF:` present without `#EXT-X-ENDLIST` or `VOD`).
+ */
+export function parseMediaPlaylistInfo(text) {
+  if (typeof text !== 'string' || !text || text.length > 2 * 1024 * 1024) {
+    return { durationSec: null, live: false, segments: 0 };
+  }
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  let total = 0;
+  let segments = 0;
+  let endList = false;
+  let vod = false;
+  let hasVariants = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line.startsWith('#')) continue;
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      hasVariants = true;
+      break;
+    }
+    if (line === '#EXT-X-ENDLIST') {
+      endList = true;
+    } else if (/^#EXT-X-PLAYLIST-TYPE:\s*VOD$/i.test(line)) {
+      vod = true;
+    } else if (line.startsWith('#EXTINF:')) {
+      const m = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/.exec(line);
+      if (m) {
+        const d = Number(m[1]);
+        if (Number.isFinite(d) && d > 0 && d <= 86400) {
+          total += d;
+          segments += 1;
+        }
+      }
+    }
+  }
+  if (hasVariants || segments === 0 || total > 30 * 86400) {
+    return { durationSec: null, live: false, segments: 0 };
+  }
+  if (!endList && !vod) return { durationSec: null, live: true, segments };
+  return { durationSec: Math.round(total * 100) / 100, live: false, segments };
+}
+
 // Two-pass HLS master inspection for grouping: preserves variant distinctions
 // (frame rate, codecs, bitrate, audio group), collects child playlist and
-// external audio URIs, and marks external audio as auto-only.
+// external audio URIs, extracts variant resolutions/bitrates, and marks external audio as auto-only.
 export function inspectMasterPlaylist(text, base, { limit = 32, childLimit = 32 } = {}) {
-  const empty = { hasExternalAudio: false, autoOnlyReason: null, choices: [], childUrls: [] };
+  const empty = {
+    hasExternalAudio: false,
+    autoOnlyReason: null,
+    choices: [],
+    childUrls: [],
+    resolutions: [],
+    firstMediaUrl: null,
+    durationSec: null,
+    live: false,
+  };
   if (typeof text !== 'string' || !text || text.length > 2 * 1024 * 1024) return empty;
   let master;
   try { master = new URL(base); } catch { return empty; }
@@ -193,12 +247,17 @@ export function inspectMasterPlaylist(text, base, { limit = 32, childLimit = 32 
     if (!href) continue;
     const bw = Number(attrs.BANDWIDTH);
     const bandwidth = Number.isFinite(bw) && bw > 0 ? bw : 0;
+    let width = 0;
     let height = 0;
     if (typeof attrs.RESOLUTION === 'string') {
-      const res = /^(\d+)x(\d+)$/i.exec(attrs.RESOLUTION.trim());
+      const res = /^(\d{1,5})x(\d{1,5})$/i.exec(attrs.RESOLUTION.trim());
       if (res) {
+        const w = Number(res[1]);
         const h = Number(res[2]);
-        if (h > 0) height = h;
+        if (w > 0 && h > 0) {
+          width = w;
+          height = h;
+        }
       }
     }
     if (!height && !bandwidth) continue;
@@ -207,8 +266,25 @@ export function inspectMasterPlaylist(text, base, { limit = 32, childLimit = 32 
     const codecs = typeof attrs.CODECS === 'string' ? attrs.CODECS.trim() : '';
     const audio = typeof attrs.AUDIO === 'string' ? attrs.AUDIO.trim() : '';
     const subtitles = attrs.SUBTITLES || '';
-    rawStreams.push({ url: href, height, bandwidth, rate, codecs, audio, subtitles });
+    rawStreams.push({ url: href, width, height, bandwidth, rate, codecs, audio, subtitles });
   }
+
+  const resolutions = [];
+  const seenRes = new Set();
+  const sortedForRes = [...rawStreams].sort(
+    (a, b) => ((b.width * b.height) - (a.width * a.height)) || (b.height - a.height) || (b.bandwidth - a.bandwidth),
+  );
+  for (const s of sortedForRes) {
+    if (resolutions.length >= 16) break;
+    const key = `${s.width}x${s.height}@${s.bandwidth}`;
+    if (seenRes.has(key)) continue;
+    seenRes.add(key);
+    resolutions.push({ width: s.width, height: s.height, bandwidth: s.bandwidth });
+  }
+  const firstMediaUrl = sortedForRes[0]?.url || null;
+  const mediaInfo = rawStreams.length === 0
+    ? parseMediaPlaylistInfo(text)
+    : { durationSec: null, live: false, segments: 0 };
 
   const childUrls = [];
   const seenChildren = new Set();
@@ -222,7 +298,16 @@ export function inspectMasterPlaylist(text, base, { limit = 32, childLimit = 32 
 
   const streamUsesExternal = rawStreams.some((s) => s.audio && audioGroupsWithUri.has(s.audio));
   if (hasExternalAudio || streamUsesExternal) {
-    return { hasExternalAudio: true, autoOnlyReason: 'externalAudio', choices: [], childUrls };
+    return {
+      hasExternalAudio: true,
+      autoOnlyReason: 'externalAudio',
+      choices: [],
+      childUrls,
+      resolutions,
+      firstMediaUrl,
+      durationSec: mediaInfo.durationSec,
+      live: mediaInfo.live,
+    };
   }
 
   const unique = [];
@@ -237,7 +322,11 @@ export function inspectMasterPlaylist(text, base, { limit = 32, childLimit = 32 
   // Only compare labels for qualities that can appear in the menu.
   unique.length = Math.min(unique.length, Math.max(0, Math.trunc(limit) || 0), 32);
 
-  const baseLabels = unique.map((item) => (item.height > 0 ? `${item.height}p` : rateLabel(item.bandwidth)));
+  const baseLabels = unique.map((item) => (
+    item.width > 0 && item.height > 0
+      ? formatResolution(item.width, item.height)
+      : (item.height > 0 ? `${item.height}p` : rateLabel(item.bandwidth))
+  ));
   const baseCounts = new Map();
   for (const bl of baseLabels) baseCounts.set(bl, (baseCounts.get(bl) || 0) + 1);
 
@@ -274,8 +363,18 @@ export function inspectMasterPlaylist(text, base, { limit = 32, childLimit = 32 
     id: `c-${i}`,
     label: item.label,
     url: item.url,
+    width: item.width,
     height: item.height,
     bandwidth: item.bandwidth,
   }));
-  return { hasExternalAudio: false, autoOnlyReason: null, choices, childUrls };
+  return {
+    hasExternalAudio: false,
+    autoOnlyReason: null,
+    choices,
+    childUrls,
+    resolutions,
+    firstMediaUrl,
+    durationSec: mediaInfo.durationSec,
+    live: mediaInfo.live,
+  };
 }

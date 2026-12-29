@@ -56,6 +56,41 @@ const server = createServer((req, res) => {
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST\n');
   }
+  if (req.url.startsWith('/ext_tw_video/1873245678901234567/pl/bDjd_p6bCw5rxKlO.m3u8')) {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    return res.end([
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",DEFAULT=YES,AUTOSELECT=YES,URI="aud.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=720x900,AUDIO="aud"',
+      'vid720.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=480x600,AUDIO="aud"',
+      'vid480.m3u8',
+    ].join('\n'));
+  }
+  if (req.url.startsWith('/ext_tw_video/1873245678901234567/pl/vid')) {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:3.2,\ns0.ts\n#EXTINF:3.0,\ns1.ts\n#EXT-X-ENDLIST\n');
+  }
+  if (req.url.startsWith('/amplify_video/1873999888777666555/pl/R8gDjyHBokT3z26X.m3u8')) {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    return res.end([
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080',
+      'vid1080.m3u8',
+    ].join('\n'));
+  }
+  if (req.url.startsWith('/amplify_video/1873999888777666555/pl/vid')) {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    return res.end('#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\ns0.ts\n#EXTINF:12.0,\ns1.ts\n#EXT-X-ENDLIST\n');
+  }
+  if (req.url.includes('_thumb/')) {
+    res.setHeader('Content-Type', 'image/gif');
+    return res.end(Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64'));
+  }
+  if (req.url.startsWith('/raw-bytes')) {
+    res.setHeader('Content-Type', 'application/x-mse-chunk');
+    return res.end(clip);
+  }
   if (req.url.startsWith('/clip.mp4')) {
     res.setHeader('Content-Type', 'video/mp4');
     return res.end(clip);
@@ -63,6 +98,33 @@ const server = createServer((req, res) => {
   res.setHeader('Content-Type', 'text/html');
   if (req.url.startsWith('/two')) {
     return res.end('<video muted autoplay loop width="480" height="300" src="/clip.mp4"></video><video muted preload="auto" width="200" src="/clip.mp4?other=1"></video>');
+  }
+  if (req.url.startsWith('/feed')) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.end(`<!doctype html><meta charset="utf-8"><body style="margin:0">
+      <article data-testid="tweet">
+        <div data-testid="User-Name">青桃 @pitw174420 · 4h</div>
+        <div data-testid="tweetText">又发现了一个有趣的的GIF</div>
+        <video id="v1" muted loop width="360" height="450" poster="/ext_tw_video_thumb/1873245678901234567/img/a.jpg"></video>
+      </article>
+      <article data-testid="tweet">
+        <div data-testid="User-Name">路人甲 @demo · 2h</div>
+        <div data-testid="tweetText">第二条视频</div>
+        <video id="v2" muted preload="metadata" width="320" height="180" poster="/amplify_video_thumb/1873999888777666555/img/b.jpg"></video>
+      </article>
+      <script>
+        (async () => {
+          const buf = await (await fetch('/raw-bytes')).arrayBuffer();
+          const b1 = URL.createObjectURL(new Blob([buf], { type: 'video/mp4' }));
+          const b2 = URL.createObjectURL(new Blob([buf], { type: 'video/mp4' }));
+          document.getElementById('v1').src = b1;
+          document.getElementById('v2').src = b2;
+          await fetch('/ext_tw_video/1873245678901234567/pl/bDjd_p6bCw5rxKlO.m3u8');
+          await fetch('/amplify_video/1873999888777666555/pl/R8gDjyHBokT3z26X.m3u8');
+          await document.getElementById('v1').play();
+        })();
+      </script>
+    </body>`);
   }
   if (req.url.startsWith('/player')) {
     return res.end(`<body style="margin:0"><my-player style="display:block;width:480px;margin-left:100px;overflow:hidden"></my-player><script>
@@ -195,10 +257,14 @@ try {
 
   // What the popup would say for the tab at this address, once `ready` likes it.
   const popupList = async (url, ready) => {
+    let last = null;
     await until('popup list', async () => {
       const state = JSON.parse(await b.run(popup, `chrome.tabs.query({}).then((tabs) => chrome.runtime.sendMessage({
         type: 'popupState', tabId: tabs.find((t) => t.url === '${url}').id })).then((s) => JSON.stringify(s))`));
+      last = state;
       return ready(state);
+    }).catch((err) => {
+      throw new Error(`${err.message}: ${JSON.stringify(last?.entries?.map((e) => ({ name: e.name, dur: e.durationLabel, res: e.resolutionLabel, size: e.sizeLabel, thumb: Boolean(e.thumb), pid: e.playerId })))}`);
     });
   };
 
@@ -208,6 +274,31 @@ try {
     await b.run(page, `document.querySelectorAll('video').forEach((v) => v.pause())`);
     await wait(400);
     await popupList(`${site}/two`, (s) => s.current.length === 1);
+  });
+
+  await step('a multi-video feed matches blob players to streams with tweet titles, duration, size and frame thumbnail', async () => {
+    page = await open(`${site}/feed`);
+    await popupList(`${site}/feed`, (s) => (
+      s.current.length === 1
+      && s.others.length === 1
+      && s.current[0].name === '青桃 — 又发现了一个有趣的的GIF'
+      && s.current[0].durationLabel === '0:06'
+      && s.current[0].resolutionLabel === '720×900'
+      && s.current[0].sizeLabel.startsWith('~')
+      && s.current[0].thumb.startsWith('data:image/')
+      && s.others[0].name === '路人甲 — 第二条视频'
+      && s.others[0].durationLabel === '0:22'
+      && s.others[0].resolutionLabel === '1080p'
+    ));
+    // Hovering a row in the popup highlights the matching <video> element on the page.
+    await b.run(popup, `chrome.tabs.query({}).then((tabs) => chrome.runtime.sendMessage({
+      type: 'popupHighlight', tabId: tabs.find((t) => t.url === '${site}/feed').id, playerId: 'p-2' }))`);
+    await b.send('DOM.enable', {}, page);
+    await until('spot ring', async () => {
+      const { nodes } = await b.send('DOM.getFlattenedDocument', { depth: -1, pierce: true }, page);
+      const spot = nodes.find((n) => n.attributes?.[n.attributes.indexOf('class') + 1] === 'spot');
+      return spot && !spot.attributes?.includes('hidden');
+    });
   });
 
   await step('a player that hides its parts gets the button too', async () => {

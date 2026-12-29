@@ -1,3 +1,4 @@
+import { formatBytes, formatResolution } from './format.js';
 import { isProtectedPlaylist, safeSameOriginChild } from './m3u8.js';
 
 const maxPlaylist = 2 * 1024 * 1024;
@@ -135,12 +136,18 @@ export async function trackCatalog(text, finalAddress) {
     return tracks.map((track) => ({ ...track, id: `${version}:t${track.index}` }));
   };
   const variants = streams.map(({ url, attrs }, index) => {
-    const height = Number(/^\d+x(\d{1,5})$/i.exec(attrs.RESOLUTION || '')?.[1]);
+    const resMatch = /^(\d{1,5})x(\d{1,5})$/i.exec(attrs.RESOLUTION || '');
+    const width = resMatch ? Number(resMatch[1]) : 0;
+    const height = resMatch ? Number(resMatch[2]) : 0;
     const bandwidth = Number(attrs.BANDWIDTH);
-    const label = height > 0 ? `${height}p`
-      : Number.isSafeInteger(bandwidth) && bandwidth > 0 ? `${Math.round(bandwidth / 1000)} kbps` : '';
+    const safeBandwidth = Number.isSafeInteger(bandwidth) && bandwidth > 0 ? bandwidth : 0;
+    const label = width > 0 && height > 0
+      ? formatResolution(width, height)
+      : height > 0 ? `${height}p`
+        : safeBandwidth > 0 ? `${Math.round(safeBandwidth / 1000)} kbps` : '';
     return {
-      id: `${version}:v${index}`, label, url, audioRequired: Boolean(attrs.AUDIO),
+      id: `${version}:v${index}`, label, url, width, height, bandwidth: safeBandwidth,
+      audioRequired: Boolean(attrs.AUDIO),
       audio: groupTracks(audio, attrs.AUDIO), subtitles: groupTracks(subtitles, attrs.SUBTITLES),
     };
   });
@@ -154,11 +161,15 @@ export async function trackCatalog(text, finalAddress) {
     for (const [index, entry] of variants.slice(0, visibleOptions).entries()) {
       const variant = `v1:${sorted.indexOf(streams[index])}:${binding}`;
       if (!entry.label) continue;
-      nativeChoices.push({ id: entry.id, label: entry.label, variant });
+      nativeChoices.push({
+        id: entry.id, label: entry.label, variant,
+        width: entry.width, height: entry.height, bandwidth: entry.bandwidth,
+      });
       for (const track of entry.audio.filter((row) => row.external && row.url && row.name).slice(0, visibleOptions)) {
         nativeChoices.push({
           id: `${entry.id}/${track.id}`, label: `${entry.label} · ${track.name}`, variant,
           track: `t1:${track.nativeIndex}:${binding}`,
+          width: entry.width, height: entry.height, bandwidth: entry.bandwidth,
         });
       }
     }
@@ -194,7 +205,17 @@ export function attachTrackOptions(groups, entries, supportsTrack = false) {
     if (group.protected || !entry) continue;
     if (entry.trackOptions?.length) group.trackOptions = entry.trackOptions;
     if (supportsTrack && entry.nativeChoices?.length) {
-      group.nativeChoices = entry.nativeChoices.map(({ id, label }) => ({ id, label }));
+      const dur = typeof group.durationSec === 'number' && group.durationSec > 0 ? group.durationSec : 0;
+      group.nativeChoices = entry.nativeChoices.map(({ id, label, width, height, bandwidth }) => {
+        const est = bandwidth > 0 && dur > 0 ? Math.round((bandwidth * dur) / 8) : 0;
+        const resLbl = formatResolution(width, height);
+        return {
+          id,
+          label,
+          ...(resLbl ? { resolutionLabel: resLbl } : {}),
+          ...(est > 0 ? { sizeLabel: `~${formatBytes(est)}` } : {}),
+        };
+      });
     }
   }
 }

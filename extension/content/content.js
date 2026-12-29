@@ -50,7 +50,15 @@
 
   function watchMedia(media) {
     if (!media) return;
-    if (media.matches('video') && !media.paused && !media.ended) trackPlayer(media);
+    if (media.matches('video')) {
+      const tokens = posterTokensFor(media);
+      const curSrc = typeof media.currentSrc === 'string' ? media.currentSrc : '';
+      const rawSrc = typeof media.src === 'string' ? media.src : '';
+      if (!media.paused && !media.ended) trackPlayer(media);
+      else if (tokens.length || curSrc.startsWith('blob:') || rawSrc.startsWith('blob:')) {
+        scheduleMetaReport();
+      }
+    }
     if (watchedMedia.has(media)) return;
     // The `encrypted` event fires on the element for both EME and legacy
     // encrypted media. Only listen: never touch MediaKeys, so playback is unchanged.
@@ -85,10 +93,13 @@
           removed = true;
         }
       }
+      if (lastPlayed && !lastPlayed.isConnected) {
+        lastPlayed = null;
+        removed = true;
+      }
       if (removed) reportPlayers();
-      if (lastPlayed && !lastPlayed.isConnected) lastPlayed = null;
       if (anchor && !anchor.isConnected) updateVisibility();
-      else if (players.size) schedulePlacement();
+      else if (players.size || highlightedPlayerId) schedulePlacement();
       for (const mutation of mutations) {
         for (const node of mutation.addedNodes) {
           if (node.nodeType !== 1) continue;
@@ -103,6 +114,7 @@
   // --- players inside a shadow root -------------------------------------------
 
   const MEDIA_EVENTS = ['play', 'playing', 'pause', 'ended', 'emptied'];
+  const META_EVENTS = ['loadedmetadata', 'loadeddata', 'durationchange', 'seeked'];
   const SEARCH_PAUSE_MS = 2000;
   const openedRoots = new WeakSet();
   let searchTimer = 0;
@@ -125,6 +137,7 @@
       observeDom();
       root.addEventListener('encrypted', onEncrypted, true);
       for (const event of MEDIA_EVENTS) root.addEventListener(event, onMediaStateChange, true);
+      for (const event of META_EVENTS) root.addEventListener(event, onMediaMetaChange, true);
       observer.observe(root, { childList: true, subtree: true });
       scanMedia(root);
     }
@@ -171,17 +184,196 @@
   // --- playing state ----------------------------------------------------------
 
   const players = new Set();
+  const emptiedVideos = new WeakSet();
   const playerIds = new WeakMap();
   const playerPlayTs = new WeakMap();
+  const playerCachedTokens = new WeakMap();
+  const playerThumbs = new WeakMap();
+  const thumbTimers = new WeakMap();
+  let thumbCanvas = null;
   let nextPlayerSeq = 0;
   let lastInteractedPlayerId = null;
   let lastInteractedVideo = null;
   let lockedPlayerId = null;
+  let highlightedPlayerId = '';
+  let metaReportTimer = 0;
   // Paused to open the popup, most likely; still the one that was being watched.
   let lastPlayed = null;
   let anchor = null;
   let resizeObserver;
   let frame = 0;
+
+  const GENERIC_VIDEO_LABELS = /^(?:video|embedded video|video player|media player|html5 video|player|视频|视频播放器|播放器|内嵌视频)$/i;
+  const NON_ID_PATH_WORDS = new Set([
+    'amplify_video', 'amplify_video_thumb', 'ext_tw_video', 'ext_tw_video_thumb',
+    'tweet_video', 'tweet_video_thumb', 'playlist', 'playlists', 'master', 'index',
+    'manifest', 'media', 'video', 'videos', 'audio', 'stream', 'streams', 'thumb',
+    'thumbs', 'thumbnail', 'thumbnails', 'poster', 'preview', 'previews', 'hls', 'dash',
+  ]);
+
+  function cleanText(raw, maxLen = 90) {
+    if (typeof raw !== 'string') return '';
+    const text = raw.replace(/\s+/g, ' ').trim();
+    return text.length > maxLen ? text.slice(0, maxLen) : text;
+  }
+
+  const SAFE_THUMB_DATA_RE = /^data:image\/(?:webp|jpeg|png);base64,[A-Za-z0-9+/=]{16,16384}$/;
+
+  function isRandomAlnumToken(stem) {
+    if (!/^[A-Za-z0-9_-]{10,44}$/.test(stem)) return false;
+    if (!/[A-Z]/.test(stem) || !/[a-z]/.test(stem)) return false;
+    const parts = stem.match(/[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+/g) || [];
+    if (parts.length < 5) return false;
+    const letterParts = parts.filter((p) => /[A-Za-z]/.test(p));
+    if (letterParts.every((p) => p.length <= 4)) return true;
+    const compactLen = stem.replace(/[_-]/g, '').length;
+    return parts.length >= 6 && (compactLen / parts.length) < 2.35;
+  }
+
+  function extractMediaTokens(rawUrl) {
+    if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) return [];
+    let pathname = '';
+    try { pathname = new URL(rawUrl).pathname; } catch { return []; }
+    const out = [];
+    for (const seg of pathname.split('/')) {
+      if (!seg) continue;
+      const stem = seg
+        .replace(/(?::[a-z0-9_]+)?$/i, '')
+        .replace(/\.(?:jpg|jpeg|png|webp|avif|gif|m3u8|mpd|mp4|webm|m4s|ts)$/i, '');
+      if (!stem || NON_ID_PATH_WORDS.has(stem.toLowerCase()) || /^\d{2,5}x\d{2,5}$/i.test(stem)) continue;
+      if (/^\d{10,24}$/.test(stem)) {
+        if (!out.includes(stem)) out.push(stem);
+        continue;
+      }
+      if (/^[A-Za-z0-9_-]{11,36}$/.test(stem) && (
+        (/[A-Z]/.test(stem) && /[a-z]/.test(stem) && /\d/.test(stem))
+        || isRandomAlnumToken(stem)
+      )) {
+        if (!out.includes(stem)) out.push(stem);
+      }
+    }
+    return out.slice(0, 8);
+  }
+
+  function posterTokensFor(video) {
+    const srcKey = (typeof video.currentSrc === 'string' && video.currentSrc)
+      || (typeof video.src === 'string' ? video.src : '');
+    const tokens = [];
+    const addFrom = (u) => {
+      for (const tok of extractMediaTokens(u)) {
+        if (!tokens.includes(tok) && tokens.length < 8) tokens.push(tok);
+      }
+    };
+    const poster = (typeof video.poster === 'string' && video.poster)
+      || (typeof video.getAttribute === 'function' ? video.getAttribute('poster') : '');
+    if (poster) addFrom(poster);
+    if (!tokens.length && typeof video.parentElement?.querySelectorAll === 'function') {
+      let box = video.parentElement;
+      for (let i = 0; i < 5 && box?.parentElement; i += 1) {
+        if (typeof box.querySelectorAll === 'function' && box.querySelectorAll('video').length > 1) break;
+        for (const img of [...box.querySelectorAll('img')].slice(0, 4)) {
+          const src = (typeof img.currentSrc === 'string' && img.currentSrc) || (typeof img.src === 'string' ? img.src : '');
+          if (src) addFrom(src);
+        }
+        if (!tokens.length) {
+          for (const styled of [...box.querySelectorAll('[style*="background"]')].slice(0, 6)) {
+            const bg = styled?.style?.backgroundImage;
+            if (typeof bg === 'string') {
+              const m = /url\(["']?(https?:\/\/[^"')]+)["']?\)/i.exec(bg);
+              if (m) addFrom(m[1]);
+            }
+          }
+        }
+        if (tokens.length) break;
+        box = box.parentElement;
+      }
+    }
+    if (tokens.length) {
+      playerCachedTokens.set(video, { srcKey, tokens });
+      return tokens;
+    }
+    const prior = playerCachedTokens.get(video);
+    if (prior && (!prior.srcKey || (srcKey && prior.srcKey === srcKey))) {
+      return [...prior.tokens];
+    }
+    return [];
+  }
+
+  function captureVideoThumb(video) {
+    if (!video || !(video.readyState >= 2)) return playerThumbs.get(video)?.data || '';
+    const vw = typeof video.videoWidth === 'number' ? video.videoWidth : 0;
+    const vh = typeof video.videoHeight === 'number' ? video.videoHeight : 0;
+    if (!(vw > 0 && vh > 0)) return '';
+    const srcKey = (typeof video.currentSrc === 'string' && video.currentSrc)
+      || (typeof video.src === 'string' ? video.src : '');
+    const curTime = typeof video.currentTime === 'number' && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const cached = playerThumbs.get(video);
+    if (cached && cached.srcKey === srcKey) {
+      if (cached.tainted) return '';
+      if (cached.data && (!cached.atZero || !(curTime > 0.25))) return cached.data;
+    }
+    if (typeof document.createElement !== 'function') return '';
+    try {
+      const tw = 96;
+      const th = 64;
+      if (!thumbCanvas) {
+        const c = document.createElement('canvas');
+        if (!c || typeof c.getContext !== 'function' || typeof c.toDataURL !== 'function') return '';
+        c.width = tw;
+        c.height = th;
+        thumbCanvas = c;
+      }
+      const ctx = thumbCanvas.getContext('2d');
+      if (!ctx || typeof ctx.drawImage !== 'function') return '';
+      const scale = Math.max(tw / vw, th / vh);
+      const sw = Math.min(vw, tw / scale);
+      const sh = Math.min(vh, th / scale);
+      const sx = Math.max(0, (vw - sw) / 2);
+      const sy = Math.max(0, (vh - sh) / 2);
+      ctx.clearRect?.(0, 0, tw, th);
+      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, tw, th);
+      let data = thumbCanvas.toDataURL('image/webp', 0.62);
+      if (typeof data !== 'string' || !SAFE_THUMB_DATA_RE.test(data)) {
+        data = thumbCanvas.toDataURL('image/jpeg', 0.6);
+      }
+      if (typeof data === 'string' && SAFE_THUMB_DATA_RE.test(data)) {
+        playerThumbs.set(video, { srcKey, data, atZero: !(curTime > 0.25), tainted: false });
+        return data;
+      }
+    } catch {
+      thumbCanvas = null;
+      playerThumbs.set(video, { srcKey, data: '', atZero: false, tainted: true });
+    }
+    return '';
+  }
+
+  function contextTitleFor(video) {
+    let node = video?.parentElement || null;
+    for (let depth = 0; depth < 10 && node && node !== document.body && node !== document.documentElement; depth += 1) {
+      const tag = typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
+      const role = typeof node.getAttribute === 'function' ? (node.getAttribute('role') || '').toLowerCase() : '';
+      const testId = typeof node.getAttribute === 'function' ? (node.getAttribute('data-testid') || '') : '';
+      const isCard = tag === 'article' || tag === 'figure' || role === 'article' || testId === 'tweet';
+      if (isCard && typeof node.querySelector === 'function') {
+        const tweetText = cleanText(node.querySelector('[data-testid="tweetText"]')?.textContent || '', 72);
+        const userRaw = typeof node.querySelector('[data-testid="User-Name"]')?.textContent === 'string'
+          ? node.querySelector('[data-testid="User-Name"]').textContent
+          : '';
+        const author = cleanText(userRaw.split(/[@·\n]/)[0] || '', 24);
+        if (author && tweetText) return `${author} — ${tweetText}`;
+        if (tweetText) return tweetText;
+        if (author) return author;
+        const caption = cleanText(
+          node.querySelector('figcaption, h1, h2, h3, [data-testid="post-title"]')?.textContent || '',
+          80,
+        );
+        if (caption && !GENERIC_VIDEO_LABELS.test(caption)) return caption;
+        break;
+      }
+      node = node.parentElement || null;
+    }
+    return '';
+  }
 
   function playerIdFor(video) {
     if (!video) return '';
@@ -193,9 +385,43 @@
     return id;
   }
 
+  function collectSnapshotVideos() {
+    const base = players.size || !lastPlayed ? [...players] : [lastPlayed];
+    const seen = new Set(base);
+    if (typeof document.querySelectorAll === 'function') {
+      const extras = [];
+      const vh = typeof window.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800;
+      for (const video of document.querySelectorAll('video')) {
+        if (extras.length >= 120) break;
+        if (!video || seen.has(video) || !video.isConnected || emptiedVideos.has(video)) continue;
+        const curSrc = typeof video.currentSrc === 'string' ? video.currentSrc : '';
+        const rawSrc = typeof video.src === 'string' ? video.src : '';
+        const hasPoster = Boolean(
+          (typeof video.poster === 'string' && video.poster)
+          || (typeof video.getAttribute === 'function' && video.getAttribute('poster')),
+        );
+        if (!hasPoster && !curSrc.startsWith('blob:') && !rawSrc.startsWith('blob:')) continue;
+        let dist = 1e6;
+        if (typeof video.getBoundingClientRect === 'function') {
+          const r = video.getBoundingClientRect();
+          if (r.bottom > r.top && r.right > r.left) {
+            dist = r.bottom < 0 ? -r.bottom : (r.top > vh ? r.top - vh : 0);
+          }
+        }
+        extras.push({ video, dist });
+      }
+      extras.sort((a, b) => a.dist - b.dist);
+      for (const { video } of extras) {
+        if (seen.size >= 24) break;
+        seen.add(video);
+      }
+    }
+    return [...seen].slice(0, 24);
+  }
+
   function snapshotPlayers() {
     const out = [];
-    for (const video of players.size || !lastPlayed ? players : [lastPlayed]) {
+    for (const video of collectSnapshotVideos()) {
       if (!video.isConnected) continue;
       const sources = [];
       if (typeof video.querySelectorAll === 'function') {
@@ -211,11 +437,27 @@
       const isBlob = curSrc.startsWith('blob:') || rawSrc.startsWith('blob:');
       const rect = typeof video.getBoundingClientRect === 'function' ? video.getBoundingClientRect() : null;
       const area = rect ? Math.max(0, (rect.right - rect.left) * (rect.bottom - rect.top)) : 0;
-      const rawTitle = (typeof video.getAttribute === 'function' && (video.getAttribute('aria-label') || video.getAttribute('title')))
+      const rawAttrTitle = (typeof video.getAttribute === 'function' && (video.getAttribute('aria-label') || video.getAttribute('title')))
         || (typeof video.title === 'string' ? video.title : '');
+      const trimmedTitle = typeof rawAttrTitle === 'string' ? rawAttrTitle.trim() : '';
+      const title = trimmedTitle && !GENERIC_VIDEO_LABELS.test(trimmedTitle) ? trimmedTitle.slice(0, 120) : '';
+      const contextTitle = contextTitleFor(video);
+      const posterTokens = posterTokensFor(video);
+      const thumbData = captureVideoThumb(video);
+      const duration = typeof video.duration === 'number' && Number.isFinite(video.duration) && video.duration > 0
+        ? Math.round(video.duration * 100) / 100
+        : null;
+      const videoWidth = typeof video.videoWidth === 'number' && video.videoWidth > 0 ? video.videoWidth : null;
+      const videoHeight = typeof video.videoHeight === 'number' && video.videoHeight > 0 ? video.videoHeight : null;
       out.push({
         playerId: playerIdFor(video),
-        title: typeof rawTitle === 'string' ? rawTitle.slice(0, 120) : '',
+        title,
+        contextTitle,
+        posterTokens,
+        thumbData,
+        duration,
+        videoWidth,
+        videoHeight,
         srcHint: srcHint.slice(0, 2048),
         sources,
         playing: !video.paused && !video.ended,
@@ -262,20 +504,64 @@
   }
 
   function schedulePlacement() {
-    if (frame || !players.size || !floating || buttonHidden || !entries.length) return;
+    const needButton = players.size > 0 && floating && !buttonHidden && entries.length > 0;
+    if (frame || (!needButton && !highlightedPlayerId)) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
-      updateVisibility();
+      if (needButton || panelOpen) updateVisibility();
+      else paintHighlight();
     });
   }
 
   function trackPlayer(media) {
+    emptiedVideos.delete(media);
+    scheduleThumbRefresh(media);
     if (players.has(media)) return;
     players.add(media);
     playerIdFor(media);
     if (!playerPlayTs.has(media)) playerPlayTs.set(media, Date.now());
     resizeObserver.observe(media);
     schedulePlacement();
+  }
+
+  function scheduleMetaReport() {
+    if (metaReportTimer || typeof setTimeout !== 'function') return;
+    metaReportTimer = setTimeout(() => {
+      metaReportTimer = 0;
+      reportPlayers().then(() => {
+        if (panelOpen || (floating && !buttonHidden && entries.length)) refreshState();
+      });
+    }, 120);
+  }
+
+  function scheduleThumbRefresh(video) {
+    if (typeof setTimeout !== 'function' || !video || thumbTimers.has(video)) return;
+    const cached = playerThumbs.get(video);
+    if (cached && (cached.tainted || (cached.data && !cached.atZero))) return;
+    const timer = setTimeout(() => {
+      thumbTimers.delete(video);
+      if (!video.isConnected || emptiedVideos.has(video)) return;
+      const before = playerThumbs.get(video)?.data || '';
+      const after = captureVideoThumb(video);
+      if (after && after !== before) {
+        reportPlayers().then(() => {
+          if (panelOpen || (floating && !buttonHidden && entries.length)) refreshState();
+        });
+      }
+    }, 450);
+    thumbTimers.set(video, timer);
+  }
+
+  function onMediaMetaChange({ target, type }) {
+    if (!target?.matches?.('video') || !target.isConnected) return;
+    if ((typeof target.readyState === 'number' && target.readyState >= 1) || target.currentSrc) {
+      emptiedVideos.delete(target);
+    }
+    if (type === 'seeked') {
+      const th = playerThumbs.get(target);
+      if (th && (th.tainted || (th.data && !th.atZero))) return;
+    }
+    scheduleMetaReport();
   }
 
   function untrack(media) {
@@ -290,12 +576,24 @@
   function onMediaStateChange({ target, type }) {
     if (!target.matches?.('video')) return;
     observeDom();
-    if (!target.paused && !target.ended) trackPlayer(target);
-    else if (!panelOpen || target !== anchor) {
+    if (type === 'emptied') {
+      const pendingTimer = thumbTimers.get(target);
+      if (pendingTimer && typeof clearTimeout === 'function') clearTimeout(pendingTimer);
+      thumbTimers.delete(target);
+      emptiedVideos.add(target);
+      playerCachedTokens.delete(target);
+      playerThumbs.delete(target);
+      playerPlayTs.delete(target);
+      playerIds.delete(target);
+      if (lastPlayed === target) lastPlayed = null;
       untrack(target);
-      // Emptied means another video takes its place.
-      if (type === 'emptied') lastPlayed = null;
-      else if (!players.size) lastPlayed = target;
+      if (panelOpen && target === anchor) dismiss();
+    } else if (!target.paused && !target.ended) {
+      trackPlayer(target);
+      if (type === 'playing' || type === 'play') scheduleThumbRefresh(target);
+    } else if (!panelOpen || target !== anchor) {
+      untrack(target);
+      if (!players.size) lastPlayed = target;
     }
     updateVisibility();
     reportPlayers();
@@ -437,6 +735,7 @@
   }
 
   function dismiss(restoreFocus = false) {
+    setHighlight('');
     if (!panelOpen) return;
     panelOpen = false;
     lockedPlayerId = null;
@@ -606,6 +905,15 @@
     .item { display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
     .item:hover { background: var(--hover); }
     .item-protected .name { color: var(--muted); }
+    .thumb {
+      flex: none;
+      width: 48px;
+      height: 32px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--hover);
+      object-fit: cover;
+    }
     .meta { min-width: 0; flex: 1; }
     .name {
       font-size: 13px;
@@ -684,6 +992,14 @@
     .notice[data-tone="ok"]::before { background: var(--success); }
     .hide { flex: none; padding: 0; border: 0; border-radius: 2px; background: transparent; color: var(--link); }
     .hide:hover { text-decoration: underline; }
+    .spot {
+      position: fixed;
+      pointer-events: none;
+      border: 2px solid var(--accent);
+      border-radius: 10px;
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+      transition: opacity 120ms ease;
+    }
 
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
@@ -727,8 +1043,7 @@
       if (panelOpen) {
         lockedPlayerId = anchor ? playerIdFor(anchor) : null;
         ui.notice.textContent = '';
-        reportPlayers();
-        refreshState();
+        reportPlayers().finally(() => { if (panelOpen) refreshState(); });
       } else {
         lockedPlayerId = null;
       }
@@ -764,7 +1079,9 @@
     const hide = el('button', 'hide', msg('panelHide'));
     hide.type = 'button';
     hide.addEventListener('click', () => {
+      setHighlight('');
       panelOpen = false;
+      lockedPlayerId = null;
       buttonHidden = true;
       // The service worker owns the per-site preference (chrome.storage.local).
       send({ type: 'setHidden', hidden: true });
@@ -775,9 +1092,12 @@
     panel.appendChild(foot);
 
     wrap.appendChild(panel);
+    const spot = el('div', 'spot');
+    spot.hidden = true;
+    wrap.appendChild(spot);
     shadow.appendChild(wrap);
 
-    ui = { wrap, pill, label, panel, body, notice, close };
+    ui = { wrap, pill, label, panel, body, notice, close, spot };
     host.style.visibility = 'hidden';
     (document.documentElement || document.body).appendChild(host);
     buttonWidth = Math.ceil(pill.offsetWidth || buttonWidth);
@@ -790,21 +1110,87 @@
     ui.wrap.hidden = buttonHidden && !panelOpen;
   }
 
+  function findVideoByPlayerId(rawId) {
+    if (typeof rawId !== 'string' || !rawId) return null;
+    if (!embedded && /^f\d+:/.test(rawId)) return null;
+    const localId = embedded ? rawId.replace(/^f\d+:/, '') : rawId;
+    if (!localId) return null;
+    for (const video of collectSnapshotVideos()) {
+      if (video.isConnected && playerIdFor(video) === localId) return video;
+    }
+    return null;
+  }
+
+  function paintHighlight() {
+    if (!ui?.spot) return;
+    const video = highlightedPlayerId ? findVideoByPlayerId(highlightedPlayerId) : null;
+    if (!video || typeof video.getBoundingClientRect !== 'function') {
+      ui.spot.hidden = true;
+      return;
+    }
+    const r = video.getBoundingClientRect();
+    const w = r.right - r.left;
+    const h = r.bottom - r.top;
+    if (!(w > 16 && h > 16) || r.bottom <= 0 || r.right <= 0) {
+      ui.spot.hidden = true;
+      return;
+    }
+    ui.spot.hidden = false;
+    Object.assign(ui.spot.style, {
+      left: `${Math.round(r.left)}px`,
+      top: `${Math.round(r.top)}px`,
+      width: `${Math.round(w)}px`,
+      height: `${Math.round(h)}px`,
+    });
+  }
+
+  function setHighlight(playerId, allowAnchor = false) {
+    const raw = typeof playerId === 'string' ? playerId : '';
+    if (!raw || (!embedded && /^f\d+:/.test(raw))) {
+      highlightedPlayerId = '';
+      if (ui?.spot) ui.spot.hidden = true;
+      return;
+    }
+    const localId = embedded ? raw.replace(/^f\d+:/, '') : raw;
+    if (!localId || (!allowAnchor && anchor && playerIdFor(anchor) === localId)) {
+      highlightedPlayerId = '';
+      if (ui?.spot) ui.spot.hidden = true;
+      return;
+    }
+    ensureUi();
+    if (host && host.style.display === 'none') host.style.display = 'block';
+    highlightedPlayerId = localId;
+    paintHighlight();
+  }
+
   let shown = '';
+  let shownThumbs = '';
   function render() {
     if (!ui) return;
     const { panel, body } = ui;
     ui.pill.setAttribute('aria-expanded', String(panelOpen));
     panel.hidden = !panelOpen;
-    if (!panelOpen) { shown = ''; return; }
+    if (!panelOpen) { shown = ''; shownThumbs = ''; return; }
     const media = globalThis.sluiceMedia;
     const state = currentGroups && (Array.isArray(currentGroups.current) || Array.isArray(currentGroups.others))
       ? currentGroups : { docGen: currentDocGen, current: [], others: entries };
-    const now = JSON.stringify([state, media.sendsChanged()]);
-    if (now === shown) return;
+    const now = JSON.stringify([media.stripThumbs(state), media.sendsChanged()]);
+    const nowFull = JSON.stringify([state, media.sendsChanged()]);
+    if (now === shown) {
+      if (nowFull !== shownThumbs) {
+        shownThumbs = nowFull;
+        media.patchThumbs(body, state);
+      }
+      return;
+    }
     media.redraw(body, shadow, () => {
       shown = now;
-      media.renderGroupedList(body, state, { msg, onDownload: download });
+      shownThumbs = nowFull;
+      media.renderGroupedList(body, state, {
+        msg,
+        onDownload: download,
+        onHover: (group) => setHighlight(group?.playerId || '', false),
+      });
     });
   }
 
@@ -835,12 +1221,13 @@
       dismiss();
       return;
     }
+    const rawPid = String(group.playerId || lockedPlayerId || '');
     send({
       type: 'downloadEntry',
       id: group.entryId || group.groupId || group.id,
       choice,
       docGen: group.docGen || currentDocGen,
-      playerId: lockedPlayerId || '',
+      playerId: embedded ? rawPid.replace(/^f\d+:/, '') : rawPid,
       ...(sound ? { sound } : {}),
     }).then((result) => {
       const ok = result?.ok === true;
@@ -871,14 +1258,20 @@
       lastInteractedPlayerId,
     });
     if (!best) {
+      const wasPanelOpen = panelOpen;
       if (panelOpen && anchor && (anchor.paused || anchor.ended || !anchor.isConnected)) untrack(anchor);
       anchor = null;
       lockedPlayerId = null;
       panelOpen = false;
+      if (wasPanelOpen) setHighlight('');
       if (ui) {
         ui.panel.hidden = true;
         ui.pill.setAttribute('aria-expanded', 'false');
-        host.style.display = 'none';
+        if (!highlightedPlayerId) host.style.display = 'none';
+        else {
+          ui.pill.hidden = true;
+          paintHighlight();
+        }
       }
       return;
     }
@@ -888,6 +1281,8 @@
       ensureUi();
       return updateVisibility();
     }
+    ui.pill.hidden = false;
+    paintHighlight();
     const { x, y, menuX, above, height, compact, spot } = best.pos;
     lastSpot = spot;
     ensureUi();
@@ -937,6 +1332,11 @@
 
   function onRuntimeMessage(message) {
     if (!message || typeof message !== 'object') return;
+    if (message.type === 'highlightPlayer') {
+      setHighlight(message.playerId || '', true);
+      if (!message.playerId && !anchor && host) host.style.display = 'none';
+      return;
+    }
     if (message.type === 'entriesChanged' || message.type === 'refresh') {
       if (embedded) searchRoots();
       refreshState();
@@ -973,8 +1373,7 @@
         lastInteractedVideo = video;
         lastInteractedPlayerId = playerIdFor(video);
         updateVisibility();
-        reportPlayers();
-        refreshState();
+        reportPlayers().finally(() => refreshState());
       }
     }, true);
     document.addEventListener('keydown', (event) => {
@@ -983,8 +1382,11 @@
     for (const event of MEDIA_EVENTS) {
       document.addEventListener(event, onMediaStateChange, true);
     }
+    for (const event of META_EVENTS) {
+      document.addEventListener(event, onMediaMetaChange, true);
+    }
     await refreshState();
-    if (players.size) reportPlayers();
+    if (players.size || collectSnapshotVideos().length) reportPlayers();
   }
 
   if (document.readyState === 'loading') {

@@ -80,8 +80,8 @@ test('R3-aria: media.js renders current first, collapses others in <details>, se
   assert.equal(container.children[0].textContent, zh.groupCurrent.message);
   assert.equal(container.children[1].getAttribute('role'), 'group');
   assert.equal(container.children[1].getAttribute('data-group-id'), 'g-cur');
-  const select = container.children[1].children[0].children[1].children[3];
-  assert.equal(select.tag, 'select');
+  const select = container.children[1].children[0].children[1].children.find((n) => n.tag === 'select');
+  assert.equal(select?.tag, 'select');
   assert.ok(select.getAttribute('aria-label').includes('Main Video'));
 
   const details = container.children[2];
@@ -111,6 +111,61 @@ test('R3-aria: media.js renders current first, collapses others in <details>, se
   renderGroupedList(fallback, { docGen: '1', current: [], others: [aud] }, { msg });
   assert.equal(fallback.children[0].textContent, '可能不是正在看的视频（1）');
   assert.equal(fallback.children[1].getAttribute('data-group-id'), 'g-aud');
+
+  // Rich metadata tags, dropdown option estimated sizes, safe mini thumbnail, and hover highlight.
+  const hovered = [];
+  const sampleThumb = 'data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAUAmJaQAA3AA/vuUAAA=';
+  const richCur = {
+    groupId: 'g-rich', entryId: 'g-rich', docGen: '1', playerId: 'p-1',
+    name: '青桃 — 又发现了一个有趣的的GIF，我要保存', kind: 'hls', typeKey: 'typeHls',
+    thumb: sampleThumb,
+    durationLabel: '0:06', resolutionLabel: '720×900', sizeLabel: '~1.2 MB',
+    nativeChoices: [
+      { id: 'nc-720', label: '720×900', resolutionLabel: '720×900', sizeLabel: '~1.2 MB' },
+      { id: 'nc-480', label: '480×600', resolutionLabel: '480×600', sizeLabel: '~620 KB' },
+    ],
+    choices: [], confidence: 'high', protected: false, autoOnlyReason: 'externalAudio',
+  };
+  const unsafeThumbOther = {
+    groupId: 'g-other', entryId: 'g-other', docGen: '1', playerId: 'p-2',
+    name: 'Live Stream', kind: 'hls', typeKey: 'typeHls',
+    thumb: 'https://evil.example/leak.jpg', live: true,
+    choices: [], confidence: 'low', protected: false, autoOnlyReason: null,
+  };
+  const richBox = el('div');
+  renderGroupedList(richBox, { docGen: '1', current: [richCur], others: [unsafeThumbOther] }, {
+    msg,
+    onHover: (g) => hovered.push(g ? g.playerId : null),
+  });
+  const richRow = richBox.children[1];
+  assert.equal(richRow.children[0].tag, 'img');
+  assert.equal(richRow.children[0].className, 'thumb');
+  assert.equal(richRow.children[0].src, sampleThumb);
+  const richTags = richRow.children[1].children[1];
+  const tagTexts = richTags.children.filter((n) => n.tag === 'span').map((n) => n.textContent);
+  assert.deepEqual(tagTexts, ['流媒体视频', '0:06', '720×900', '~1.2 MB']);
+  const richSelect = richTags.children.find((n) => n.tag === 'select');
+  assert.deepEqual(
+    richSelect.children.map((o) => o.textContent),
+    ['自动', '720×900 · ~1.2 MB', '480×600 · ~620 KB'],
+  );
+  richSelect.value = 'nc-480';
+  richSelect.listeners.change();
+  assert.deepEqual(
+    richTags.children.filter((n) => n.tag === 'span').map((n) => n.textContent),
+    ['流媒体视频', '0:06', '480×600', '~620 KB'],
+  );
+  richRow.listeners.pointerenter();
+  richRow.listeners.pointerleave();
+  assert.deepEqual(hovered, ['p-1', null]);
+
+  // Unsafe http(s) thumb is rejected by UI defense-in-depth, and live stream renders 直播 badge.
+  const otherRow = richBox.children[2].children[1];
+  assert.equal(otherRow.children[0].className, 'meta');
+  assert.deepEqual(
+    otherRow.children[0].children[1].children.filter((n) => n.tag === 'span').map((n) => n.textContent),
+    ['流媒体视频', '直播'],
+  );
 });
 
 test('R3-keyboard: Escape closes in-page chooser, restores focus to player button, sets region role', async () => {

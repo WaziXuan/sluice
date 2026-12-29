@@ -3,6 +3,7 @@
 // the last send error, and the site preferences for the in-page button.
 
 import { addEntry, countNew, markProtected } from '../lib/entries.js';
+import { safeTitle } from '../lib/groups.js';
 
 const ENTRIES_PREFIX = 'tabs:';
 const PROTECTED_PREFIX = 'protected:';
@@ -16,6 +17,7 @@ const PAGE_PREFIX = 'page:';
 // A single-page site often asks for the next video just before it changes its address.
 const NEW_ENOUGH_MS = 5000;
 const HIDDEN_SITES_KEY = 'hiddenSites';
+const SAFE_THUMB_DATA_RE = /^data:image\/(?:webp|jpeg|png);base64,[A-Za-z0-9+/=]{16,16384}$/;
 
 const session = chrome.storage.session;
 const local = chrome.storage.local;
@@ -176,10 +178,20 @@ export function writeFramePlayers(tabId, { gen, frameId = 0, players = [], activ
     const safeFrame = typeof frameId === 'number' ? frameId : 0;
     const existing = await readPlayers(tabId);
     const kept = existing.filter((p) => p && p.frameId !== safeFrame);
-    const normalized = (Array.isArray(players) ? players : []).slice(0, 24).map((p) => ({
+    const normalized = (Array.isArray(players) ? players : []).slice(0, 24).map((p, index) => ({
       playerId: typeof p.playerId === 'string' ? p.playerId.slice(0, 64) : '',
       frameId: safeFrame,
-      title: typeof p.title === 'string' ? p.title.slice(0, 120) : '',
+      title: safeTitle(p.title, 120),
+      contextTitle: safeTitle(p.contextTitle, 120),
+      posterTokens: Array.isArray(p.posterTokens)
+        ? p.posterTokens.filter((t) => typeof t === 'string' && /^[A-Za-z0-9_-]{10,36}$/.test(t)).slice(0, 8)
+        : [],
+      thumbData: index < 12 && typeof p.thumbData === 'string' && SAFE_THUMB_DATA_RE.test(p.thumbData)
+        ? p.thumbData
+        : '',
+      duration: typeof p.duration === 'number' && Number.isFinite(p.duration) && p.duration > 0 ? p.duration : null,
+      videoWidth: typeof p.videoWidth === 'number' && Number.isFinite(p.videoWidth) && p.videoWidth > 0 ? Math.trunc(p.videoWidth) : null,
+      videoHeight: typeof p.videoHeight === 'number' && Number.isFinite(p.videoHeight) && p.videoHeight > 0 ? Math.trunc(p.videoHeight) : null,
       srcHint: typeof p.srcHint === 'string' && /^https?:\/\//i.test(p.srcHint) ? p.srcHint.slice(0, 2048) : '',
       sources: Array.isArray(p.sources)
         ? p.sources.filter((s) => typeof s === 'string' && /^https?:\/\//i.test(s)).slice(0, 8).map((s) => s.slice(0, 2048))
@@ -201,8 +213,9 @@ export function writeFramePlayers(tabId, { gen, frameId = 0, players = [], activ
       patch[`${ACTIVE_PLAYER_PREFIX}${tabId}`] = '';
     }
     if (safeFrame === 0) {
-      if (typeof pageTitle === 'string' && pageTitle) {
-        patch[`${TITLE_PREFIX}${tabId}`] = pageTitle.slice(0, 120);
+      const cleanedPageTitle = safeTitle(pageTitle, 120);
+      if (cleanedPageTitle) {
+        patch[`${TITLE_PREFIX}${tabId}`] = cleanedPageTitle;
       }
     }
     await session.set(patch);

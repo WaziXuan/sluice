@@ -14,6 +14,26 @@ export function formatBytes(n) {
   return `${rounded.replace(/\.0$/, '')} ${units[unit]}`;
 }
 
+export function formatDuration(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
+  const total = Math.max(1, Math.round(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+export function formatResolution(width, height) {
+  const w = typeof width === 'number' && Number.isFinite(width) && width > 0 ? Math.round(width) : 0;
+  const h = typeof height === 'number' && Number.isFinite(height) && height > 0 ? Math.round(height) : 0;
+  if (!w && !h) return '';
+  if (w > 0 && h > 0) {
+    return w > h ? `${h}p` : `${w}×${h}`;
+  }
+  return `${h || w}p`;
+}
+
 const KIND_LABEL_KEYS = {
   hls: 'typeHls',
   video: 'typeVideo',

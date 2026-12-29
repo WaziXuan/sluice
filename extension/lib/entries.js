@@ -36,6 +36,11 @@ function mergeEntry(known, entry) {
     contentType: pick('contentType'),
     quality: entry.quality ?? existing.quality ?? null,
     name: entry.name || existing.name || null,
+    durationSec: entry.durationSec ?? existing.durationSec ?? null,
+    live: entry.live !== undefined ? entry.live : (existing.live || false),
+    resolutions: Array.isArray(entry.resolutions) && entry.resolutions.length
+      ? entry.resolutions
+      : (existing.resolutions || []),
     childUrls: Array.isArray(entry.childUrls) && entry.childUrls.length ? entry.childUrls : (existing.childUrls || []),
     autoOnlyReason: entry.autoOnlyReason !== undefined ? entry.autoOnlyReason : (existing.autoOnlyReason || null),
     etag: pick('etag'),

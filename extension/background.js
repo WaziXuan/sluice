@@ -4,12 +4,20 @@
 
 import { ALT_SKIP_MS, attachment, autoDecision, cancelAccepted, quietWindow, buildCapture, createHandovers, decideCapture, runCapture } from './lib/capture.js';
 import { countNew, findEntry, isDownloadable, newEntryId, publicEntry, soundEntries } from './lib/entries.js';
-import { buildGroups, matchPlayerToEntry, safeTitle } from './lib/groups.js';
-import { inspectMasterPlaylist, isProtectedPlaylist } from './lib/m3u8.js';
+import {
+  bestPlayerTitle,
+  buildGroups,
+  isOpaqueMediaFilename,
+  matchPlayerToEntry,
+  rootEntriesForMatch,
+  safeTitle,
+  sanitizeMediaTitleForFile,
+} from './lib/groups.js';
+import { inspectMasterPlaylist, isProtectedPlaylist, parseMediaPlaylistInfo } from './lib/m3u8.js';
 import { attachTrackOptions, isRestrictedChild, readPlaylistText, trackCatalog, visibleTrackOptions } from './lib/tracks.js';
 import { allowsYouTube, followFolder } from './lib/edition.js';
 import { isYouTube } from './lib/youtube.js';
-import { contentDispositionName, normalizeHeaders, sniffResponse } from './lib/sniff.js';
+import { contentDispositionName, fileNameFromUrl, normalizeHeaders, sniffResponse } from './lib/sniff.js';
 import { checkHost, hello, sendCapture } from './host.js';
 import { FEEDBACK_TTL_MS, createFeedbackRouter } from './sw/feedback.js';
 import { createRecoveryManager, isTrustedRecoverySender } from './sw/recovery.js';
@@ -310,7 +318,9 @@ async function featuresOfHost() {
 
 /** Players number themselves per frame, so the frame becomes part of the name here. */
 function playerIn(frameId, playerId) {
-  return frameId > 0 && typeof playerId === 'string' && playerId ? `f${frameId}:${playerId}` : playerId;
+  if (!(frameId > 0) || typeof playerId !== 'string' || !playerId) return playerId;
+  const prefix = `f${frameId}:`;
+  return playerId.startsWith(prefix) ? playerId : `${prefix}${playerId}`;
 }
 
 /** An embedded page gets only what it asked for itself, or what nobody can be named for. */
@@ -379,6 +389,7 @@ async function cookieHeaderFor(url, page) {
 // Keep only in-flight request owners, never request URLs, in the request index.
 const pages = new Map();
 const owners = new Map();
+const highlightedFrames = new Map();
 
 function pageFor(tabId) {
   if (!pages.has(tabId)) pages.set(tabId, { token: Symbol(), playlists: new Map() });
@@ -404,6 +415,7 @@ function resetPage(tabId, since = 0) {
     pages.get(tabId)?.playlists.clear();
     pages.delete(tabId);
   }
+  highlightedFrames.delete(tabId);
   lastCounts.delete(tabId);
   clearClicksForTab(tabId);
   feedback.onTabReset(tabId);
@@ -433,22 +445,69 @@ async function sawDocument({ tab, frameId, documentId, documentLifecycle, url })
   await noteDocument(tab.id, documentId, url);
 }
 
-async function applyPlaylistInfo(tabId, url, info, expectedGen = '') {
-  if (!info || (!info.choices.length && !info.protectedPlaylist && !info.autoOnlyReason && !(info.childUrls && info.childUrls.length))) return;
+async function applyPlaylistInfo(tabId, url, info, expectedGen = '', page = null) {
+  const hasPayload = info && (
+    info.choices?.length
+    || info.protectedPlaylist
+    || info.autoOnlyReason
+    || info.childUrls?.length
+    || info.resolutions?.length
+    || info.durationSec != null
+    || info.live
+  );
+  if (!hasPayload) return;
+  if (!(await isAllowed()) || (page && pages.get(tabId) !== page)) return;
   if (expectedGen && (await getTabGen(tabId)) !== expectedGen) return;
-  await updateTabEntries(tabId, (list) => list.map((entry) => {
-    if (!entry || entry.url !== url) return entry;
-    const next = { ...entry };
-    next.choices = info.choices;
-    next.childUrls = Array.isArray(info.childUrls) ? info.childUrls : [];
-    next.autoOnlyReason = info.autoOnlyReason || null;
-    next.trackOptions = info.trackOptions;
-    next.nativeChoices = info.nativeChoices;
-    if (info.protectedPlaylist) next.protected = true;
-    return next;
-  }));
+  let changed = false;
+  await updateTabEntries(tabId, async (list) => {
+    if (!(await isAllowed()) || (page && pages.get(tabId) !== page)) return list;
+    if (!Array.isArray(list) || !list.some((entry) => entry && entry.url === url)) return list;
+    return list.map((entry) => {
+      if (!entry || entry.url !== url) return entry;
+      changed = true;
+      const next = { ...entry };
+      if (info.choices !== undefined) next.choices = info.choices;
+      if (Array.isArray(info.childUrls)) next.childUrls = info.childUrls;
+      if (Array.isArray(info.resolutions) && info.resolutions.length) next.resolutions = info.resolutions;
+      if (info.durationSec != null) next.durationSec = info.durationSec;
+      if (info.live) next.live = true;
+      if (info.autoOnlyReason !== undefined) next.autoOnlyReason = info.autoOnlyReason || null;
+      if (info.trackOptions !== undefined) next.trackOptions = info.trackOptions;
+      if (info.nativeChoices !== undefined) next.nativeChoices = info.nativeChoices;
+      if (info.protectedPlaylist) next.protected = true;
+      return next;
+    });
+  });
+  if (!changed || !(await isAllowed()) || (page && pages.get(tabId) !== page)) return;
   if (expectedGen && (await getTabGen(tabId)) !== expectedGen) return;
   notifyTab(tabId);
+}
+
+async function inspectChildDuration(tabId, masterUrl, childUrl, page, expectedGen) {
+  try {
+    const masterOrigin = new URL(masterUrl).origin;
+    if (new URL(childUrl).origin !== masterOrigin) return;
+    const response = await fetch(childUrl, {
+      credentials: 'include',
+      cache: 'no-store',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+    if (!response.ok || pages.get(tabId) !== page) return;
+    if (new URL(response.url || childUrl).origin !== masterOrigin) return;
+    const text = await readPlaylistText(response);
+    if (text == null || pages.get(tabId) !== page) return;
+    const mediaInfo = parseMediaPlaylistInfo(text);
+    const protectedChild = isProtectedPlaylist(text);
+    if (mediaInfo.durationSec == null && !mediaInfo.live && !protectedChild) return;
+    await applyPlaylistInfo(tabId, masterUrl, {
+      durationSec: mediaInfo.durationSec,
+      live: mediaInfo.live,
+      protectedPlaylist: protectedChild,
+    }, expectedGen, page);
+  } catch {
+    // Variant playlist duration is opportunistic; master choices already applied.
+  }
 }
 
 async function inspectPlaylist(tabId, url, page) {
@@ -463,13 +522,18 @@ async function inspectPlaylist(tabId, url, page) {
         if (!response.ok) return null;
         const text = await readPlaylistText(response);
         if (text == null) return null;
-        const inspected = inspectMasterPlaylist(text, response.url || url);
-        const catalog = await trackCatalog(text, response.url || url);
+        const finalUrl = response.url || url;
+        const inspected = inspectMasterPlaylist(text, finalUrl);
+        const catalog = await trackCatalog(text, finalUrl);
         return {
           choices: inspected.choices.map((choice) => ({
             ...choice, id: newEntryId(),
           })),
           childUrls: inspected.childUrls,
+          resolutions: inspected.resolutions,
+          firstMediaUrl: inspected.firstMediaUrl,
+          durationSec: inspected.durationSec,
+          live: inspected.live,
           trackOptions: visibleTrackOptions(catalog),
           nativeChoices: catalog?.nativeChoices,
           autoOnlyReason: inspected.autoOnlyReason,
@@ -487,7 +551,12 @@ async function inspectPlaylist(tabId, url, page) {
     return;
   }
   // The freshness check and enqueue are synchronous with respect to resetPage.
-  if (pages.get(tabId) === page) await applyPlaylistInfo(tabId, url, info, expectedGen);
+  if (pages.get(tabId) === page) {
+    await applyPlaylistInfo(tabId, url, info, expectedGen, page);
+    if (info.durationSec == null && !info.live && info.firstMediaUrl && info.firstMediaUrl !== url) {
+      inspectChildDuration(tabId, url, info.firstMediaUrl, page, expectedGen).catch(() => {});
+    }
+  }
 }
 
 // --- capture flow for browser downloads --------------------------------------
@@ -600,12 +669,12 @@ function failureMessage(outcome) {
  * Send one URL the user picked (`explicit: true`). When the backend does not
  * take it, the browser downloads the file itself so nothing is lost.
  */
-async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, selection, saveAnyway, sound }) {
+async function captureExplicit({ url, tabId, referrer, page, pageTitle, fileName, kind, selection, saveAnyway, sound }) {
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
     return { ok: false, outcome: 'invalid', message: msg('sendFail') };
   }
   if (await leftAlone(url, sound?.url)) return { ok: false, outcome: 'unavailable', message: msg('siteUnavailable') };
-  const describe = async (link) => {
+  const describe = async (link, ownFileName) => {
     const reqInfo = await lookupRequest(link);
     return buildCapture(
       { url: link },
@@ -615,12 +684,13 @@ async function captureExplicit({ url, tabId, referrer, page, pageTitle, kind, se
         referrer: (reqInfo && reqInfo.referrer) || referrer || '',
         userAgent: (reqInfo && reqInfo.ua) || navigator.userAgent,
         size: reqInfo && typeof reqInfo.size === 'number' ? reqInfo.size : null,
+        fileName: ownFileName || (reqInfo && reqInfo.name) || undefined,
         pageTitle: pageTitle || null,
         explicit: true,
       },
     );
   };
-  const capture = await describe(url);
+  const capture = await describe(url, fileName);
   if (sound) capture.size = null;
   const wanted = sound?.url ? { from: (await describe(sound.url)).request } : sound;
   if (!(await isAllowed())) return { ok: false, message: msg('sendFail') };
@@ -670,6 +740,7 @@ async function forgetAll() {
   pages.clear();
   navigating.clear();
   owners.clear();
+  highlightedFrames.clear();
   lastCounts.clear();
   recentExplicitClicks.clear();
   copyGrants.clear();
@@ -1100,6 +1171,35 @@ async function handleMessage(message, sender) {
         sound: typeof message.sound === 'string' ? message.sound : '',
       });
     }
+    case 'popupHighlight': {
+      if (!ownPage) return { ok: false };
+      const tabId = typeof message.tabId === 'number' ? message.tabId : -1;
+      if (tabId < 0) return { ok: false };
+      const raw = typeof message.playerId === 'string' ? message.playerId.slice(0, 64) : '';
+      if (!raw) {
+        highlightedFrames.delete(tabId);
+        try {
+          await chrome.tabs.sendMessage(tabId, { type: 'highlightPlayer', playerId: '' });
+        } catch {
+          // Tab may have closed.
+        }
+        return { ok: true };
+      }
+      const m = /^f(\d+):(.+)$/.exec(raw);
+      const frameId = m ? Number(m[1]) : 0;
+      const localId = m ? m[2] : raw;
+      const prevFrame = highlightedFrames.get(tabId);
+      if (prevFrame !== undefined && prevFrame !== frameId) {
+        chrome.tabs.sendMessage(tabId, { type: 'highlightPlayer', playerId: '' }, { frameId: prevFrame }).catch(() => {});
+      }
+      highlightedFrames.set(tabId, frameId);
+      try {
+        await chrome.tabs.sendMessage(tabId, { type: 'highlightPlayer', playerId: localId }, { frameId });
+      } catch {
+        // Tab or frame may have closed.
+      }
+      return { ok: true };
+    }
     case 'popupSetHidden': {
       if (!ownPage) return { host: '' };
       const tabId = typeof message.tabId === 'number' ? message.tabId : -1;
@@ -1181,10 +1281,11 @@ async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, save
   if (tabId < 0) return { ok: false, message: msg('sendFail') };
   const hasDocGen = typeof docGen === 'string' && docGen !== '';
   const hasPlayerId = typeof playerId === 'string' && playerId !== '';
-  const [currentGen, players, entries] = await Promise.all([
+  const [currentGen, players, entries, storedActive] = await Promise.all([
     getTabGen(tabId),
     readPlayers(tabId),
     readEntries(tabId),
+    readActivePlayerId(tabId),
   ]);
   if (hasDocGen) {
     if (docGen !== currentGen) return { ok: false, message: msg('sendFail') };
@@ -1200,11 +1301,13 @@ async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, save
   if (isRestrictedChild(entries, entry.url)) {
     return { ok: false, message: msg('sendFail') };
   }
+  const rootEntries = rootEntriesForMatch(entries);
+  const matchCtx = { allPlayers: players, allEntries: rootEntries };
   if (hasPlayerId) {
     const player = players.find((p) => p && p.playerId === playerId);
     if (!player) return { ok: false, message: msg('sendFail') };
-    const matchesClaimed = matchPlayerToEntry(player, entry).reliable;
-    const matchesOther = players.some((p) => p && p.playerId !== playerId && matchPlayerToEntry(p, entry).reliable);
+    const matchesClaimed = matchPlayerToEntry(player, entry, matchCtx).reliable;
+    const matchesOther = players.some((p) => p && p.playerId !== playerId && matchPlayerToEntry(p, entry, matchCtx).reliable);
     if (!matchesClaimed && matchesOther) return { ok: false, message: msg('sendFail') };
   }
   let url = entry.url;
@@ -1249,13 +1352,31 @@ async function captureFromTab(tabId, id, choice, { docGen, playerId, popup, save
     recentExplicitClicks.delete(dedupeKey);
     return { ok: false, message: msg('sendFail') };
   }
+  const reqInfo = await lookupRequest(url);
+  const rawCandidate = (reqInfo && reqInfo.name) || entry.name || fileNameFromUrl(url) || '';
+  const opaqueName = isOpaqueMediaFilename(rawCandidate);
+  const claimedPlayer = hasPlayerId ? players.find((p) => p && p.playerId === playerId) : null;
+  const activePlayer = storedActive ? players.find((p) => p && p.playerId === storedActive) : null;
+  const matchedPlayer = (claimedPlayer && matchPlayerToEntry(claimedPlayer, entry, matchCtx).reliable ? claimedPlayer : null)
+    || (activePlayer && matchPlayerToEntry(activePlayer, entry, matchCtx).reliable ? activePlayer : null)
+    || players.find((p) => p && matchPlayerToEntry(p, entry, matchCtx).reliable)
+    || null;
+  const cardTitle = opaqueName ? bestPlayerTitle(matchedPlayer) : '';
+  const canUsePageTitle = matchedPlayer
+    ? players.length <= 1
+    : (players.length === 0 && rootEntries.length <= 1);
+  const singlePageTitle = (!cardTitle && opaqueName && canUsePageTitle && tab && tab.title)
+    ? safeTitle(tab.title, 120)
+    : '';
+  const chosenTitle = sanitizeMediaTitleForFile(cardTitle || singlePageTitle, 120);
   const result = await captureExplicit({
     url,
     kind: entry.kind === 'hls' ? 'hls' : undefined,
     tabId,
     referrer: pageUrlOf(tab),
     page: pageUrlOf(tab),
-    pageTitle: tab && tab.title ? tab.title : null,
+    fileName: chosenTitle || undefined,
+    pageTitle: chosenTitle || (tab && tab.title ? tab.title : null),
     selection: native ? { variant: native.variant, ...(native.track ? { track: native.track } : {}) } : undefined,
     saveAnyway,
     sound: mate ? { url: mate.url } : sound || undefined,

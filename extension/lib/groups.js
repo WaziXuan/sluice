@@ -4,7 +4,7 @@
 // - Never strip query parameters generally; volatile signature rotation merges only when corroborated.
 // - No raw address, query string, cookie, or Authorization ever appears in returned MediaGroup objects.
 
-import { formatBytes, hostOf, kindLabelKey } from './format.js';
+import { formatBytes, formatDuration, formatResolution, hostOf, kindLabelKey } from './format.js';
 import { fileNameFromUrl } from './sniff.js';
 
 const VOLATILE_QUERY_PARAMS = new Set([
@@ -18,8 +18,23 @@ const VOLATILE_QUERY_PARAMS = new Set([
 
 const GENERIC_FILENAMES = new Set([
   'index.m3u8', 'master.m3u8', 'playlist.m3u8', 'manifest.m3u8', 'prog.m3u8',
-  'media.m3u8', 'stream.m3u8', 'video.mp4', 'video.webm', 'file.mp4', 'stream',
-  'play', 'play.mp4', 'media', 'download', 'download.mp4',
+  'media.m3u8', 'stream.m3u8', 'chunklist.m3u8', 'variant.m3u8', 'hls.m3u8',
+  'dash.mpd', 'video.mp4', 'video.webm', 'audio.m4a', 'audio.mp4', 'file.mp4',
+  'output.mp4', 'stream', 'play', 'play.mp4', 'media', 'download', 'download.mp4',
+]);
+
+const SAFE_THUMB_DATA_RE = /^data:image\/(?:webp|jpeg|png);base64,[A-Za-z0-9+/=]{16,16384}$/;
+
+const NON_ID_SEGMENTS = new Set([
+  'amplify_video', 'amplify_video_thumb', 'ext_tw_video', 'ext_tw_video_thumb',
+  'tweet_video', 'tweet_video_thumb', 'playlist', 'playlists', 'master', 'index',
+  'manifest', 'media', 'video', 'videos', 'audio', 'stream', 'streams', 'thumb',
+  'thumbs', 'thumbnail', 'thumbnails', 'poster', 'preview', 'previews', 'hls', 'dash',
+]);
+
+const GENERIC_PLAYER_TITLES = new Set([
+  'video', 'embedded video', 'video player', 'media player', 'html5 video', 'player',
+  '视频', '视频播放器', '播放器', '内嵌视频',
 ]);
 
 const TIMING_WINDOW_MS = 5000;
@@ -29,11 +44,27 @@ export function safeTitle(raw, maxLen = 120) {
   if (typeof raw !== 'string') return '';
   const cleaned = raw
     .replace(/[\x00-\x1F\x7F-\x9F]/g, ' ')
-    .replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F]/g, '')
+    .replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\uFEFF]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return '';
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+export function sanitizeMediaTitleForFile(raw, maxLen = 120) {
+  const cleaned = safeTitle(raw, maxLen + 24)
+    .replace(/[/\\]+/g, ' ')
+    .replace(/\.(s?html?|xhtml)$/i, '_$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned;
+}
+
+function meaningfulPlayerTitle(raw) {
+  const cleaned = safeTitle(raw);
+  if (!cleaned || GENERIC_PLAYER_TITLES.has(cleaned.toLowerCase())) return '';
+  return cleaned;
 }
 
 function parseHttp(raw) {
@@ -46,6 +77,63 @@ function parseHttp(raw) {
   } catch {
     return null;
   }
+}
+
+function isRandomAlnumId(stem) {
+  if (!/^[A-Za-z0-9_-]{10,44}$/.test(stem)) return false;
+  if (!/[A-Z]/.test(stem) || !/[a-z]/.test(stem)) return false;
+  const parts = stem.match(/[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+/g) || [];
+  if (parts.length < 5) return false;
+  const letterParts = parts.filter((p) => /[A-Za-z]/.test(p));
+  if (letterParts.every((p) => p.length <= 4)) return true;
+  const compactLen = stem.replace(/[_-]/g, '').length;
+  return parts.length >= 6 && (compactLen / parts.length) < 2.35;
+}
+
+/**
+ * Extracts high-entropy media ID segments from an HTTP(S) URL (e.g. X/Twitter
+ * 15-20 digit tweet/amplify media IDs or `tweet_video` slugs) without keeping the URL.
+ */
+export function mediaTokensFromUrl(raw) {
+  const parsed = parseHttp(raw);
+  if (!parsed) return [];
+  const out = [];
+  for (const part of parsed.pathname.split('/')) {
+    if (!part) continue;
+    const stem = part
+      .replace(/(?::[a-z0-9_]+)?$/i, '')
+      .replace(/\.(?:m3u8|mpd|mp4|webm|m4s|ts|jpg|jpeg|png|webp|avif|gif)$/i, '');
+    if (!stem || NON_ID_SEGMENTS.has(stem.toLowerCase())) continue;
+    if (/^\d{2,5}x\d{2,5}$/i.test(stem)) continue;
+    if (/^\d{10,24}$/.test(stem)) {
+      if (!out.includes(stem)) out.push(stem);
+      continue;
+    }
+    if (/^[A-Za-z0-9_-]{11,36}$/.test(stem) && (
+      (/[A-Z]/.test(stem) && /[a-z]/.test(stem) && /\d/.test(stem))
+      || isRandomAlnumId(stem)
+    )) {
+      if (!out.includes(stem)) out.push(stem);
+    }
+  }
+  return out.slice(0, 8);
+}
+
+/**
+ * True when a filename is either a generic manifest name (`index.m3u8`) or an opaque
+ * CDN hash/UUID (`bDjd_p6bCw5rxKlO.m3u8`), while keeping real names (`promo.mp4`, `doc-ep1.mp4`) false.
+ */
+export function isOpaqueMediaFilename(rawName) {
+  const cleaned = safeTitle(rawName || '');
+  if (!cleaned) return true;
+  const lower = cleaned.toLowerCase();
+  if (GENERIC_FILENAMES.has(lower)) return true;
+  const stem = cleaned.replace(/\.(?:m3u8|mpd|mp4|webm|m4a|m4s|aac|mp3|ts|mov|mkv)$/i, '');
+  if (!stem) return true;
+  if (/^(?:chunklist|media|variant|stream|index|master|playlist|prog)[_-][a-z0-9_-]+$/i.test(stem)) return true;
+  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(stem)) return true;
+  if (/^\d{10,}$/.test(stem) || /^[0-9a-f]{12,}$/i.test(stem)) return true;
+  return isRandomAlnumId(stem);
 }
 
 function queryEntries(parsed) {
@@ -113,7 +201,7 @@ export function canMergeSameVersion(a, b) {
   const sizeA = typeof a.size === 'number' && a.size > 0 ? a.size : 0;
   const sizeB = typeof b.size === 'number' && b.size > 0 ? b.size : 0;
   const modA = typeof a.lastModified === 'string' ? a.lastModified.trim() : '';
-  const modB = typeof b.lastModified === 'string' ? b.lastModified.trim() : '';
+  const modB = typeof a.lastModified === 'string' && typeof b.lastModified === 'string' ? b.lastModified.trim() : '';
   if (strongEtag || (sizeA > 0 && sizeB === sizeA && modA && modA === modB)) {
     return { merge: true, reason: 'verified-sig-rotation' };
   }
@@ -129,6 +217,7 @@ export function dedupeEntries(list) {
         ...item,
         choices: Array.isArray(item.choices) ? item.choices : [],
         childUrls: Array.isArray(item.childUrls) ? item.childUrls : [],
+        resolutions: Array.isArray(item.resolutions) ? item.resolutions : [],
         mergedCount: typeof item.mergedCount === 'number' && item.mergedCount > 0 ? item.mergedCount : 1,
       });
       continue;
@@ -141,6 +230,9 @@ export function dedupeEntries(list) {
       id: prev.id,
       protected: !!(prev.protected || item.protected),
       size: prev.size || item.size || null,
+      durationSec: item.durationSec ?? prev.durationSec ?? null,
+      live: item.live ?? prev.live ?? false,
+      resolutions: item.resolutions?.length ? item.resolutions : (prev.resolutions || []),
       contentType: prev.contentType || item.contentType || '',
       etag: prev.etag || item.etag || '',
       lastModified: prev.lastModified || item.lastModified || '',
@@ -167,7 +259,49 @@ function playerSourceList(player) {
   return out;
 }
 
-export function matchPlayerToEntry(player, entry) {
+function playerPosterTokens(player) {
+  if (!player) return [];
+  const out = [];
+  if (Array.isArray(player.posterTokens)) {
+    for (const tok of player.posterTokens) {
+      if (typeof tok === 'string' && /^[A-Za-z0-9_-]{10,36}$/.test(tok) && !out.includes(tok)) {
+        out.push(tok);
+      }
+    }
+  }
+  if (typeof player.poster === 'string' && player.poster) {
+    for (const tok of mediaTokensFromUrl(player.poster)) {
+      if (!out.includes(tok)) out.push(tok);
+    }
+  }
+  return out;
+}
+
+function traitsCompatible(player, entry) {
+  if (!player || !entry || !player.isBlob || player.isCrossOrigin) return false;
+  if (entry.frameId !== undefined && player.frameId !== undefined && entry.frameId !== player.frameId) {
+    return false;
+  }
+  const pd = typeof player.duration === 'number' && Number.isFinite(player.duration) ? player.duration : 0;
+  const ed = typeof entry.durationSec === 'number' && Number.isFinite(entry.durationSec) ? entry.durationSec : 0;
+  if (!(pd > 0) || !(ed > 0)) return false;
+  if (Math.abs(pd - ed) > Math.max(1.5, ed * 0.025)) return false;
+
+  const pw = typeof player.videoWidth === 'number' ? player.videoWidth : 0;
+  const ph = typeof player.videoHeight === 'number' ? player.videoHeight : 0;
+  const resList = Array.isArray(entry.resolutions)
+    ? entry.resolutions.filter((r) => r && r.width > 0 && r.height > 0)
+    : [];
+  if (pw > 0 && ph > 0 && resList.length > 0) {
+    const pr = pw / ph;
+    if (!resList.some((r) => Math.abs((r.width / r.height) - pr) <= 0.07)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function matchPlayerToEntry(player, entry, { allPlayers = [], allEntries = [] } = {}) {
   const none = { evidence: 'none', confidence: 'low', reliable: false };
   if (!player || !entry) return none;
   if (player.isCrossOrigin && (entry.frameId === undefined || entry.frameId !== player.frameId)) {
@@ -206,6 +340,42 @@ export function matchPlayerToEntry(player, entry) {
     return { evidence: 'same-origin-path', confidence: 'medium', reliable: true };
   }
 
+  // Poster / thumbnail media-ID match (e.g. X/Twitter `pbs.twimg.com/.../<mediaId>/...` <-> `video.twimg.com/.../<mediaId>/...`).
+  const pTokens = playerPosterTokens(player);
+  if (pTokens.length > 0) {
+    const eTokens = mediaTokensFromUrl(entryParsed.href);
+    const shared = pTokens.filter((t) => eTokens.includes(t));
+    if (shared.length > 0) {
+      const ambiguous = Array.isArray(allPlayers) && allPlayers.some((other) => (
+        other && other.playerId !== player.playerId
+        && (entry.frameId === undefined || other.frameId === undefined || entry.frameId === other.frameId)
+        && playerPosterTokens(other).some((t) => shared.includes(t))
+      ));
+      if (!ambiguous) {
+        return { evidence: 'poster-id', confidence: 'high', reliable: true };
+      }
+    }
+  }
+
+  // MSE `blob:` match via unique physical traits (duration + aspect ratio).
+  if (traitsCompatible(player, entry)) {
+    const hasContext = (Array.isArray(allPlayers) && allPlayers.length > 0)
+      || (Array.isArray(allEntries) && allEntries.length > 0);
+    const hasAspect = player.videoWidth > 0 && player.videoHeight > 0
+      && Array.isArray(entry.resolutions) && entry.resolutions.some((r) => r && r.width > 0 && r.height > 0);
+    if (hasContext || hasAspect) {
+      const otherPlayerMatches = Array.isArray(allPlayers) && allPlayers.some(
+        (other) => other && other.playerId !== player.playerId && traitsCompatible(other, entry),
+      );
+      const otherEntryMatches = Array.isArray(allEntries) && allEntries.some(
+        (other) => other && other.id !== entry.id && traitsCompatible(player, other),
+      );
+      if (!otherPlayerMatches && !otherEntryMatches) {
+        return { evidence: 'media-traits', confidence: 'medium', reliable: true };
+      }
+    }
+  }
+
   const entryTs = typeof entry.ts === 'number' ? entry.ts : 0;
   const playerTs = typeof player.playTs === 'number' ? player.playTs : 0;
   if (entryTs > 0 && playerTs > 0 && Math.abs(entryTs - playerTs) <= TIMING_WINDOW_MS) {
@@ -214,33 +384,68 @@ export function matchPlayerToEntry(player, entry) {
   return none;
 }
 
+export function bestPlayerTitle(player) {
+  if (!player) return '';
+  return meaningfulPlayerTitle(player.title) || meaningfulPlayerTitle(player.contextTitle);
+}
+
+export function rootEntriesForMatch(entries) {
+  const deduped = dedupeEntries(entries);
+  return deduped.filter((child) => {
+    const childParsed = parseHttp(child.address ?? child.url);
+    if (!childParsed) return true;
+    return !deduped.some((parent) => (
+      parent !== child
+      && (parent.frameId === undefined || child.frameId === undefined || parent.frameId === child.frameId)
+      && Array.isArray(parent.childUrls)
+      && parent.childUrls.some((u) => sameHref(u, childParsed.href))
+    ));
+  });
+}
+
+function safeThumbData(raw) {
+  return typeof raw === 'string' && SAFE_THUMB_DATA_RE.test(raw) ? raw : '';
+}
+
 function displayNameFor(entry, activeMatchPlayer, otherPlayer, pageTitle) {
   const rawName = safeTitle(entry.name || '');
   const parsed = parseHttp(entry.address ?? entry.url);
   const pathName = parsed ? safeTitle(filenameFromPath(parsed) || fileNameFromUrl(parsed.href)) : '';
-  const isGeneric = !rawName || GENERIC_FILENAMES.has(rawName.toLowerCase());
-  if (activeMatchPlayer && activeMatchPlayer.title) {
-    const t = safeTitle(activeMatchPlayer.title);
-    if (t) return t;
+  const candidateFile = rawName || pathName;
+  const isGeneric = isOpaqueMediaFilename(candidateFile);
+
+  if (activeMatchPlayer) {
+    const explicit = meaningfulPlayerTitle(activeMatchPlayer.title);
+    if (explicit) return explicit;
   }
-  if (activeMatchPlayer && !otherPlayer && pageTitle && isGeneric) {
+  if (candidateFile && !isGeneric) return candidateFile;
+  if (activeMatchPlayer) {
+    const ctx = meaningfulPlayerTitle(activeMatchPlayer.contextTitle);
+    if (ctx) return ctx;
+  }
+  if (activeMatchPlayer && !otherPlayer && pageTitle) {
     const pt = safeTitle(pageTitle);
     if (pt) return pt;
   }
-  if (rawName && !isGeneric) return rawName;
-  if (otherPlayer && otherPlayer.title) {
-    const t = safeTitle(otherPlayer.title);
-    if (t) return t;
+  if (otherPlayer) {
+    const ot = bestPlayerTitle(otherPlayer);
+    if (ot) return ot;
   }
   if (rawName) return rawName;
   if (pathName) return pathName;
   return parsed ? safeTitle(hostOf(parsed.href)) : '';
 }
 
+function estimateStreamBytes(bandwidth, durationSec) {
+  if (!(typeof bandwidth === 'number' && bandwidth > 0)) return null;
+  if (!(typeof durationSec === 'number' && durationSec > 0)) return null;
+  return Math.round((bandwidth * durationSec) / 8);
+}
+
 export function buildGroups({ entries = [], players = [], activePlayerId = null, docGen = '', pageTitle = '' } = {}) {
   const deduped = dedupeEntries(entries);
   const nodes = deduped.map((e) => ({
-    entry: e,
+    entry: { ...e },
     mergedCount: e.mergedCount || 1,
     items: [{ id: e.id, kind: e.kind || 'video', role: 'primary' }],
     parentId: null,
@@ -264,6 +469,12 @@ export function buildGroups({ entries = [], players = [], activePlayerId = null,
           role: childNode.entry.kind === 'audio' ? 'audio' : 'variant',
         });
         if (childNode.entry.protected) parent.protected = true;
+        if (parent.durationSec == null && childNode.entry.durationSec != null) {
+          parent.durationSec = childNode.entry.durationSec;
+        }
+        if (!parent.live && childNode.entry.live) {
+          parent.live = true;
+        }
         childNode.parentId = parent.id;
         break;
       }
@@ -273,31 +484,67 @@ export function buildGroups({ entries = [], players = [], activePlayerId = null,
   // What an earlier address of the page showed comes last.
   const roots = nodes.filter((n) => !n.parentId)
     .sort((a, b) => Number(!!a.entry.old) - Number(!!b.entry.old));
-  const activePlayer = activePlayerId ? players.find((p) => p && p.playerId === activePlayerId) || null : null;
-  const otherPlayers = players.filter((p) => p && p.playerId !== activePlayerId);
+  const rootEntries = roots.map((n) => n.entry);
+  const validPlayers = Array.isArray(players) ? players.filter(Boolean) : [];
+  const activePlayer = activePlayerId ? validPlayers.find((p) => p.playerId === activePlayerId) || null : null;
+  const otherPlayers = validPlayers.filter((p) => p.playerId !== activePlayerId);
+  const matchCtx = { allPlayers: validPlayers, allEntries: rootEntries };
   const current = [];
   const others = [];
 
   for (const node of roots) {
     const e = node.entry;
-    const activeMatch = activePlayer ? matchPlayerToEntry(activePlayer, e) : { evidence: 'none', confidence: 'low', reliable: false };
+    const activeMatch = activePlayer
+      ? matchPlayerToEntry(activePlayer, e, matchCtx)
+      : { evidence: 'none', confidence: 'low', reliable: false };
     let otherPlayer = null;
     for (const op of otherPlayers) {
-      if (matchPlayerToEntry(op, e).reliable) {
+      if (matchPlayerToEntry(op, e, matchCtx).reliable) {
         otherPlayer = op;
         break;
       }
     }
     const matchedPlayer = activeMatch.reliable ? activePlayer : otherPlayer;
     const name = displayNameFor(e, activeMatch.reliable ? activePlayer : null, otherPlayer, pageTitle);
-    const title = matchedPlayer && matchedPlayer.title ? safeTitle(matchedPlayer.title) : '';
+    const title = bestPlayerTitle(matchedPlayer);
     const autoOnlyReason = e.autoOnlyReason || null;
+
+    const rawDuration = (typeof e.durationSec === 'number' && Number.isFinite(e.durationSec) && e.durationSec > 0)
+      ? e.durationSec
+      : (matchedPlayer && typeof matchedPlayer.duration === 'number' && Number.isFinite(matchedPlayer.duration) && matchedPlayer.duration > 0
+        ? matchedPlayer.duration
+        : null);
+    const durationSec = rawDuration ? Math.round(rawDuration * 100) / 100 : null;
+    const durationLabel = durationSec ? formatDuration(durationSec) : '';
+    const live = Boolean(e.live && !durationSec);
+
+    const topRes = Array.isArray(e.resolutions) && e.resolutions.length > 0 ? e.resolutions[0] : null;
+    const resolutionLabel = topRes
+      ? formatResolution(topRes.width, topRes.height)
+      : (matchedPlayer && matchedPlayer.videoWidth > 0 && matchedPlayer.videoHeight > 0
+        ? formatResolution(matchedPlayer.videoWidth, matchedPlayer.videoHeight)
+        : '');
+
     const rawChoices = Array.isArray(e.choices) ? e.choices : [];
     const choices = (autoOnlyReason || e.protected)
       ? []
-      : rawChoices.map((c) => ({ id: c.id, label: safeTitle(c.label, 40) }));
-    const size = typeof e.size === 'number' && Number.isFinite(e.size) ? e.size : null;
+      : rawChoices.map((c) => {
+        const est = estimateStreamBytes(c.bandwidth, durationSec);
+        const resLbl = formatResolution(c.width, c.height);
+        return {
+          id: c.id,
+          label: safeTitle(c.label, 40),
+          ...(resLbl ? { resolutionLabel: resLbl } : {}),
+          ...(est ? { sizeLabel: `~${formatBytes(est)}` } : {}),
+        };
+      });
+
+    const size = typeof e.size === 'number' && Number.isFinite(e.size) && e.size > 0 ? e.size : null;
+    const estTop = !size && topRes ? estimateStreamBytes(topRes.bandwidth, durationSec) : null;
+    const sizeLabel = size ? formatBytes(size) : (estTop ? `~${formatBytes(estTop)}` : '');
     const host = (e.address || e.url) ? hostOf(e.address ?? e.url) : '';
+    const thumb = safeThumbData(matchedPlayer?.thumbData);
+
     const group = {
       id: e.id,
       groupId: e.id,
@@ -306,10 +553,15 @@ export function buildGroups({ entries = [], players = [], activePlayerId = null,
       playerId: activeMatch.reliable ? activePlayer.playerId : (otherPlayer ? otherPlayer.playerId : null),
       name,
       title,
+      thumb,
       kind: e.kind || 'video',
       typeKey: kindLabelKey(e.kind),
       size,
-      sizeLabel: formatBytes(size),
+      sizeLabel,
+      durationSec,
+      durationLabel,
+      live,
+      resolutionLabel,
       host,
       quality: e.quality || null,
       confidence: activeMatch.reliable ? activeMatch.confidence : 'low',
