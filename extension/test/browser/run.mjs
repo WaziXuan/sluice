@@ -212,6 +212,10 @@ try {
   let popup;
   await step('the popup opens without an error and remembers how to announce a download', async () => {
     popup = await open(`chrome-extension://${id}/popup/popup.html`);
+    // Even if Chrome creates the popup viewport at 100 px before first preferred-size layout, body stays 360 px.
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 100, height: 300, deviceScaleFactor: 1, mobile: false }, popup);
+    assert.equal(await b.run(popup, `document.body.offsetWidth`), 360);
+    await b.send('Emulation.clearDeviceMetricsOverride', {}, popup);
     await until('footer', () => b.run(popup, `!document.getElementById('foot').hidden`));
     await until('labels', () => b.run(popup, `[...document.querySelectorAll('#feedbackMode option')].every((o) => o.textContent.length > 1)`));
     await b.run(popup, `(() => { const s = document.getElementById('feedbackMode'); s.value = 'quiet'; s.dispatchEvent(new Event('change')); })()`);

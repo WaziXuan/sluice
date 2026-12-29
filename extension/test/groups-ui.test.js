@@ -220,7 +220,8 @@ test('R3-keyboard: Escape closes in-page chooser, restores focus to player butto
 
 test('R3-css: 360px popup, title wrap/clamp, focus rings, reduced motion, no gradients/glass', () => {
   assert.match(popupCss, /width:\s*360px/);
-  assert.match(popupCss, /max-width:\s*100vw/);
+  assert.match(popupCss, /min-width:\s*360px/);
+  assert.equal(/max-width:\s*100vw/i.test(popupCss), false, 'max-width: 100vw traps Chrome ExtensionPopup at initial ~100px width');
   for (const [label, css] of [['popup.css', popupCss], ['content.js', contentJs]]) {
     assert.match(css, /overflow-wrap:\s*anywhere/, `${label}: missing wrap`);
     assert.match(css, /-webkit-line-clamp:\s*2/, `${label}: missing clamp`);
