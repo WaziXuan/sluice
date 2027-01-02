@@ -229,4 +229,8 @@ test('R3-css: 360px popup, title wrap/clamp, focus rings, reduced motion, no gra
     assert.match(css, /prefers-reduced-motion:\s*reduce/, `${label}: missing reduced motion`);
     assert.equal(/linear-gradient|radial-gradient|backdrop-filter/i.test(css), false, `${label}: forbidden effect`);
   }
+  assert.match(contentJs, /\.pill\[data-idle="true"\]:not\(:hover\):not\(:focus-visible\)\s*\{\s*opacity:\s*0\.72;\s*\}/);
+  assert.match(contentJs, /opacity\s+140ms\s+ease/);
+  assert.match(contentJs, /@keyframes\s+sluice-pill-bob/);
+  assert.match(contentJs, /\.pill:hover:not\(\[data-sent="true"\]\)\s*\.dot\s*\{\s*animation:\s*sluice-pill-bob\s+210ms\s+cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\)\s+1;\s*\}/);
 });

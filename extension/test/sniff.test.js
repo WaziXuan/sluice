@@ -7,6 +7,7 @@ import {
   extensionOf,
   fileNameFromUrl,
   MIN_MEDIA_BYTES,
+  sniffDomMediaUrl,
   sniffResponse,
 } from '../lib/sniff.js';
 import {
@@ -318,4 +319,44 @@ test('a playlist saved as .m3u8.txt is recognised', () => {
   const headers = [{ name: 'content-type', value: 'text/plain' }];
   assert.equal(sniffResponse({ url: 'https://cdn.test/a.m3u8.txt?x=1', responseHeaders: headers })?.kind, 'hls');
   assert.equal(sniffResponse({ url: 'https://cdn.test/a.txt', responseHeaders: headers }), null);
+});
+
+test('sniffDomMediaUrl accepts http(s) video and HLS URLs and rejects segments, audio, non-http, and extensionless URLs', () => {
+  assert.deepEqual(sniffDomMediaUrl('https://cdn.test/movies/demo.mp4?sig=1'), {
+    url: 'https://cdn.test/movies/demo.mp4?sig=1',
+    kind: 'video',
+    name: 'demo.mp4',
+  });
+  assert.deepEqual(sniffDomMediaUrl('http://cdn.test/live/master.m3u8'), {
+    url: 'http://cdn.test/live/master.m3u8',
+    kind: 'hls',
+    name: 'master.m3u8',
+  });
+  assert.deepEqual(sniffDomMediaUrl('https://cdn.test/a.m3u8.txt'), {
+    url: 'https://cdn.test/a.m3u8.txt',
+    kind: 'hls',
+    name: 'a.m3u8.txt',
+  });
+  for (const rejected of [
+    'https://cdn.test/seg-1.ts',
+    'https://cdn.test/chunk.m4s',
+    'https://cdn.test/part.m2ts',
+    'https://cdn.test/frag.m4f',
+    'https://cdn.test/track.mp3',
+    'https://cdn.test/audio.m4a',
+    'https://cdn.test/sound.ogg',
+    'blob:https://cdn.test/1234',
+    'data:video/mp4;base64,AAAA',
+    'file:///tmp/video.mp4',
+    'ftp://cdn.test/video.mp4',
+    'https://site.test/watch?v=123',
+    'https://site.test/video',
+    'https://site.test/index.html',
+    'https://site.test/thumb.jpg',
+    'https://site.test/a.txt',
+    '',
+    null,
+  ]) {
+    assert.equal(sniffDomMediaUrl(rejected), null, `expected rejected: ${String(rejected)}`);
+  }
 });

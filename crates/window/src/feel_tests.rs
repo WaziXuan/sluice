@@ -934,3 +934,278 @@ fn browser_settings_one_click_unpack_and_update_flow_and_no_overlap() {
         }
     }
 }
+
+#[test]
+fn settings_and_plugins_tabs_icons_fit_without_overlap_at_min_size_and_scales() {
+    for (scale, lang) in [1.0, 1.25, 1.5, 1.75, 2.0]
+        .into_iter()
+        .flat_map(|s| [(s, Lang::En), (s, Lang::Zh)])
+    {
+        for view in [View::Settings, View::Plugins] {
+            let mut desk = Desk::new(0);
+            desk.size = vec2(820.0, 640.0);
+            desk.ctx.set_pixels_per_point(scale);
+            desk.app.lang = lang;
+            match view {
+                View::Settings => desk.app.open_settings(),
+                View::Plugins => desk.app.open_plugins(),
+                View::List => unreachable!(),
+            }
+            desk.rest(4);
+            // Collect shapes in the top tab strip region (y < 140) and verify bounds + non-overlap.
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, desk.size)),
+                time: Some(desk.time + 0.04),
+                ..Default::default()
+            };
+            let app = &mut desk.app;
+            let mut frame = eframe::Frame::_new_kittest();
+            let out = desk.ctx.run_ui(input, |ui| {
+                app.logic(&ui.ctx().clone(), &mut frame);
+                app.ui(ui, &mut frame);
+            });
+            let screen_right = desk.size.x;
+            let shapes: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        let r = t.visual_bounding_rect();
+                        let seen = r.intersect(s.clip_rect).shrink(0.5);
+                        let what = t.galley.text().to_owned();
+                        (seen.is_positive() && !what.trim().is_empty() && r.top() < 140.0)
+                            .then_some((what, r, seen))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (i, (a, whole, at)) in shapes.iter().enumerate() {
+                assert!(
+                    whole.right() <= screen_right + 0.5,
+                    "{view:?} {lang:?} x{scale}: {a:?} overflows right edge: {whole:?}"
+                );
+                for (b, _, other) in &shapes[i + 1..] {
+                    assert!(
+                        !at.intersects(*other),
+                        "{view:?} {lang:?} x{scale}: {a:?} {at:?} overlaps {b:?} {other:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn icon_hover_motion_on_buttons_tabs_and_setting_rows() {
+    use crate::theme::{I_EXTENSION, I_LINK, I_REFRESH, I_SET_DOWNLOADS, I_SETTINGS};
+    use crate::widgets::{ico_button, setting_row, tabs_icons};
+
+    let find_shapes = |out: &egui::FullOutput| -> Vec<(String, Pos2, f32, Rect)> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.pos,
+                    t.angle,
+                    t.visual_bounding_rect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    let repainting = |out: &egui::FullOutput| {
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay == std::time::Duration::ZERO
+    };
+
+    // 1. Enabled motion: ico_button, tabs_icons, and setting_row animate icon while labels stay still.
+    crate::motion::with_motion(true, || {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, Some(false));
+        let mut time = 0.0;
+        let mut run = |dt: f64, pos: Option<Pos2>| {
+            time += dt;
+            let events = pos.into_iter().map(Event::PointerMoved).collect();
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 400.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = ico_button(ui, I_REFRESH, "Reload");
+                    ui.add_space(12.0);
+                    let _ = tabs_icons(
+                        ui,
+                        "feel-tabs",
+                        &[(I_SET_DOWNLOADS, "Downloads"), (I_EXTENSION, "Browser")],
+                        0,
+                    );
+                    ui.add_space(12.0);
+                    setting_row(
+                        ui,
+                        I_SETTINGS,
+                        "Preferences",
+                        "Check icon hover on card row",
+                        Tone::Gray,
+                        |ui| {
+                            let _ = ico_button(ui, I_LINK, "Copy");
+                        },
+                    );
+                },
+            )
+        };
+
+        let _ = run(0.02, Some(pos2(680.0, 380.0)));
+        let base_out = run(0.02, None);
+        let base = find_shapes(&base_out);
+        let find = |list: &[(String, Pos2, f32, Rect)], s: &str| {
+            list.iter()
+                .find(|(t, ..)| t == s)
+                .unwrap_or_else(|| panic!("missing {s:?} in {list:?}"))
+                .clone()
+        };
+
+        let btn_ico0 = find(&base, &I_REFRESH.to_string());
+        let btn_lbl0 = find(&base, "Reload");
+        let tab_ico0 = find(&base, &I_EXTENSION.to_string());
+        let tab_lbl0 = find(&base, "Browser");
+        let row_ico0 = find(&base, &I_SETTINGS.to_string());
+        let row_lbl0 = find(&base, "Preferences");
+
+        // Hover ico_button -> icon turns, label stays rock-still, settles cleanly.
+        let _ = run(0.02, Some(btn_lbl0.3.center()));
+        let mid_btn_out = run(0.08, None);
+        assert!(repainting(&mid_btn_out));
+        let mid_btn = find_shapes(&mid_btn_out);
+        let btn_ico_mid = find(&mid_btn, &I_REFRESH.to_string());
+        let btn_lbl_mid = find(&mid_btn, "Reload");
+        assert!(
+            btn_ico_mid.2 > 0.25,
+            "ico_button icon should rotate: {btn_ico_mid:?}"
+        );
+        assert_eq!(btn_lbl_mid.1, btn_lbl0.1);
+        assert_eq!(btn_lbl_mid.2, 0.0);
+        let done_btn_out = run(0.25, None);
+        let btn_ico_done = find(&find_shapes(&done_btn_out), &I_REFRESH.to_string());
+        assert_eq!(btn_ico_done.1, btn_ico0.1);
+        assert_eq!(btn_ico_done.2, 0.0);
+        // Next frame while still hovered: egui's trailing outstanding repaint is drained, 0% idle.
+        let rest_btn_out = run(0.04, None);
+        assert!(
+            !repainting(&rest_btn_out),
+            "delay={:?} causes={:?}",
+            rest_btn_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            ctx.repaint_causes()
+        );
+
+        // Hover Browser tab -> icon pops, "Browser" label stays still, settles cleanly.
+        let _ = run(0.02, Some(tab_lbl0.3.center()));
+        let mid_tab_out = run(0.06, None);
+        assert!(repainting(&mid_tab_out));
+        let mid_tab = find_shapes(&mid_tab_out);
+        let tab_ico_mid = find(&mid_tab, &I_EXTENSION.to_string());
+        let tab_lbl_mid = find(&mid_tab, "Browser");
+        assert!(
+            tab_ico_mid.3.height() > tab_ico0.3.height() + 0.3,
+            "tab icon should pop: before={:?} mid={:?}",
+            tab_ico0.3,
+            tab_ico_mid.3
+        );
+        assert_eq!(tab_lbl_mid.1, tab_lbl0.1);
+        assert_eq!(tab_lbl_mid.2, 0.0);
+        let done_tab_out = run(0.25, None);
+        let tab_ico_done = find(&find_shapes(&done_tab_out), &I_EXTENSION.to_string());
+        assert_eq!(tab_ico_done.1, tab_ico0.1);
+        assert_eq!(tab_ico_done.2, 0.0);
+        let rest_tab_out = run(0.04, None);
+        assert!(!repainting(&rest_tab_out));
+
+        // Hover setting_row card -> leading icon turns, title stays still, settles cleanly.
+        let _ = run(0.02, Some(row_lbl0.3.center()));
+        let mid_row_out = run(0.08, None);
+        assert!(repainting(&mid_row_out));
+        let mid_row = find_shapes(&mid_row_out);
+        let row_ico_mid = find(&mid_row, &I_SETTINGS.to_string());
+        let row_lbl_mid = find(&mid_row, "Preferences");
+        assert!(
+            row_ico_mid.2 > 0.25,
+            "setting_row icon should rotate: {row_ico_mid:?}"
+        );
+        assert_eq!(row_lbl_mid.1, row_lbl0.1);
+        assert_eq!(row_lbl_mid.2, 0.0);
+        let done_row_out = run(0.25, None);
+        let row_ico_done = find(&find_shapes(&done_row_out), &I_SETTINGS.to_string());
+        assert_eq!(row_ico_done.1, row_ico0.1);
+        assert_eq!(row_ico_done.2, 0.0);
+        let rest_row_out = run(0.04, None);
+        assert!(!repainting(&rest_row_out));
+
+        // Hover the inner ico_button inside setting_row -> neither icon double-transforms.
+        let inner_lbl0 = find(&base, "Copy");
+        let _ = run(0.02, Some(inner_lbl0.3.center()));
+        let inner_mid = find_shapes(&run(0.06, None));
+        let inner_ico_mid = find(&inner_mid, &I_LINK.to_string());
+        let inner_ico0 = find(&base, &I_LINK.to_string());
+        let dx = inner_ico_mid.3.center().x - inner_ico0.3.center().x;
+        // Single I_LINK nudge is <= 1.4px (double-transform would push > 2.0px).
+        assert!(
+            dx > 0.3 && dx <= 1.5,
+            "single I_LINK nudge expected, dx={dx}"
+        );
+    });
+
+    // 2. Reduced motion: zero transforms and zero animation repaints on ico_button.
+    crate::motion::with_motion(false, || {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, Some(false));
+        let mut time = 0.0;
+        let mut run = |dt: f64, pos: Option<Pos2>| {
+            time += dt;
+            let events = pos.into_iter().map(Event::PointerMoved).collect();
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = ico_button(ui, I_REFRESH, "Reload");
+                },
+            )
+        };
+        let _ = run(0.02, Some(pos2(380.0, 180.0)));
+        let base = find_shapes(&run(0.02, None));
+        let btn_lbl = base
+            .iter()
+            .find(|(t, ..)| t == "Reload")
+            .unwrap()
+            .3
+            .center();
+        let btn_ico0 = base
+            .iter()
+            .find(|(t, ..)| t == &I_REFRESH.to_string())
+            .unwrap()
+            .clone();
+        let _ = run(0.02, Some(btn_lbl));
+        let _ = run(0.04, None);
+        let mid_out = run(0.06, None);
+        assert!(
+            !repainting(&mid_out),
+            "delay={:?} causes={:?}",
+            mid_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            ctx.repaint_causes()
+        );
+        let mid = find_shapes(&mid_out);
+        let btn_ico_mid = mid
+            .iter()
+            .find(|(t, ..)| t == &I_REFRESH.to_string())
+            .unwrap();
+        assert_eq!(btn_ico_mid.1, btn_ico0.1);
+        assert_eq!(btn_ico_mid.2, 0.0);
+    });
+}

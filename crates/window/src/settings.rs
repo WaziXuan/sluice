@@ -125,17 +125,17 @@ impl App {
     /// All settings one below the other, with a way to each part above them.
     fn sections(&mut self, ui: &mut Ui) {
         let lang = self.lang;
-        let names = [
-            lang.sec_downloads(),
-            lang.sec_browser(),
-            lang.sec_network(),
-            lang.sec_done(),
-            lang.sec_look(),
-            lang.sec_update(),
+        let items = [
+            (I_SET_DOWNLOADS, lang.sec_downloads()),
+            (I_EXTENSION, lang.sec_browser()),
+            (I_PROXY, lang.sec_network()),
+            (I_DONE, lang.sec_done()),
+            (I_WINDOW, lang.sec_look()),
+            (I_REFRESH, lang.sec_update()),
         ];
         let id = Id::new("settings-mark");
         let mut mark: Mark = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-        if let Some(i) = tabs(ui, "sections", &names, self.section) {
+        if let Some(i) = tabs_icons(ui, "sections", &items, self.section) {
             self.section = i;
             mark.go(i);
         } else if mark.at != self.section {
@@ -150,7 +150,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(PAGE_W));
                 let start = ui.min_rect().top();
-                for (i, name) in names.into_iter().enumerate() {
+                for (i, (_, name)) in items.into_iter().enumerate() {
                     ui.add_space(8.0);
                     let row = vec2(ui.available_width(), 32.0);
                     let middle = Layout::left_to_right(Align::Center);

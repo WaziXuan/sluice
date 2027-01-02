@@ -67,6 +67,45 @@ test('01A: chooseAnchor prefers recently interacted smaller player, pins open me
     chooseAnchor([candidates[0]], { panelOpen: true, lockedPlayerId: 'p-small' }),
     null,
   );
+
+  // Full deterministic priority:
+  // (1) locked > (2) hovered > (3) playing (interacted > area) > (4) lastInteracted / lastPlayed > (5) non-decorative > decorative
+  const rich = [
+    { playerId: 'deco', pos: { area: 1200 * 700 }, playing: false, decorative: true },
+    { playerId: 'unstarted', pos: { area: 640 * 360 }, playing: false, decorative: false },
+    { playerId: 'last-played', pos: { area: 320 * 180 }, playing: false, decorative: false },
+    { playerId: 'playing-big', pos: { area: 800 * 450 }, playing: true, decorative: false },
+    { playerId: 'playing-small', pos: { area: 400 * 225 }, playing: true, decorative: false },
+  ];
+  assert.equal(
+    chooseAnchor(rich, { panelOpen: true, lockedPlayerId: 'deco', hoveredPlayerId: 'unstarted' }).playerId,
+    'deco',
+  );
+  assert.equal(
+    chooseAnchor(rich, { hoveredPlayerId: 'unstarted', lastInteractedPlayerId: 'playing-small' }).playerId,
+    'unstarted',
+  );
+  assert.equal(
+    chooseAnchor(rich, { lastInteractedPlayerId: 'playing-small' }).playerId,
+    'playing-small',
+  );
+  assert.equal(
+    chooseAnchor(rich, { lastInteractedPlayerId: 'unstarted' }).playerId,
+    'playing-big',
+  );
+  const pausedOnly = rich.filter((c) => !c.playing);
+  assert.equal(
+    chooseAnchor(pausedOnly, { lastPlayedPlayerId: 'last-played' }).playerId,
+    'last-played',
+  );
+  assert.equal(
+    chooseAnchor(pausedOnly, {}).playerId,
+    'unstarted',
+  );
+  assert.equal(
+    chooseAnchor([rich[0]], {}).playerId,
+    'deco',
+  );
 });
 
 test('01A: content script clicks smaller player, keeps it first across pause/scroll, and invalidates on removal', async () => {

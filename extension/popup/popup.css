@@ -126,15 +126,54 @@ button:not(:disabled), select, label, summary { cursor: pointer; }
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   height: 28px;
-  padding: 0 8px;
+  padding: 0 6px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--text);
+  white-space: nowrap;
   transition: background-color 100ms ease, color 120ms ease, transform 80ms ease;
+}
+
+.tab-ico {
+  flex: none;
+  transform-origin: center;
+}
+
+@keyframes tab-ico-bob {
+  0% { transform: translateY(0); }
+  45% { transform: translateY(1.8px); }
+  75% { transform: translateY(-0.5px); }
+  100% { transform: translateY(0); }
+}
+
+@keyframes tab-ico-pop {
+  0% { transform: scale(1) translateY(0); }
+  45% { transform: scale(1.15) translateY(-1px); }
+  78% { transform: scale(0.98) translateY(0.2px); }
+  100% { transform: scale(1) translateY(0); }
+}
+
+@keyframes tab-ico-turn {
+  0% { transform: rotate(0deg); }
+  50% { transform: rotate(28deg); }
+  80% { transform: rotate(-3deg); }
+  100% { transform: rotate(0deg); }
+}
+
+#tabPage:hover .tab-ico {
+  animation: tab-ico-bob 200ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+#tabTasks:hover .tab-ico {
+  animation: tab-ico-pop 200ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+#tabOptions:hover .tab-ico {
+  animation: tab-ico-turn 220ms cubic-bezier(0.22, 1, 0.36, 1) 1;
 }
 
 .tab:hover:not([aria-selected="true"]) { background: color-mix(in srgb, var(--button-hover) 65%, transparent); }

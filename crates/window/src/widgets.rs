@@ -24,20 +24,6 @@ pub fn plain(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
-/// Symbol and text in one button.
-fn ico_txt(code: char, text: &str, family: FontFamily, color: Color32) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let format = |family, size| egui::TextFormat {
-        font_id: FontId::new(size, family),
-        color,
-        valign: Align::Center,
-        ..Default::default()
-    };
-    job.append(&code.to_string(), 0.0, format(icons(), 16.0));
-    job.append(text, 6.0, format(family, 13.0));
-    job
-}
-
 /// One line of text, cut to the width with an ellipsis.
 pub fn cut(
     p: &egui::Painter,
@@ -155,7 +141,9 @@ pub fn setting_row(
     tone: Tone,
     right: impl FnOnce(&mut Ui),
 ) {
-    Frame::new()
+    let row_id = ui.id().with(("setting", title));
+    let mut icon_range = None;
+    let frame_resp = Frame::new()
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -164,11 +152,15 @@ pub fn setting_row(
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let (r, _) = ui.allocate_exact_size(vec2(20.0, 32.0), Sense::hover());
                 if icon != '\0' {
+                    let layer = ui.layer_id();
+                    let ico_from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
                     let font = FontId::new(18.0, icons());
                     ui.painter()
                         .text(r.center(), Align2::CENTER_CENTER, icon, font, text2());
+                    let ico_to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                    icon_range = Some((layer, ico_from, ico_to));
                 }
-                let id = ui.id().with(("setting", title));
+                let id = row_id;
                 // The control's width on the last frame leaves the rest to the text.
                 let taken: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(120.0);
                 let w = (ui.available_width() - taken - 20.0).max(140.0);
@@ -197,6 +189,11 @@ pub fn setting_row(
                 }
             });
         });
+    if let Some((layer, ico_from, ico_to)) = icon_range {
+        let hovered =
+            ui.rect_contains_pointer(frame_resp.response.rect) && ui.ctx().dragged_id().is_none();
+        motion::animate_icons(ui.ctx(), layer, row_id, hovered, ico_from, ico_to);
+    }
 }
 
 /// The thin line between two rows of a card.
@@ -356,17 +353,20 @@ pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
 }
 
 pub fn ico_button(ui: &mut Ui, code: char, label: &str) -> Response {
-    let job = ico_txt(code, label, FontFamily::Proportional, text());
-    press(ui, egui::Button::new(job).min_size(vec2(0.0, CONTROL_H)))
+    let b = egui::Button::new((ico(code, 16.0, text()), txt(label, 13.0, text())))
+        .gap(6.0)
+        .min_size(vec2(0.0, CONTROL_H));
+    press(ui, b)
+}
+
+fn filled_button(ui: &mut Ui, b: egui::Button<'_>, fill: Color32, line: Stroke) -> Response {
+    let b = b.fill(fill).stroke(line).min_size(vec2(0.0, CONTROL_H));
+    let r = hand(feel(ui, Feel::Accent, |ui| ui.add(b)).0);
+    ringed(ui, r)
 }
 
 fn filled(ui: &mut Ui, job: LayoutJob, fill: Color32, line: Stroke) -> Response {
-    let b = egui::Button::new(job)
-        .fill(fill)
-        .stroke(line)
-        .min_size(vec2(0.0, CONTROL_H));
-    let r = hand(feel(ui, Feel::Accent, |ui| ui.add(b)).0);
-    ringed(ui, r)
+    filled_button(ui, egui::Button::new(job), fill, line)
 }
 
 fn bold(label: &str, color: Color32) -> LayoutJob {
@@ -386,8 +386,9 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
 }
 
 pub fn primary_ico_button(ui: &mut Ui, code: char, label: &str) -> Response {
-    let job = ico_txt(code, label, semibold(), on_accent());
-    filled(ui, job, accent_fill(), Stroke::NONE)
+    let b =
+        egui::Button::new((ico(code, 16.0, on_accent()), sbt(label, 13.0, on_accent()))).gap(6.0);
+    filled_button(ui, b, accent_fill(), Stroke::NONE)
 }
 
 pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
@@ -514,39 +515,35 @@ pub fn copy_button(
     copied_label: &str,
 ) -> Response {
     let (stamp_id, now, copied) = copy_state(ui, id_salt);
-    let make_job = |icon: char, words: &str, icon_color: Color32| {
-        let mut job = LayoutJob::default();
-        let format = |family, size, color| egui::TextFormat {
-            font_id: FontId::new(size, family),
-            color,
-            valign: Align::Center,
-            ..Default::default()
-        };
-        job.append(&icon.to_string(), 0.0, format(icons(), 16.0, icon_color));
-        job.append(words, 6.0, format(FontFamily::Proportional, 13.0, text()));
-        job
+    const GAP: f32 = 6.0;
+    let measure = |icon: char, words: &str| {
+        let p = ui.painter();
+        let iw = p
+            .layout_no_wrap(icon.to_string(), FontId::new(16.0, icons()), text())
+            .size()
+            .x;
+        let tw = p
+            .layout_no_wrap(words.to_owned(), plain(13.0), text())
+            .size()
+            .x;
+        iw + GAP + tw
     };
-    let idle_w = ui
-        .painter()
-        .layout_job(make_job(I_COPY, label, text()))
-        .size()
-        .x;
-    let done_w = ui
-        .painter()
-        .layout_job(make_job(I_CHECK, copied_label, success()))
-        .size()
-        .x;
+    let idle_w = measure(I_COPY, label);
+    let done_w = measure(I_CHECK, copied_label);
     let max_w = idle_w.max(done_w);
-    let (cur_w, job) = if copied {
-        (done_w, make_job(I_CHECK, copied_label, success()))
+    let (cur_w, icon, words, icon_color) = if copied {
+        (done_w, I_CHECK, copied_label, success())
     } else {
-        (idle_w, make_job(I_COPY, label, text()))
+        (idle_w, I_COPY, label, text())
     };
     let min_w = (max_w + ui.spacing().button_padding.x * 2.0).ceil();
+    let b = egui::Button::new((ico(icon, 16.0, icon_color), txt(words, 13.0, text())))
+        .gap(GAP)
+        .min_size(vec2(min_w, CONTROL_H));
     let r = ui
         .scope(|ui| {
             ui.spacing_mut().button_padding.x += ((max_w - cur_w) * 0.5).max(0.0);
-            press(ui, egui::Button::new(job).min_size(vec2(min_w, CONTROL_H)))
+            press(ui, b)
         })
         .inner;
     if r.clicked() {
@@ -617,6 +614,8 @@ pub fn menu_item(ui: &mut Ui, code: char, label: &str) -> Response {
         p.rect_filled(rect, 5, hover());
     }
     if code != '\0' {
+        let layer = ui.layer_id();
+        let ico_from = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
         p.text(
             rect.left_center() + vec2(18.0, 0.0),
             Align2::CENTER_CENTER,
@@ -624,6 +623,8 @@ pub fn menu_item(ui: &mut Ui, code: char, label: &str) -> Response {
             FontId::new(16.0, icons()),
             text2(),
         );
+        let ico_to = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
+        motion::animate_icons(ui.ctx(), layer, resp.id, resp.hovered(), ico_from, ico_to);
     }
     p.galley(
         egui::pos2(rect.left() + 36.0, rect.center().y - g.size().y / 2.0),
@@ -1045,31 +1046,89 @@ pub fn say(ui: &mut Ui, tone: Tone, words: &str) {
 }
 
 /// Parts of a page side by side, the chosen one underlined. Returns the newly picked one.
+#[cfg(test)]
 pub fn tabs(ui: &mut Ui, id: &str, labels: &[&str], sel: usize) -> Option<usize> {
+    let items: Vec<(char, &str)> = labels.iter().map(|&l| ('\0', l)).collect();
+    tabs_icons(ui, id, &items, sel)
+}
+
+/// Parts of a page side by side with optional leading icons (`'\0'` omits the icon),
+/// shrinking horizontal padding when tight so all tabs stay inside the available width.
+pub fn tabs_icons(ui: &mut Ui, id: &str, items: &[(char, &str)], sel: usize) -> Option<usize> {
     let (mut under, mut hit, mut focused) = (None, None, None);
-    let len = labels.len();
-    let row = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (i, label) in labels.iter().enumerate() {
+    let len = items.len();
+    let avail = ui.available_width();
+    let icon_size = 15.0;
+    let icon_gap = 5.0;
+    let base_pad = 10.0;
+    let min_pad = 4.0;
+    let base_item_gap = 4.0;
+    let min_item_gap = 2.0;
+
+    let measured: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(i, &(icon, label))| {
             let bold = FontId::new(13.0, semibold());
             let (font, color) = if i == sel {
                 (bold.clone(), text())
             } else {
                 (plain(13.0), text2())
             };
-            let lay = |font| {
-                let p = ui.painter();
-                p.layout_no_wrap((*label).to_owned(), font, color)
-            };
+            let p = ui.painter();
+            let g = p.layout_no_wrap(label.to_owned(), font, color);
             // Room for the bold text, so that nothing moves when another one is chosen.
-            let (g, room) = (lay(font), lay(bold).size().x.ceil() + 20.0);
+            let bold_w = p
+                .layout_no_wrap(label.to_owned(), bold, color)
+                .size()
+                .x
+                .ceil();
+            let icon_w = if icon != '\0' {
+                p.layout_no_wrap(icon.to_string(), FontId::new(icon_size, icons()), color)
+                    .size()
+                    .x
+                    .ceil()
+            } else {
+                0.0
+            };
+            let content_w = if icon != '\0' {
+                icon_w + icon_gap + bold_w
+            } else {
+                bold_w
+            };
+            (icon, label, g, icon_w, content_w, color)
+        })
+        .collect();
+
+    let gaps = len.saturating_sub(1) as f32;
+    let content_sum: f32 = measured.iter().map(|m| m.4).sum();
+    let natural_w = content_sum + len as f32 * (base_pad * 2.0) + gaps * base_item_gap;
+    let (pad_x, item_gap) = if natural_w <= avail || len == 0 {
+        (base_pad, base_item_gap)
+    } else {
+        let deficit = natural_w - avail;
+        let max_pad_shrink = len as f32 * ((base_pad - min_pad) * 2.0);
+        let pad_shrink = deficit.min(max_pad_shrink);
+        let pad_x = base_pad - pad_shrink / (len as f32 * 2.0);
+        let left = deficit - pad_shrink;
+        let item_gap = if gaps > 0.0 && left > 0.0 {
+            (base_item_gap - left / gaps).max(min_item_gap)
+        } else {
+            base_item_gap
+        };
+        (pad_x, item_gap)
+    };
+
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = item_gap;
+        for (i, (icon, label, g, icon_w, content_w, color)) in measured.into_iter().enumerate() {
+            let room = (content_w + pad_x * 2.0).ceil();
             let (r, _) = ui.allocate_exact_size(vec2(room, 36.0), Sense::hover());
             let tab_id = Id::new((id, "tab", i));
             let selected = i == sel;
-            let tab_label = *label;
             let resp = ui.interact(r, tab_id, Sense::click());
             resp.widget_info(move || {
-                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, tab_label)
+                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
             });
             if resp.has_focus() {
                 focused = Some(i);
@@ -1086,7 +1145,44 @@ pub fn tabs(ui: &mut Ui, id: &str, labels: &[&str], sel: usize) -> Option<usize>
             if resp.has_focus() {
                 focus_ring(p, r.shrink(1.0), 6);
             }
-            paint_galley_pressed(ui, r, g, color, down);
+            if icon != '\0' {
+                let layer = ui.layer_id();
+                let start_x = r.left() + pad_x;
+                let ico_color = if i == sel { accent() } else { color };
+                let ico_from = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
+                ui.painter().text(
+                    egui::pos2(start_x + icon_w / 2.0, r.center().y),
+                    Align2::CENTER_CENTER,
+                    icon,
+                    FontId::new(icon_size, icons()),
+                    ico_color,
+                );
+                let ico_to = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
+                if down && motion::on() {
+                    let c = r.center();
+                    let s = 0.98;
+                    let xform = egui::emath::TSTransform::new(c.to_vec2() * (1.0 - s), s);
+                    ui.ctx().graphics_mut(|gfx| {
+                        gfx.entry(layer).transform_range(ico_from, ico_to, xform)
+                    });
+                }
+                motion::animate_icons(ui.ctx(), layer, resp.id, resp.hovered(), ico_from, ico_to);
+                let text_from = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
+                let text_pos =
+                    egui::pos2(start_x + icon_w + icon_gap, r.center().y - g.size().y / 2.0);
+                ui.painter().galley(text_pos, g, color);
+                if down && motion::on() {
+                    let text_to = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
+                    let c = r.center();
+                    let s = 0.98;
+                    let xform = egui::emath::TSTransform::new(c.to_vec2() * (1.0 - s), s);
+                    ui.ctx().graphics_mut(|gfx| {
+                        gfx.entry(layer).transform_range(text_from, text_to, xform)
+                    });
+                }
+            } else {
+                paint_galley_pressed(ui, r, g, color, down);
+            }
             if i == sel {
                 under = Some(r);
             }
@@ -1109,7 +1205,8 @@ pub fn tabs(ui: &mut Ui, id: &str, labels: &[&str], sel: usize) -> Option<usize>
     let line = ui.max_rect().x_range();
     ui.painter().hline(line, y, Stroke::new(1.0, border()));
     if let Some(r) = under {
-        let place = [r.left() + 10.0, r.right() - 10.0];
+        let inset = pad_x.min(10.0);
+        let place = [r.left() + inset, r.right() - inset];
         let [a, b] = glide(ui.ctx(), Id::new((id, "line")), place, 0.2, false);
         let line = Rect::from_min_max(egui::pos2(a, y - 1.5), egui::pos2(b, y + 0.5));
         ui.painter().rect_filled(line, 1, accent());
@@ -1134,9 +1231,13 @@ pub fn count_chip(ui: &mut Ui, icon: char, label: &str, tone: Tone, tip: &str) -
     if resp.hovered() || resp.has_focus() {
         p.rect_filled(r, 6, hover());
     }
+    let layer = ui.layer_id();
+    let ico_from = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
     let at = r.left_center() + vec2(14.0, 0.0);
     let font = FontId::new(14.0, icons());
     p.text(at, Align2::CENTER_CENTER, icon, font, tone.solid());
+    let ico_to = ui.ctx().graphics_mut(|gfx| gfx.entry(layer).next_idx());
+    motion::animate_icons(ui.ctx(), layer, resp.id, resp.hovered(), ico_from, ico_to);
     p.galley(
         egui::pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0),
         g,

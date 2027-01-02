@@ -28,7 +28,7 @@ let activeTabId = -1;
 let currentEntries = [];
 let currentState = null;
 let buttonHidden = false;
-let floating = false;
+let floating = true;
 let noticeTimer = null;
 const connBar = initConnectionBar({
   getEl: $,
@@ -428,7 +428,7 @@ async function init() {
   fillSiteLabels({ getEl: $, msg });
   $('tabPageLabel').textContent = msg('taskTabPage', 'This page');
   $('tabTasksLabel').textContent = msg('taskTabTasks', 'Tasks');
-  $('tabOptions').textContent = msg('tabOptions', 'Options');
+  $('tabOptionsLabel').textContent = msg('tabOptions', 'Options');
   tasksView = createTasksView({
     container: $('taskList'),
     emptyEl: $('taskEmpty'),
@@ -489,7 +489,7 @@ async function init() {
     tabThumbObserver.observe($('tabs'));
     for (const name of names) tabThumbObserver.observe($(PANELS[name][0]));
   }
-  floating = (await chrome.storage.local.get('floating')).floating === true;
+  floating = (await chrome.storage.local.get('floating')).floating !== false;
   $('floating').addEventListener('change', async () => {
     const wanted = $('floating').checked;
     try {

@@ -143,6 +143,10 @@ test('the page tells which video plays without the button, keeps it while paused
   assert.deepEqual([active(), reports.at(-1).players[0].playing], [small.currentSrc, false]);
   doc.listeners.emptied({ target: small, type: 'emptied' });
   await settled();
+  assert.equal(reports.at(-1).players.length, 1);
+  assert.equal(reports.at(-1).players[0].srcHint, large.currentSrc);
+  doc.listeners.emptied({ target: large, type: 'emptied' });
+  await settled();
   assert.equal(reports.at(-1).players.length, 0);
 });
 
@@ -208,5 +212,484 @@ test('content script follows the largest visible playing video, pins an open men
   main.isConnected = false;
   win.listeners.scroll();
   frame();
+  assert.equal(host.style.display, 'block');
+  assert.equal(host.style.left, '830px');
+  assert.equal(button['data-idle'], 'true');
+  second.isConnected = false;
+  win.listeners.scroll();
+  frame();
   assert.equal(host.style.display, 'none');
+});
+
+test('floating defaults ON, respects explicit false, and stays hidden/silent when consent is refused', async () => {
+  const makeVideo = (src) => ({
+    ...element('video'), isConnected: true, paused: true, readyState: 0,
+    currentSrc: '', src, poster: '', loop: false, muted: false, controls: true,
+    matches: (s) => s === 'video' || s === 'video, audio',
+    checkVisibility: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 100, top: 80, right: 740, bottom: 440 }),
+  });
+
+  // Case 1: storage empty -> floating defaults ON, unstarted <video src> appears with data-idle="true"
+  const root1 = element('html');
+  root1.clientWidth = 1100;
+  let shadow1;
+  let changed1;
+  const v1 = makeVideo('https://cdn.test/preload-none.mp4');
+  const doc1 = {
+    ...element('document'), documentElement: root1, readyState: 'complete',
+    querySelectorAll: () => [v1],
+    createElement(tag) {
+      const node = element(tag);
+      node.attachShadow = () => { shadow1 = element('shadow'); return shadow1; };
+      return node;
+    },
+  };
+  const reports1 = [];
+  const env1 = {
+    window: { ...element('window'), innerHeight: 700 }, document: doc1,
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout: () => 1,
+    ResizeObserver: class { observe() {} unobserve() {} },
+    MutationObserver: class { observe() {} },
+    chrome: {
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener(fn) { changed1 = fn; } } },
+      runtime: { sendMessage: async (m) => {
+        if (m.type === 'reportPlayers') reports1.push(m);
+        return { entries: [{ kind: 'video', name: 'preload-none.mp4' }], docGen: '1' };
+      } },
+    },
+  };
+  load('content/media.js', env1);
+  load('content/content.js', env1);
+  await new Promise((r) => setImmediate(r));
+  const host1 = root1.children[0];
+  const [pill1] = shadow1.children[1].children;
+  assert.equal(host1.style.display, 'block');
+  assert.equal(pill1['data-idle'], 'true');
+  assert.equal(reports1.at(-1)?.players?.[0]?.srcHint, 'https://cdn.test/preload-none.mp4');
+  changed1({ floating: { newValue: false } }, 'local');
+  assert.equal(host1.style.display, 'none');
+  changed1({ floating: { newValue: undefined } }, 'local');
+  assert.equal(host1.style.display, 'block');
+
+  // Case 2: explicit floating: false persisted -> stays hidden even with eligible video
+  const root2 = element('html');
+  root2.clientWidth = 1100;
+  const v2 = makeVideo('https://cdn.test/off.mp4');
+  const doc2 = {
+    ...element('document'), documentElement: root2, readyState: 'complete',
+    querySelectorAll: () => [v2],
+    createElement(tag) {
+      const node = element(tag);
+      node.attachShadow = () => element('shadow');
+      return node;
+    },
+  };
+  const env2 = {
+    window: { ...element('window'), innerHeight: 700 }, document: doc2,
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout: () => 1,
+    ResizeObserver: class { observe() {} unobserve() {} },
+    MutationObserver: class { observe() {} },
+    chrome: {
+      storage: { local: { get: async () => ({ floating: false }) }, onChanged: { addListener() {} } },
+      runtime: { sendMessage: async () => ({ entries: [{ kind: 'video', name: 'off.mp4' }], docGen: '1' }) },
+    },
+  };
+  load('content/media.js', env2);
+  load('content/content.js', env2);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(root2.children.length, 0);
+
+  // Case 3: needsConsent: true -> never shows pill or sends reportPlayers
+  const root3 = element('html');
+  root3.clientWidth = 1100;
+  const v3 = makeVideo('https://cdn.test/no-consent.mp4');
+  v3.paused = false;
+  const doc3 = {
+    ...element('document'), documentElement: root3, readyState: 'complete',
+    querySelectorAll: () => [v3],
+    createElement(tag) {
+      const node = element(tag);
+      node.attachShadow = () => element('shadow');
+      return node;
+    },
+  };
+  const reports3 = [];
+  const env3 = {
+    window: { ...element('window'), innerHeight: 700 }, document: doc3,
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout: () => 1,
+    ResizeObserver: class { observe() {} unobserve() {} },
+    MutationObserver: class { observe() {} },
+    chrome: {
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+      runtime: { sendMessage: async (m) => {
+        if (m.type === 'reportPlayers') reports3.push(m);
+        return { needsConsent: true, entries: [{ kind: 'video', name: 'no-consent.mp4' }], docGen: '1' };
+      } },
+    },
+  };
+  load('content/media.js', env3);
+  load('content/content.js', env3);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(root3.children.length, 0);
+  assert.equal(reports3.length, 0);
+});
+
+test('hover switches anchor, preserves hover on host pill, and clears idle dimming when hovered or focused', async () => {
+  const root = element('html');
+  root.clientWidth = 1200;
+  let shadow;
+  const makeVideo = (left, width, src, extras = {}) => ({
+    ...element('video'), isConnected: true, paused: true, ended: false,
+    currentSrc: src, src, poster: '', readyState: 0, loop: false, muted: false, controls: true,
+    left, width, ...extras,
+    matches: (s) => s === 'video' || s === 'video, audio',
+    checkVisibility: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect() {
+      return { left: this.left, top: 80, right: this.left + this.width, bottom: 440 };
+    },
+  });
+  const big = makeVideo(40, 640, 'https://cdn.test/big.mp4');
+  const small = makeVideo(720, 320, 'https://cdn.test/small.mp4');
+  const doc = {
+    ...element('document'), documentElement: root, readyState: 'complete',
+    querySelectorAll: () => [big, small],
+    createElement(tag) {
+      const node = element(tag);
+      node.removeAttribute = function (name) { delete this[name]; };
+      node.attachShadow = () => { shadow = element('shadow'); return shadow; };
+      return node;
+    },
+  };
+  const env = {
+    window: { ...element('window'), innerHeight: 800 }, document: doc,
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout: () => 1,
+    ResizeObserver: class { observe() {} unobserve() {} },
+    MutationObserver: class { observe() {} },
+    chrome: {
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+      runtime: { sendMessage: async () => ({ entries: [{ kind: 'video', name: 'big.mp4' }], docGen: '1' }) },
+    },
+  };
+  load('content/media.js', env);
+  load('content/content.js', env);
+  await new Promise((r) => setImmediate(r));
+  const host = root.children[0];
+  const [pill] = shadow.children[1].children;
+
+  // Unhovered paused anchor sits on big with data-idle="true"
+  assert.equal(host.style.left, '50px');
+  assert.equal(pill['data-idle'], 'true');
+
+  // Hovering small moves pill to small and removes data-idle
+  doc.listeners.pointerover({ target: small, type: 'pointerover', composedPath: () => [small] });
+  assert.equal(host.style.left, '730px');
+  assert.equal(pill['data-idle'], undefined);
+
+  // Moving pointer onto #sluice-page-button-host preserves hoveredPlayerId (stays on small, not dimmed)
+  doc.listeners.pointermove({ target: host, type: 'pointermove', composedPath: () => [host] });
+  assert.equal(host.style.left, '730px');
+  assert.equal(pill['data-idle'], undefined);
+
+  // Leaving host into empty space clears hover, reverts anchor to big, and restores data-idle
+  host.listeners.pointerleave({ target: host, relatedTarget: doc });
+  assert.equal(host.style.left, '50px');
+  assert.equal(pill['data-idle'], 'true');
+
+  // Focus removes data-idle; blur restores it
+  pill.listeners.focus();
+  assert.equal(pill['data-idle'], undefined);
+  pill.listeners.blur();
+  assert.equal(pill['data-idle'], 'true');
+
+  // Playing clears data-idle immediately
+  big.paused = false;
+  doc.listeners.playing({ target: big, type: 'playing' });
+  assert.equal(pill['data-idle'], undefined);
+});
+
+test('poster fallback draws via anonymous Image, upgrades to live frame, and avoids tainting canvas', async () => {
+  const posterData = 'data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAUAmJaQAA3AA/vuUAAA=';
+  const liveData = 'data:image/webp;base64,UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAUAmJaQAA3AA/v3/AAA=';
+  const root = element('html');
+  root.clientWidth = 1000;
+  let drawCalls = 0;
+  let lastSource = null;
+  let throwOnCanvas = false;
+  const createdImages = [];
+  const timers = [];
+  const makeCanvas = () => ({
+    width: 0, height: 0,
+    getContext: () => ({
+      clearRect() {},
+      drawImage(src) { drawCalls += 1; lastSource = src; },
+    }),
+    toDataURL() {
+      if (throwOnCanvas) throw new Error('SecurityError');
+      return lastSource && lastSource.tag === 'video' ? liveData : posterData;
+    },
+  });
+  class FakeImage {
+    constructor() { this.crossOrigin = ''; this.naturalWidth = 640; this.naturalHeight = 360; createdImages.push(this); }
+    set src(v) { this._src = v; }
+    get src() { return this._src; }
+  }
+  const video = {
+    ...element('video'), isConnected: true, paused: true, ended: false,
+    readyState: 0, videoWidth: 0, videoHeight: 0, currentTime: 0,
+    currentSrc: 'https://cdn.test/clip.mp4', src: 'https://cdn.test/clip.mp4',
+    poster: 'https://img.other.test/poster.jpg',
+    matches: (s) => s === 'video' || s === 'video, audio',
+    checkVisibility: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 20, top: 20, right: 660, bottom: 380 }),
+  };
+  const badPosterVideo = {
+    ...element('video'), isConnected: true, paused: true, ended: false,
+    readyState: 0, videoWidth: 0, videoHeight: 0, currentTime: 0,
+    currentSrc: 'https://cdn.test/nocors.mp4', src: 'https://cdn.test/nocors.mp4',
+    poster: 'https://nocors.test/poster.jpg',
+    matches: (s) => s === 'video' || s === 'video, audio',
+    checkVisibility: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 20, top: 420, right: 660, bottom: 780 }),
+  };
+  const reports = [];
+  const doc = {
+    ...element('document'), documentElement: root, readyState: 'complete', baseURI: 'https://site.test/watch',
+    querySelectorAll: () => [video, badPosterVideo],
+    createElement(tag) {
+      if (tag === 'canvas') return makeCanvas();
+      const node = element(tag);
+      node.attachShadow = () => element('shadow');
+      return node;
+    },
+  };
+  const env = {
+    window: { ...element('window'), innerHeight: 900, location: { href: 'https://site.test/watch', origin: 'https://site.test' } },
+    document: doc, URL, Image: FakeImage,
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
+    ResizeObserver: class { observe() {} unobserve() {} },
+    MutationObserver: class { observe() {} },
+    chrome: {
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+      runtime: { sendMessage: async (m) => {
+        if (m.type === 'reportPlayers') reports.push(m);
+        return { entries: [], docGen: '1' };
+      } },
+    },
+  };
+  load('content/media.js', env);
+  load('content/content.js', env);
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(createdImages.length, 2);
+  assert.equal(createdImages[0].crossOrigin, 'anonymous');
+  assert.equal(createdImages[1].crossOrigin, 'anonymous');
+  // Never leaks external poster URL in thumbData.
+  assert.equal(reports.at(-1).players[0].thumbData, '');
+
+  // Good cross-origin poster loads cleanly -> safe data URL stored.
+  createdImages[0].onload();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(reports.at(-1).players.find((p) => p.srcHint === video.src).thumbData, posterData);
+
+  // Non-CORS poster throws SecurityError -> resets canvas cleanly, does not leak URL or taint live video.
+  throwOnCanvas = true;
+  createdImages[1].onload();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(reports.at(-1).players.find((p) => p.srcHint === badPosterVideo.src).thumbData, '');
+  throwOnCanvas = false;
+
+  // Live video frame at readyState >= 2 && currentTime > 0.25 upgrades both poster and previously-failed poster video.
+  video.readyState = 2; video.videoWidth = 1280; video.videoHeight = 720; video.currentTime = 1.5;
+  badPosterVideo.readyState = 2; badPosterVideo.videoWidth = 1280; badPosterVideo.videoHeight = 720; badPosterVideo.currentTime = 1.5;
+  const beforeTimers = timers.length;
+  video.paused = false; badPosterVideo.paused = false;
+  doc.listeners.playing({ target: video, type: 'playing' });
+  doc.listeners.playing({ target: badPosterVideo, type: 'playing' });
+  for (let i = beforeTimers; i < timers.length; i += 1) timers[i]();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(drawCalls >= 3);
+  assert.equal(reports.at(-1).players.find((p) => p.srcHint === video.src).thumbData, liveData);
+  assert.equal(reports.at(-1).players.find((p) => p.srcHint === badPosterVideo.src).thumbData, liveData);
+});
+
+test('activePlayerIdForRequest picks unstarted/hovered knownVideos before entries arrive and when floating is off', async () => {
+  const makeVideo = (left, src, extras = {}) => ({
+    ...element('video'), isConnected: true, paused: true, ended: false,
+    readyState: 0, currentSrc: '', src, poster: '', loop: false, muted: false, controls: true,
+    left, ...extras,
+    matches: (s) => s === 'video' || s === 'video, audio',
+    checkVisibility: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect() { return { left: this.left, top: 40, right: this.left + 480, bottom: 340 }; },
+  });
+  const deco = makeVideo(20, 'https://cdn.test/deco.mp4', { loop: true, muted: true, controls: false });
+  const main = makeVideo(520, 'https://cdn.test/clip.mp4');
+  const doc = {
+    ...element('document'), documentElement: { ...element('html'), clientWidth: 1200 },
+    readyState: 'complete', querySelectorAll: () => [deco, main],
+  };
+  const reports = [];
+  const stateCalls = [];
+  let entries = [];
+  const timers = [];
+  const env = {
+    window: { ...element('window'), innerHeight: 800 }, document: doc,
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
+    ResizeObserver: class { observe() {} unobserve() {} },
+    MutationObserver: class { observe() {} },
+    chrome: {
+      storage: { local: { get: async () => ({ floating: false }) }, onChanged: { addListener() {} } },
+      runtime: { sendMessage: async (m) => {
+        if (m.type === 'reportPlayers') { reports.push(m); return { ok: true, docGen: '1' }; }
+        if (m.type === 'getState') { stateCalls.push(m); return { entries, docGen: '1' }; }
+        return { ok: true };
+      } },
+    },
+  };
+  load('content/media.js', env);
+  load('content/content.js', env);
+  await new Promise((r) => setImmediate(r));
+  // Before entries arrive and even with floating === false, non-decorative unstarted main wins over deco.
+  const firstActive = reports.at(-1).players.find((p) => p.playerId === reports.at(-1).activePlayerId);
+  assert.equal(firstActive?.srcHint, 'https://cdn.test/clip.mp4');
+  assert.equal(stateCalls.at(-1).playerId, reports.at(-1).activePlayerId);
+
+  // Hovering deco switches activePlayerId even while floating === false.
+  doc.listeners.pointerover({ target: deco, type: 'pointerover', composedPath: () => [deco] });
+  while (timers.length) timers.shift()();
+  await new Promise((r) => setImmediate(r));
+  const hoveredActive = reports.at(-1).players.find((p) => p.playerId === reports.at(-1).activePlayerId);
+  assert.equal(hoveredActive?.srcHint, 'https://cdn.test/deco.mp4');
+
+  // When entries appear on a floating-ON page, anchor change schedules a meta report.
+  const root2 = { ...element('html'), clientWidth: 1200 };
+  const single = makeVideo(40, 'https://cdn.test/late.mp4');
+  const doc2 = {
+    ...element('document'), documentElement: root2, readyState: 'complete',
+    querySelectorAll: () => [single],
+    createElement(tag) {
+      const node = element(tag);
+      node.attachShadow = () => element('shadow');
+      return node;
+    },
+  };
+  const timers2 = [];
+  const reports2 = [];
+  let onMessage2;
+  let entries2 = [];
+  const env2 = {
+    window: { ...element('window'), innerHeight: 800 }, document: doc2,
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout: (fn) => { timers2.push(fn); return timers2.length; },
+    clearTimeout: () => {},
+    ResizeObserver: class { observe() {} unobserve() {} },
+    MutationObserver: class { observe() {} },
+    chrome: {
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+      runtime: {
+        onMessage: { addListener: (fn) => { onMessage2 = fn; } },
+        sendMessage: async (m) => {
+          if (m.type === 'reportPlayers') { reports2.push(m); return { ok: true, docGen: '1' }; }
+          return { entries: entries2, docGen: '1' };
+        },
+      },
+    },
+  };
+  load('content/media.js', env2);
+  load('content/content.js', env2);
+  await new Promise((r) => setImmediate(r));
+  while (timers2.length) timers2.shift()();
+  await new Promise((r) => setImmediate(r));
+  const beforeReports = reports2.length;
+  entries2 = [{ kind: 'video', name: 'late.mp4' }];
+  onMessage2({ type: 'entriesChanged' });
+  await new Promise((r) => setImmediate(r));
+  while (timers2.length) timers2.shift()();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(reports2.length > beforeReports);
+  const lateActive = reports2.at(-1).players.find((p) => p.playerId === reports2.at(-1).activePlayerId);
+  assert.equal(lateActive?.srcHint, 'https://cdn.test/late.mp4');
+});
+
+test('poster fallback preserves loaded thumbnail when <source src> resolves into currentSrc asynchronously', async () => {
+  const posterData = 'data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAUAmJaQAA3AA/vuUAAA=';
+  const createdImages = [];
+  class FakeImage {
+    constructor() { this.crossOrigin = ''; this.naturalWidth = 640; this.naturalHeight = 360; createdImages.push(this); }
+    set src(v) { this._src = v; }
+    get src() { return this._src; }
+  }
+  const sourceEl = { src: '/clip.mp4', getAttribute: (n) => (n === 'src' ? '/clip.mp4' : '') };
+  const video = {
+    ...element('video'), isConnected: true, paused: true, ended: false,
+    readyState: 0, videoWidth: 0, videoHeight: 0, currentTime: 0,
+    currentSrc: '', src: '', poster: 'https://img.other.test/source-poster.jpg',
+    matches: (s) => s === 'video' || s === 'video, audio',
+    checkVisibility: () => true,
+    querySelector: (sel) => (sel === 'source[src]' ? sourceEl : null),
+    querySelectorAll: (sel) => (sel === 'source' ? [sourceEl] : []),
+    getBoundingClientRect: () => ({ left: 20, top: 20, right: 660, bottom: 380 }),
+  };
+  const reports = [];
+  const doc = {
+    ...element('document'), documentElement: { ...element('html'), clientWidth: 1000 },
+    readyState: 'complete', baseURI: 'https://site.test/watch',
+    querySelectorAll: () => [video],
+    createElement(tag) {
+      if (tag === 'canvas') {
+        return {
+          width: 0, height: 0,
+          getContext: () => ({ clearRect() {}, drawImage() {} }),
+          toDataURL: () => posterData,
+        };
+      }
+      const node = element(tag);
+      node.attachShadow = () => element('shadow');
+      return node;
+    },
+  };
+  const env = {
+    window: { ...element('window'), innerHeight: 900, location: { href: 'https://site.test/watch', origin: 'https://site.test' } },
+    document: doc, URL, Image: FakeImage,
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    ResizeObserver: class { observe() {} unobserve() {} },
+    MutationObserver: class { observe() {} },
+    chrome: {
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+      runtime: { sendMessage: async (m) => {
+        if (m.type === 'reportPlayers') reports.push(m);
+        return { entries: [], docGen: '1' };
+      } },
+    },
+  };
+  load('content/media.js', env);
+  load('content/content.js', env);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(createdImages.length, 1);
+
+  // Async <source> selection populates currentSrc before img.onload fires.
+  video.currentSrc = 'https://site.test/clip.mp4';
+  createdImages[0].onload();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(reports.at(-1).players[0].thumbData, posterData);
 });

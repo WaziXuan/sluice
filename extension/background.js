@@ -7,6 +7,7 @@ import { countNew, findEntry, isDownloadable, newEntryId, publicEntry, soundEntr
 import {
   bestPlayerTitle,
   buildGroups,
+  canMergeSameVersion,
   isOpaqueMediaFilename,
   matchPlayerToEntry,
   rootEntriesForMatch,
@@ -17,7 +18,7 @@ import { inspectMasterPlaylist, isProtectedPlaylist, parseMediaPlaylistInfo } fr
 import { attachTrackOptions, isRestrictedChild, readPlaylistText, trackCatalog, visibleTrackOptions } from './lib/tracks.js';
 import { allowsYouTube, followFolder } from './lib/edition.js';
 import { isYouTube } from './lib/youtube.js';
-import { contentDispositionName, fileNameFromUrl, normalizeHeaders, sniffResponse } from './lib/sniff.js';
+import { contentDispositionName, fileNameFromUrl, normalizeHeaders, sniffDomMediaUrl, sniffResponse } from './lib/sniff.js';
 import { checkHost, hello, sendCapture } from './host.js';
 import { FEEDBACK_TTL_MS, createFeedbackRouter } from './sw/feedback.js';
 import { createRecoveryManager, isTrustedRecoverySender } from './sw/recovery.js';
@@ -1058,14 +1059,67 @@ async function handleMessage(message, sender) {
       }
       const safeFrame = typeof sender.frameId === 'number' ? sender.frameId : 0;
       const pageTitle = safeFrame === 0 && senderTab && typeof senderTab.title === 'string' ? senderTab.title : '';
+      const reportedPlayers = (Array.isArray(message.players) ? message.players : [])
+        .map((p) => ({ ...p, playerId: playerIn(safeFrame, p?.playerId) }));
+      const page = pageFor(senderTabId);
       const ok = await writeFramePlayers(senderTabId, {
         gen,
         frameId: safeFrame,
-        players: (Array.isArray(message.players) ? message.players : [])
-          .map((p) => ({ ...p, playerId: playerIn(safeFrame, p?.playerId) })),
+        players: reportedPlayers,
         activePlayerId: playerIn(safeFrame, message.activePlayerId),
         pageTitle,
       });
+      if (ok && pages.get(senderTabId) === page) {
+        const existing = await readEntries(senderTabId);
+        const seen = new Set();
+        const seededHls = [];
+        let seededCount = 0;
+        for (const p of reportedPlayers) {
+          const rawUrls = [];
+          if (typeof p?.srcHint === 'string' && p.srcHint) rawUrls.push(p.srcHint);
+          if (Array.isArray(p?.sources)) {
+            for (const s of p.sources) {
+              if (typeof s === 'string' && s) rawUrls.push(s);
+            }
+          }
+          for (const rawUrl of rawUrls.slice(0, 8)) {
+            const sniffed = sniffDomMediaUrl(rawUrl);
+            if (!sniffed || seen.has(sniffed.url)) continue;
+            seen.add(sniffed.url);
+            if (await leftAlone(sniffed.url)) continue;
+            if (pages.get(senderTabId) !== page || (await getTabGen(senderTabId)) !== gen) break;
+            const probe = { url: sniffed.url, kind: sniffed.kind, frameId: safeFrame };
+            const dup = existing.some((entry) => entry && (
+              entry.url === sniffed.url || canMergeSameVersion(entry, probe).merge
+            ));
+            if (dup) continue;
+            const entry = {
+              id: newEntryId(),
+              url: sniffed.url,
+              kind: sniffed.kind,
+              name: sniffed.name,
+              size: null,
+              contentType: null,
+              etag: '',
+              lastModified: '',
+              frameId: safeFrame,
+              quality: null,
+              ts: Date.now(),
+            };
+            await addTabEntry(senderTabId, entry);
+            existing.push(entry);
+            seededCount += 1;
+            if (sniffed.kind === 'hls') seededHls.push(sniffed.url);
+          }
+        }
+        if (seededCount > 0 && pages.get(senderTabId) === page) {
+          notifyTab(senderTabId);
+          syncBadge(senderTabId).catch(() => {});
+          for (const hlsUrl of seededHls) {
+            inspectPlaylist(senderTabId, hlsUrl, page).catch(() => {});
+          }
+        }
+      }
       return { ok, docGen: gen };
     }
     // Content script: list and site preference for the sender's tab.

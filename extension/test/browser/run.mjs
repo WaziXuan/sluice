@@ -96,6 +96,9 @@ const server = createServer((req, res) => {
     return res.end(clip);
   }
   res.setHeader('Content-Type', 'text/html');
+  if (req.url.startsWith('/unstarted')) {
+    return res.end('<body style="margin:0"><video id="v" muted preload="none" width="480" height="300" poster="/_thumb/unstarted.gif" src="/clip.mp4"></video></body>');
+  }
   if (req.url.startsWith('/two')) {
     return res.end('<video muted autoplay loop width="480" height="300" src="/clip.mp4"></video><video muted preload="auto" width="200" src="/clip.mp4?other=1"></video>');
   }
@@ -199,7 +202,12 @@ try {
     assert.notEqual(await stored('consent'), true);
     page = await open(`${site}/`);
     await b.run(page, `fetch('/list.m3u8').then((r) => r.text())`);
-    assert.deepEqual(await b.run(worker, `chrome.storage.session.get(null).then((v) => Object.keys(v).filter((k) => /^tab:/.test(k)))`), []);
+    const unstartedBefore = await open(`${site}/unstarted?before=1`);
+    await wait(250);
+    assert.equal(await b.run(unstartedBefore, `!!document.getElementById('sluice-page-button-host')`), false);
+    assert.deepEqual(await b.run(worker, `chrome.storage.session.get(null).then((v) => Object.keys(v).filter((k) => /^(?:tabs?|players|activePlayer):/.test(k)))`), []);
+    const beforeTarget = (await targets()).find((t) => t.url === `${site}/unstarted?before=1`);
+    if (beforeTarget) await b.send('Target.closeTarget', { targetId: beforeTarget.targetId });
   });
 
   await step('the welcome page turns it on', async () => {
@@ -217,6 +225,26 @@ try {
     assert.equal(await b.run(popup, `document.body.offsetWidth`), 360);
     await b.send('Emulation.clearDeviceMetricsOverride', {}, popup);
     await until('footer', () => b.run(popup, `!document.getElementById('foot').hidden`));
+    assert.equal(await stored('floating'), undefined);
+    assert.equal(await b.run(popup, `document.getElementById('floating').checked`), true);
+    const tabState = await b.run(popup, `['tabPage', 'tabTasks', 'tabOptions'].map((id) => {
+      const btn = document.getElementById(id);
+      const first = btn?.firstElementChild;
+      const label = document.getElementById(id + 'Label');
+      return {
+        id,
+        firstTag: first?.tagName?.toLowerCase() ?? '',
+        hasIcoClass: first?.classList?.contains('tab-ico') ?? false,
+        icoWidth: Math.round(first?.getBoundingClientRect().width ?? 0),
+        labelLen: (label?.textContent ?? '').trim().length,
+      };
+    })`);
+    for (const t of tabState) {
+      assert.equal(t.firstTag, 'svg', `${t.id} leading svg`);
+      assert.equal(t.hasIcoClass, true, `${t.id} .tab-ico`);
+      assert.ok(t.icoWidth >= 12, `${t.id} svg rendered width`);
+      assert.ok(t.labelLen > 0, `${t.id} localized label`);
+    }
     await until('labels', () => b.run(popup, `[...document.querySelectorAll('#feedbackMode option')].every((o) => o.textContent.length > 1)`));
     await b.run(popup, `(() => { const s = document.getElementById('feedbackMode'); s.value = 'quiet'; s.dispatchEvent(new Event('change')); })()`);
     await until('mode', async () => (await stored('feedbackMode')) === 'quiet');
@@ -272,12 +300,81 @@ try {
     });
   };
 
+  await step('an unstarted video gets the default button with poster thumbnail and idle dimming before play', async () => {
+    assert.equal(await stored('floating'), undefined);
+    page = await open(`${site}/unstarted`);
+    assert.deepEqual(await b.run(page, `(() => { const v = document.getElementById('v'); return [v.readyState < 2, v.paused]; })()`), [true, true]);
+    await until('default floating button before play', () => b.run(page, `document.getElementById('sluice-page-button-host')?.style.display === 'block'`));
+    await popupList(`${site}/unstarted`, (s) => (
+      s.current.length === 1
+      && s.others.length === 0
+      && s.current[0].name === 'clip.mp4'
+      && s.current[0].thumb.startsWith('data:image/')
+    ));
+    assert.equal(await b.run(page, `document.getElementById('v').readyState < 2`), true);
+
+    await b.send('DOM.enable', {}, page);
+    const pillState = async () => {
+      const { nodes } = await b.send('DOM.getFlattenedDocument', { depth: -1, pierce: true }, page);
+      const pill = nodes.find((n) => n.nodeName === 'BUTTON' && n.attributes?.[n.attributes.indexOf('class') + 1]?.split(' ').includes('pill'));
+      if (!pill) return null;
+      const { object } = await b.send('DOM.resolveNode', { nodeId: pill.nodeId }, page);
+      const r = await b.send('Runtime.callFunctionOn', {
+        objectId: object.objectId,
+        returnByValue: true,
+        functionDeclaration: 'function () { return { idle: this.getAttribute("data-idle"), opacity: Number(getComputedStyle(this).opacity) }; }',
+      }, page);
+      return r.result.value;
+    };
+
+    await until('idle dimmed while unstarted & unhovered', async () => {
+      const st = await pillState();
+      return st && st.idle === 'true' && st.opacity < 0.8;
+    });
+
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 240, y: 180 }, page);
+    await until('hovering video clears data-idle', async () => {
+      const st = await pillState();
+      return st && st.idle === null && st.opacity > 0.98;
+    });
+
+    const [hx, hy] = await b.run(page, `(() => {
+      const r = document.getElementById('sluice-page-button-host').getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2];
+    })()`);
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hx, y: hy }, page);
+    await wait(180);
+    assert.equal(await b.run(page, `document.getElementById('sluice-page-button-host')?.style.display`), 'block');
+    assert.equal((await pillState())?.idle, null);
+
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 620, y: 450 }, page);
+    await until('leaving video restores data-idle', async () => (await pillState())?.idle === 'true');
+
+    await b.run(page, `document.getElementById('v').play()`);
+    await until('playing clears data-idle', async () => {
+      const playing = await b.run(page, `document.getElementById('v').currentTime > 0.25`);
+      const st = await pillState();
+      return playing && st && st.idle === null;
+    });
+    await popupList(`${site}/unstarted`, (s) => s.current.length === 1 && s.others.length === 0 && s.current[0].sizeLabel.length > 0);
+
+    await b.run(page, `document.getElementById('v').pause()`);
+    await until('paused video keeps pill visible with data-idle', async () => {
+      const visible = await b.run(page, `document.getElementById('sluice-page-button-host')?.style.display === 'block'`);
+      const st = await pillState();
+      return visible && st && st.idle === 'true';
+    });
+  });
+
   await step('the popup knows which video plays, without the button on the page and after a pause', async () => {
+    await b.run(worker, `chrome.storage.local.set({ floating: false })`);
     page = await open(`${site}/two`);
     await popupList(`${site}/two`, (s) => s.current.length === 1 && s.current[0].name === 'clip.mp4' && s.others.length === 1);
+    assert.notEqual(await b.run(page, `document.getElementById('sluice-page-button-host')?.style.display`), 'block');
     await b.run(page, `document.querySelectorAll('video').forEach((v) => v.pause())`);
     await wait(400);
     await popupList(`${site}/two`, (s) => s.current.length === 1);
+    await b.run(worker, `chrome.storage.local.remove('floating')`);
   });
 
   await step('a multi-video feed matches blob players to streams with tweet titles, duration, size and frame thumbnail', async () => {
@@ -306,7 +403,6 @@ try {
   });
 
   await step('a player that hides its parts gets the button too', async () => {
-    await b.run(worker, `chrome.storage.local.set({ floating: true })`);
     for (const mode of ['open', 'closed']) {
       page = await open(`${site}/player?${mode}`);
       await until(`button, ${mode}`, () => b.run(page, `document.getElementById('sluice-page-button-host')?.style.display === 'block'`));
@@ -335,7 +431,6 @@ try {
   });
 
   await step('a video in an embedded page gets its button, which downloads that video', async () => {
-    await b.run(worker, `chrome.storage.local.set({ floating: true })`);
     assert.ok(clip.length > 1 << 20, 'clip');
     page = await open(`${site}/outer`);
     const inner = await b.attach((await until('frame', async () => (await targets()).find((t) => t.type === 'iframe'))).targetId);

@@ -200,3 +200,29 @@ export function sniffResponse({ url, responseHeaders, statusCode } = {}) {
 
   return { url, kind, contentType: contentType || null, size, name, ...(whole ? { track: true } : {}) };
 }
+
+/**
+ * Classify a DOM media URL (<video src> or <source src>) before any HTTP
+ * response is observed (e.g. preload="none"). Accepts only http(s) URLs with
+ * a recognized video or HLS manifest extension.
+ */
+export function sniffDomMediaUrl(url) {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return null;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  const ext = extensionOf(parsed.href);
+  if (!ext || SEGMENT_EXTS.has(ext) || AUDIO_EXTS.has(ext)) return null;
+  const name = fileNameFromUrl(parsed.href) || null;
+  if (isHls('', ext, parsed.href)) {
+    return { url, kind: 'hls', name };
+  }
+  if (VIDEO_EXTS.has(ext)) {
+    return { url, kind: 'video', name };
+  }
+  return null;
+}

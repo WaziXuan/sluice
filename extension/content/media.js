@@ -84,14 +84,38 @@ globalThis.sluiceMedia = (() => {
 
   function chooseAnchor(candidates, opts = {}) {
     const list = Array.isArray(candidates) ? candidates : [];
-    const { panelOpen = false, lockedPlayerId = null, lastInteractedPlayerId = null } = opts;
+    const {
+      panelOpen = false,
+      lockedPlayerId = null,
+      hoveredPlayerId = null,
+      lastInteractedPlayerId = null,
+      lastPlayedPlayerId = null,
+    } = opts;
     if (panelOpen && lockedPlayerId) return list.find((c) => c.playerId === lockedPlayerId) || null;
     if (!list.length) return null;
-    if (lastInteractedPlayerId) {
-      const preferred = list.find((c) => c.playerId === lastInteractedPlayerId);
-      if (preferred) return preferred;
+    const byArea = (items) => items.reduce((best, c) => ((c.pos?.area || 0) > (best.pos?.area || 0) ? c : best));
+    if (hoveredPlayerId) {
+      const hovered = list.find((c) => c.playerId === hoveredPlayerId);
+      if (hovered) return hovered;
     }
-    return list.reduce((best, c) => ((c.pos?.area || 0) > (best.pos?.area || 0) ? c : best));
+    const playing = list.filter((c) => c.playing === true);
+    if (playing.length) {
+      if (lastInteractedPlayerId) {
+        const interacted = playing.find((c) => c.playerId === lastInteractedPlayerId);
+        if (interacted) return interacted;
+      }
+      return byArea(playing);
+    }
+    if (lastInteractedPlayerId) {
+      const interacted = list.find((c) => c.playerId === lastInteractedPlayerId);
+      if (interacted) return interacted;
+    }
+    if (lastPlayedPlayerId) {
+      const played = list.find((c) => c.playerId === lastPlayedPlayerId);
+      if (played) return played;
+    }
+    const nonDecorative = list.filter((c) => c.decorative !== true);
+    return byArea(nonDecorative.length ? nonDecorative : list);
   }
 
   const SAFE_THUMB_RE = /^data:image\/(?:webp|jpeg|png);base64,[A-Za-z0-9+/=]{16,16384}$/;
@@ -141,8 +165,9 @@ globalThis.sluiceMedia = (() => {
 
   function selected(id) { return selections.get(id) || ''; }
 
-  function visible(enabled, hidden, playing, open, entries) {
-    return enabled && !hidden && (playing || open)
+  function visible(enabled, hidden, hasCandidate, open, entries) {
+    return enabled && !hidden && (hasCandidate || open)
+      && Array.isArray(entries)
       && entries.some((e) => !e.protected && (e.kind === 'video' || e.kind === 'hls'));
   }
 

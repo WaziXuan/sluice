@@ -398,9 +398,13 @@ impl Plugins {
                 0 => lang.t("已安装", "Installed").to_owned(),
                 n => format!("{} {n}", lang.t("已安装", "Installed")),
             };
-            let labels = [lang.t("发现", "Discover"), &installed, "MCP"];
+            let items = [
+                (I_SEARCH, lang.t("发现", "Discover")),
+                (I_LINK, installed.as_str()),
+                (I_CONNECTIONS, "MCP"),
+            ];
             let at = all.iter().position(|t| *t == self.tab).unwrap_or(0);
-            if let Some(i) = tabs(ui, "plugin-tabs", &labels, at) {
+            if let Some(i) = tabs_icons(ui, "plugin-tabs", &items, at) {
                 self.tab = all[i];
                 self.query.clear();
                 self.removing = None;

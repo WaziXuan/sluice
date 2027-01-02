@@ -163,3 +163,68 @@ test('01/background: rejects child of protected master, auto-only choice, stale 
   assert.equal(sent.length, 1);
   await ask({ type: 'setConsent', allowed: false }, welcome);
 });
+
+test('reportPlayers seeds DOM video/hls URLs, caps at 8 per player, inspects HLS, and enriches on webRequest without duplicates', async () => {
+  await ask({ type: 'setConsent', allowed: true }, welcome);
+  const domMp4 = 'https://cdn.test/dom/preload-none.mp4';
+  const domHls = 'https://cdn.test/dom/master.m3u8';
+  const overflowMp4 = 'https://cdn.test/dom/overflow-9.mp4';
+  const beforeFetches = fetchOptsSeen.length;
+
+  const rep = await ask({
+    type: 'reportPlayers',
+    players: [{
+      playerId: 'p-dom',
+      title: 'Unstarted Video',
+      srcHint: domMp4,
+      sources: [
+        domHls,
+        'https://cdn.test/dom/seg-0.ts',
+        'https://cdn.test/dom/audio.mp3',
+        'https://cdn.test/dom/noext',
+        'https://cdn.test/dom/extra-5.mp4',
+        'https://cdn.test/dom/extra-6.mp4',
+        'https://cdn.test/dom/extra-7.mp4',
+        overflowMp4,
+      ],
+      playing: false,
+      area: 200000,
+    }],
+    activePlayerId: 'p-dom',
+  }, script);
+  assert.equal(rep.ok, true);
+  await settle();
+
+  const rawAfterSeed = (await chrome.storage.session.get('tabs:42'))['tabs:42'];
+  const seededMp4 = rawAfterSeed.find((e) => e.url === domMp4);
+  const seededHls = rawAfterSeed.find((e) => e.url === domHls);
+  assert.ok(seededMp4);
+  assert.equal(seededMp4.kind, 'video');
+  assert.equal(seededMp4.size, null);
+  assert.ok(seededHls);
+  assert.equal(seededHls.kind, 'hls');
+  assert.equal(rawAfterSeed.some((e) => e.url.endsWith('.ts') || e.url.endsWith('.mp3') || e.url.endsWith('/noext')), false);
+  // 1 srcHint + first 7 sources = 8 inspected; 9th (overflowMp4) is skipped.
+  assert.equal(rawAfterSeed.some((e) => e.url === overflowMp4), false);
+  assert.equal(fetchOptsSeen.slice(beforeFetches).some((f) => f.href === domHls), true);
+
+  // Subsequent webRequest for the same URL enriches the existing row instead of duplicating it.
+  listeners.received({
+    url: domMp4, tabId: 42, frameId: 0, statusCode: 200,
+    responseHeaders: [
+      { name: 'content-type', value: 'video/mp4' },
+      { name: 'content-length', value: '4194304' },
+      { name: 'etag', value: '"dom-v1"' },
+    ],
+  });
+  await settle();
+  const rawAfterHeaders = (await chrome.storage.session.get('tabs:42'))['tabs:42'];
+  const matches = rawAfterHeaders.filter((e) => e.url === domMp4);
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].id, seededMp4.id);
+  assert.equal(matches[0].size, 4194304);
+  assert.equal(matches[0].contentType, 'video/mp4');
+  assert.equal(matches[0].etag, '"dom-v1"');
+
+  await ask({ type: 'setConsent', allowed: false }, welcome);
+});

@@ -4,7 +4,10 @@
 
 use eframe::egui::{self, Color32, Id, Response, Stroke, Ui, emath::TSTransform, vec2};
 
-use crate::theme::I_CHEVRON_DOWN;
+use crate::theme::{
+    I_ACTIVE, I_BELL, I_CHEVRON_DOWN, I_CHEVRON_UP, I_DELETE, I_FAILED, I_LINK, I_OPEN, I_PLAY,
+    I_REFRESH, I_SET_DOWNLOADS, I_SETTINGS, I_WARN,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -145,6 +148,145 @@ fn sink(ctx: &egui::Context, resp: &Response) -> f32 {
     s.x
 }
 
+const ICON_HOVER_SECS: f32 = 0.20;
+
+#[derive(Clone, Copy, Default)]
+struct IconHover {
+    was_hovered: bool,
+    start: Option<f64>,
+    seen: u64,
+}
+
+fn icon_char(shape: &egui::Shape) -> Option<char> {
+    let egui::Shape::Text(t) = shape else {
+        return None;
+    };
+    let mut chars = t.galley.text().chars();
+    let c = chars.next()?;
+    (chars.next().is_none() && ('\u{E000}'..='\u{E029}').contains(&c)).then_some(c)
+}
+
+/// Returns `(scale, offset, angle)` for normalized progress `t` in `[0.0, 1.0)`.
+fn icon_hover_pose(code: char, t: f32) -> (f32, egui::Vec2, f32) {
+    let ease_out = 1.0 - (1.0 - t).powi(2);
+    let pulse = (std::f32::consts::PI * ease_out).sin();
+    match code {
+        // Smooth damped turn peaking around +32° (~0.56 rad) and settling back to 0°.
+        I_SETTINGS | I_REFRESH => {
+            let angle = 0.66 * (std::f32::consts::PI * t).sin() * (1.0 - t * 0.3);
+            (1.0, egui::Vec2::ZERO, angle)
+        }
+        // Damped pendulum swing with a subtle lift.
+        I_BELL | I_WARN | I_FAILED | I_DELETE => {
+            let angle = 0.20 * (1.0 - t).powi(2) * (t * std::f32::consts::TAU * 1.5).sin();
+            (1.0, vec2(0.0, -0.8 * pulse), angle)
+        }
+        // Directional nudge / bob.
+        I_ACTIVE | I_SET_DOWNLOADS | I_CHEVRON_DOWN => (1.0, vec2(0.0, 2.2 * pulse), 0.0),
+        I_CHEVRON_UP => (1.0, vec2(0.0, -2.2 * pulse), 0.0),
+        I_PLAY => (1.0, vec2(1.8 * pulse, 0.0), 0.0),
+        I_OPEN => (1.0, vec2(1.5 * pulse, -1.5 * pulse), 0.0),
+        I_LINK => (1.0, vec2(1.4 * pulse, -0.8 * pulse), 0.0),
+        // Default pop & lift for all other Sluice icon glyphs.
+        _ => (1.0 + 0.16 * pulse, vec2(0.0, -1.3 * pulse), 0.0),
+    }
+}
+
+/// One-shot semantic hover motion for Sluice icon `TextShape`s in `[from, to)`.
+/// Fires only on a fresh rising edge of `hovered`, never on first appearance under the cursor,
+/// and requests zero repaints once settled or when Windows animation effects are off.
+pub fn animate_icons(
+    ctx: &egui::Context,
+    layer: egui::LayerId,
+    id: Id,
+    hovered: bool,
+    from: egui::layers::ShapeIdx,
+    to: egui::layers::ShapeIdx,
+) {
+    if from.0 >= to.0 {
+        return;
+    }
+    let key = id.with("ico-hover");
+    if !on() {
+        if ctx.data(|d| d.get_temp::<IconHover>(key)).is_some() {
+            ctx.data_mut(|d| d.remove::<IconHover>(key));
+        }
+        return;
+    }
+    let has_icon = ctx.graphics(|g| {
+        g.get(layer).is_some_and(|list| {
+            list.all_entries()
+                .skip(from.0)
+                .take(to.0 - from.0)
+                .any(|s| icon_char(&s.shape).is_some())
+        })
+    });
+    if !has_icon {
+        return;
+    }
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    let (mut st, fresh) = match ctx.data(|d| d.get_temp::<IconHover>(key)) {
+        Some(prev) => (prev, pass.saturating_sub(prev.seen) > 3),
+        None => (IconHover::default(), true),
+    };
+    if !fresh && hovered && !st.was_hovered {
+        st.start = Some(now);
+    }
+    st.was_hovered = hovered;
+    st.seen = pass;
+    let dur = secs(ICON_HOVER_SECS);
+    let Some(start) = st.start else {
+        ctx.data_mut(|d| d.insert_temp(key, st));
+        return;
+    };
+    let t = if dur > 0.0 {
+        ((now - start) / f64::from(dur)).max(0.0) as f32
+    } else {
+        1.0
+    };
+    if t >= 1.0 {
+        st.start = None;
+        ctx.data_mut(|d| d.insert_temp(key, st));
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, st));
+    ctx.request_repaint();
+    if t <= 0.0 {
+        return;
+    }
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in from.0..to.0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                let Some(code) = icon_char(&s.shape) else {
+                    return;
+                };
+                let (scale, offset, angle) = icon_hover_pose(code, t);
+                if (scale - 1.0).abs() <= 1e-4 && offset == egui::Vec2::ZERO && angle.abs() <= 1e-4
+                {
+                    return;
+                }
+                let center = match &s.shape {
+                    egui::Shape::Text(t_shape) => t_shape.visual_bounding_rect().center(),
+                    _ => return,
+                };
+                if (scale - 1.0).abs() > 1e-4 || offset != egui::Vec2::ZERO {
+                    let how = TSTransform::new(center.to_vec2() * (1.0 - scale) + offset, scale);
+                    s.shape.transform(how);
+                }
+                if angle.abs() > 1e-4
+                    && let egui::Shape::Text(t_shape) = &mut s.shape
+                {
+                    let pivot = center + offset;
+                    let d = pivot - t_shape.pos;
+                    t_shape.pos = pivot - egui::emath::Rot2::from_angle(angle) * d;
+                    t_shape.angle += angle;
+                }
+            });
+        }
+    });
+}
+
 /// How something answers being pushed: only what is an item of its own moves as a whole.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Feel {
@@ -179,6 +321,7 @@ pub fn feel(ui: &mut Ui, kind: Feel, paint: impl FnOnce(&mut Ui) -> Response) ->
         ui.visuals_mut().widgets.active = focus;
     }
     let to = next();
+    animate_icons(&ctx, layer, r.id, r.hovered(), from, to);
     let down = if matches!(kind, Feel::Button | Feel::Accent) {
         0.0
     } else {
@@ -600,6 +743,215 @@ mod tests {
                 == std::time::Duration::ZERO;
             assert_eq!(k, 1.0, "instant when reduced motion is active");
             assert!(!repaint, "no animation repaint under reduced motion");
+        });
+    }
+
+    #[test]
+    fn icon_hover_animates_once_keeps_center_and_label_still_and_rests() {
+        let icon_shapes = |out: &egui::FullOutput| -> Vec<(String, egui::Pos2, f32, egui::Rect)> {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        t.pos,
+                        t.angle,
+                        t.visual_bounding_rect(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        let repainting = |out: &egui::FullOutput| {
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay == std::time::Duration::ZERO
+        };
+
+        // Rising edge, center-pivot rotation, adjacent text untouched, settle, no replay, re-entry.
+        with_motion(true, || {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let id = Id::new("hover-settings-test");
+            let run = |time: f64, hovered: bool| {
+                let input = egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    let layer = ui.layer_id();
+                    let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                    ui.painter().text(
+                        egui::pos2(40.0, 40.0),
+                        egui::Align2::CENTER_CENTER,
+                        I_SETTINGS,
+                        egui::FontId::new(18.0, crate::theme::icons()),
+                        Color32::WHITE,
+                    );
+                    ui.painter().text(
+                        egui::pos2(64.0, 40.0),
+                        egui::Align2::LEFT_CENTER,
+                        "Settings",
+                        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                        Color32::WHITE,
+                    );
+                    let to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                    animate_icons(ui.ctx(), layer, id, hovered, from, to);
+                })
+            };
+
+            let _ = run(0.0, false);
+            let base_out = run(0.02, false);
+            assert!(
+                !repainting(&base_out),
+                "delay={:?} causes={:?}",
+                base_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                ctx.repaint_causes()
+            );
+            let base = icon_shapes(&base_out);
+            let (base_ico, base_lbl) = (&base[0], &base[1]);
+
+            // Rising edge at t=0.04: requests repaint, shape still unmutated at t==0.
+            let edge_out = run(0.04, true);
+            assert!(repainting(&edge_out));
+            let edge = icon_shapes(&edge_out);
+            assert_eq!(edge[0].1, base_ico.1);
+            assert_eq!(edge[0].2, 0.0);
+
+            // Mid-animation at t=0.12 (elapsed=0.08s of 0.20s): rotated around visual center, label still.
+            let mid_out = run(0.12, true);
+            assert!(repainting(&mid_out));
+            let mid = icon_shapes(&mid_out);
+            let (mid_ico, mid_lbl) = (&mid[0], &mid[1]);
+            assert!(mid_ico.2 > 0.3 && mid_ico.2 < 0.65, "angle={}", mid_ico.2);
+            let center_err = (mid_ico.3.center() - base_ico.3.center()).length();
+            assert!(center_err < 1e-2, "center drifted by {center_err}");
+            assert_eq!(mid_lbl.1, base_lbl.1, "label pos must stay unchanged");
+            assert_eq!(mid_lbl.2, 0.0, "label angle must stay unchanged");
+
+            // After 0.25s while still hovered: returns to exact rest immediately, and stops
+            // requesting repaints once egui's trailing `outstanding` repaint drains.
+            let settled_out = run(0.29, true);
+            let settled = icon_shapes(&settled_out);
+            assert_eq!(settled[0].1, base_ico.1);
+            assert_eq!(settled[0].2, 0.0);
+            assert_eq!(settled[0].3, base_ico.3);
+
+            // Next pass still hovered: zero repaints, does not replay.
+            let rest_out = run(0.33, true);
+            assert!(!repainting(&rest_out));
+            assert_eq!(icon_shapes(&rest_out)[0].2, 0.0);
+            let still_out = run(0.37, true);
+            assert!(!repainting(&still_out));
+            assert_eq!(icon_shapes(&still_out)[0].2, 0.0);
+
+            // Leave and re-enter: replays.
+            let _ = run(0.42, false);
+            let re_edge = run(0.46, true);
+            assert!(repainting(&re_edge));
+            let re_mid = run(0.54, true);
+            assert!(repainting(&re_mid));
+            assert!(icon_shapes(&re_mid)[0].2 > 0.3);
+        });
+
+        // First appearance already under cursor must not fire.
+        with_motion(true, || {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let id = Id::new("hover-appear-test");
+            let run = |time: f64, show: bool| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if show {
+                            let layer = ui.layer_id();
+                            let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                            ui.painter().text(
+                                egui::pos2(30.0, 30.0),
+                                egui::Align2::CENTER_CENTER,
+                                I_REFRESH,
+                                egui::FontId::new(18.0, crate::theme::icons()),
+                                Color32::WHITE,
+                            );
+                            let to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                            animate_icons(ui.ctx(), layer, id, true, from, to);
+                        }
+                    },
+                )
+            };
+            // Warm up pass 0 while absent so egui's initial `outstanding: 1` drains first.
+            let _ = run(0.0, false);
+            let first = run(0.02, true);
+            assert!(!repainting(&first));
+            let next = run(0.08, true);
+            assert!(!repainting(&next));
+            assert_eq!(icon_shapes(&next)[0].2, 0.0);
+            // Hidden for >3 passes, then reappears under cursor: still must not fire.
+            for t in [0.12, 0.16, 0.20, 0.24] {
+                let _ = run(t, false);
+            }
+            let back = run(0.28, true);
+            assert!(!repainting(&back));
+            assert_eq!(icon_shapes(&back)[0].2, 0.0);
+        });
+
+        // Verify semantic choreography directions across icon groups.
+        let (_, _, turn_a) = icon_hover_pose(I_SETTINGS, 0.45);
+        let (_, _, turn_r) = icon_hover_pose(I_REFRESH, 0.45);
+        assert!(turn_a > 0.5 && turn_a < 0.62 && turn_a == turn_r);
+        let (_, bell_off, bell_a) = icon_hover_pose(I_BELL, 0.16);
+        assert!(bell_off.y < 0.0 && bell_a > 0.05);
+        let (_, warn_off, warn_a) = icon_hover_pose(I_WARN, 0.50);
+        assert!(warn_off.y < 0.0 && warn_a < 0.0);
+        assert!(icon_hover_pose(I_FAILED, 0.2).2.abs() > 0.0);
+        assert!(icon_hover_pose(I_DELETE, 0.2).2.abs() > 0.0);
+        assert!(icon_hover_pose(I_SET_DOWNLOADS, 0.3).1.y > 1.0);
+        assert!(icon_hover_pose(I_ACTIVE, 0.3).1.y > 1.0);
+        assert!(icon_hover_pose(I_CHEVRON_DOWN, 0.3).1.y > 1.0);
+        assert!(icon_hover_pose(I_CHEVRON_UP, 0.3).1.y < -1.0);
+        assert!(icon_hover_pose(I_PLAY, 0.3).1.x > 1.0);
+        let (_, open_off, _) = icon_hover_pose(I_OPEN, 0.3);
+        assert!(open_off.x > 1.0 && open_off.y < -1.0);
+        let (_, link_off, _) = icon_hover_pose(I_LINK, 0.3);
+        assert!(link_off.x > 1.0 && link_off.y < -0.5);
+        let (pop_s, pop_off, pop_a) = icon_hover_pose(crate::theme::I_FOLDER, 0.3);
+        assert!(pop_s > 1.1 && pop_off.y < -0.5 && pop_a == 0.0);
+
+        // Under reduced motion: zero transforms and zero repaints.
+        with_motion(false, || {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let id = Id::new("hover-reduced-test");
+            let run = |time: f64, hovered: bool| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let layer = ui.layer_id();
+                        let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                        ui.painter().text(
+                            egui::pos2(30.0, 30.0),
+                            egui::Align2::CENTER_CENTER,
+                            I_SETTINGS,
+                            egui::FontId::new(18.0, crate::theme::icons()),
+                            Color32::WHITE,
+                        );
+                        let to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                        animate_icons(ui.ctx(), layer, id, hovered, from, to);
+                    },
+                )
+            };
+            let base = icon_shapes(&run(0.0, false));
+            let _ = run(0.02, true);
+            let out = run(0.10, true);
+            assert!(!repainting(&out));
+            let after = icon_shapes(&out);
+            assert_eq!(after[0].1, base[0].1);
+            assert_eq!(after[0].2, 0.0);
+            assert_eq!(after[0].3, base[0].3);
         });
     }
 }
